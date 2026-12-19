@@ -38,6 +38,8 @@ Against 2.7.4, the two run in turn on a quiet machine:
   `score_agent_rich_context` 860 → 897 ns (+4%), `score_agent_gpu_required` 328 → 358 (+9%),
   `score_agent_personality_group` 638 → 689 (+8%). Ranking 100 to 1,000 agents is within 2%. Asking through hints costs what
   a context does: `score_agent_rich_hints`, 884 ns.
+- **Posting a crew costs what it did, and all six hints on both of its tasks add 21 µs**: `rest_create_crew_2_tasks`
+  170.0 → 171.3 µs (+0.7%, the best of 24 rounds in turn), and `rest_create_crew_2_tasks_hints`, new, 192.5.
 
 ## [2.7.4] — 2026-12-19
 
