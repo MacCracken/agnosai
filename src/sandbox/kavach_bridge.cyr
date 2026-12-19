@@ -63,6 +63,9 @@
 # produce.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 include "src/log_fields.cyr"
 
 # Field offsets for one sandboxed execution's result.
@@ -258,7 +261,8 @@ fn _agnosai_kavach_log_done(result, strength): i64 {
     n = agnosai_log_field_int(&f, n, "duration_ms", ExecResult_duration_ms(result));
     n = agnosai_log_field_bool(&f, n, "timed_out", ExecResult_timed_out(result));
     n = agnosai_log_field_int(&f, n, "strength", strength);
-    sakshi_log_kv(SK_INFO, "kavach tool execution completed", 31, "exit_code", 9, &f, n);
+    agnosai_log_kv("agnosai::sandbox::kavach_bridge", 0, SK_INFO, "kavach tool execution completed", 31, "exit_code", 9,
+      &f, n);
     return 0;
 }
 
@@ -430,7 +434,8 @@ fn agnosai_kavach_execute(command: Str, policy, agent_id, out_err): i64 {
         var f[AGNOSAI_LOG_FIELDS_BYTES];
         var n = agnosai_log_fields_start_int(&f, strength);
         n = agnosai_log_field_int(&f, n, "timeout_ms", agnosai_sandbox_policy_max_duration_secs(policy) * 1000);
-        sakshi_log_kv(SK_DEBUG, "creating kavach sandbox", 23, "strength", 8, &f, n);
+        agnosai_log_kv("agnosai::sandbox::kavach_bridge", 0, SK_DEBUG, "creating kavach sandbox", 23, "strength", 8, &f,
+          n);
     }
 
     var sandbox = sandbox_create(config);
@@ -463,11 +468,11 @@ fn agnosai_kavach_execute(command: Str, policy, agent_id, out_err): i64 {
     # hardcoded count in `src/sandbox` and it was off by one.
     if (sandbox_transition(sandbox, SandboxState.STOPPED) != KAVACH_ERR_OK) {
         var sm = str_from("kavach stop failed (continuing with destroy)");
-        sakshi_warn(str_data(sm), str_len(sm));
+        agnosai_log("agnosai::sandbox::kavach_bridge", 0, SK_WARN, str_data(sm), str_len(sm));
     }
     if (sandbox_transition(sandbox, SandboxState.DESTROYED) != KAVACH_ERR_OK) {
         var dm = str_from("kavach destroy failed");
-        sakshi_warn(str_data(dm), str_len(dm));
+        agnosai_log("agnosai::sandbox::kavach_bridge", 0, SK_WARN, str_data(dm), str_len(dm));
     }
 
     if (result == 0) {

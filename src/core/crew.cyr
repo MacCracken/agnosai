@@ -30,7 +30,7 @@ enum AgnosaiCrewStatus {
     AGNOSAI_CREW_AWAITING_APPROVAL = 5;
 }
 
-# CrewSpec heap layout — 144 bytes.
+# CrewSpec heap layout — 160 bytes.
 #
 # `TRACE_PARENT` is the caller's W3C `traceparent`, or 0 (ADR 023). It is
 # per-execution transport, not part of the crew's definition, so it is never
@@ -68,7 +68,11 @@ enum AgnosaiCrewSpecOff {
     AGN_CREW_OWNER = 120;
     AGN_CREW_HOLDS = 128;
     AGN_CREW_PLACED = 136;
-    AGN_CREW_SIZE = 144;
+    # The `tracestate` beside `TRACE_PARENT`, or 0, and 1 when the span `TRACE_PARENT` names is one of
+    # this process's (2.6.2). Transport too, so never serialised.
+    AGN_CREW_TRACE_STATE = 144;
+    AGN_CREW_TRACE_LOCAL = 152;
+    AGN_CREW_SIZE = 160;
 }
 
 # CrewState heap layout — 40 bytes. `REASON` says why a crew did not complete, or is 0 (ADR 032).
@@ -157,6 +161,8 @@ fn agnosai_crew_new_a(a, name: Str): i64 {
     store64(c + AGN_CREW_MAX_TOKENS, AGNOSAI_NO_LIMIT);
     store64(c + AGN_CREW_MAX_COST, AGNOSAI_NO_LIMIT);
     store64(c + AGN_CREW_TENANT, 0);
+    store64(c + AGN_CREW_TRACE_STATE, 0);
+    store64(c + AGN_CREW_TRACE_LOCAL, 0);
     store64(c + AGN_CREW_TOOL_LIMITS, 0);
     store64(c + AGN_CREW_OWNER, 0);
     store64(c + AGN_CREW_HOLDS, 0);
@@ -280,6 +286,32 @@ fn agnosai_crew_with_trace_parent(c, tp: Str): i64 {
 # The crew's inbound `traceparent` (a private copy), or 0 for none.
 fn agnosai_crew_trace_parent(c): i64 {
     return load64(c + AGN_CREW_TRACE_PARENT);
+}
+
+# Carry `state`, the `tracestate` that came with the crew's `traceparent`, or 0 (2.6.2). Stores a
+# copy, as for the `traceparent`, which it means nothing without. Returns the crew.
+fn agnosai_crew_with_trace_state(c, state: Str): i64 {
+    var v = 0;
+    if (state != 0) { v = str_clone_a(agnosai_crew_alloc(c), state); }
+    store64(c + AGN_CREW_TRACE_STATE, v);
+    return c;
+}
+
+# The `tracestate` the crew carries (a private copy), or 0 for none.
+fn agnosai_crew_trace_state(c): i64 {
+    return load64(c + AGN_CREW_TRACE_STATE);
+}
+
+# Say whether the span the crew's `traceparent` names is one of this process's, 1 or 0 (2.6.2). A
+# `traceparent` alone reads as another process's, which is what a header is. Returns the crew.
+fn agnosai_crew_with_trace_local(c, local): i64 {
+    store64(c + AGN_CREW_TRACE_LOCAL, local);
+    return c;
+}
+
+# Whether the span the crew's `traceparent` names is one of this process's.
+fn agnosai_crew_trace_local(c): i64 {
+    return load64(c + AGN_CREW_TRACE_LOCAL);
 }
 
 # Say a tool started this crew on an agent's behalf. Returns the crew.

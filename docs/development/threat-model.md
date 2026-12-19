@@ -111,9 +111,14 @@ Dependencies could contain malicious code.
 
 ### 7. Inbound trace context (W3C `traceparent`, [ADR 023](../adr/023-genai-semconv-spans-and-w3c-trace-context.md))
 
-`POST /api/v1/crews`, `POST /api/v1/a2a/receive` and `/mcp` `tools/call` read
-the `traceparent` header, and the work's spans join that trace. In-process,
-`agnosai_crew_with_trace_parent` does the same for an embedding caller.
+Every route a credential guards reads the `traceparent` and `tracestate` headers, and
+the request's span and the work it starts join that trace (2.6.2,
+[ADR 042](../adr/042-every-request-is-a-span-and-a-log-line-names-it.md); three routes
+through 2.6.1). In-process, `agnosai_crew_with_trace_parent` does the same for an embedding caller.
+
+**What is done with them is the operator's** (2.6.2): `AGNOSAI_OTEL_INBOUND=restart` gives each request a trace of its
+own, linked to the caller's, and `record` joins the caller's but ignores its sampling. `honour` is the default, and
+the two rows marked below are its.
 
 **Who can send it:** any client that reaches those routes. With auth on that is
 any authenticated caller; with auth off — the default, which is fail-open
@@ -124,12 +129,15 @@ OTLP exporter is on; nothing else gates it.
 |--------|------------|
 | Header as a parser attack (oversized, non-hex, uppercase, zero ids) | Strict W3C Trace Context Level 1 version `00` parse: exactly 55 bytes, `-` at fixed offsets, lowercase hex, non-zero trace and parent ids. Anything else starts a new root trace — never an error, never a different response. The spec keeps a 55-byte copy and nothing longer |
 | Header changing what the client sees | The response does not depend on it: a missing, malformed or unsampled header answers the same status as a valid one, never a 4xx (`tests/server_serve.tcyr`) |
-| **Trace-id choice** — the caller picks the trace id agnosai's spans join, so it can plant spans into an arbitrary trace on the collector, including a trace id it observed from another tenant | ⚠ **Not mitigated.** Joining the caller's trace is the feature. A collector shared across trust domains must not treat a trace id as proof of who produced a span |
-| **Export suppression** — sampled flag `0` (`-00`) switches OFF span export for the work that caller starts (its crews, its tool calls), because sampling is ParentBased | ⚠ **Not mitigated.** A caller can hide its own work from OTLP tracing. Only spans are lost: sakshi logs, the audit chain, `/metrics` counters and the task results are unaffected. An operator switch to restart (or ignore) an inbound context is on the roadmap (B7, item 10) |
+| **Trace-id choice** — the caller picks the trace id agnosai's spans join, so it can plant spans into an arbitrary trace on the collector, including a trace id it observed from another tenant | `AGNOSAI_OTEL_INBOUND=restart`. ⚠ **Not mitigated by default**: joining the caller's trace is the feature. A collector shared across trust domains must not treat a trace id as proof of who produced a span |
+| **Export suppression** — sampled flag `0` (`-00`) switches OFF span export for the work that caller starts (its crews, its tool calls), because sampling is ParentBased | `AGNOSAI_OTEL_INBOUND=restart` or `record`. ⚠ **Not mitigated by default**: a caller can hide its own work from OTLP tracing. Only spans are lost: logs, the audit chain, `/metrics` counters and the task results are unaffected |
+| **A flood of requests pushing spans out of the exporter's ring**, which drops its oldest when full | A request gets a span only once it is routed and authorized, and only on a guarded route: a probe, the Agent Card, a 404, a 401 and a 429 get none. With auth off, the default, every caller is authorized and the rate limit is what bounds it |
+| **`tracestate` as a header injection** into the gateway request it is passed on to | One holding any byte but visible ASCII, space and tab is dropped whole, and one past 512 bytes loses members from its right end (`tests/telemetry_spans.tcyr`) |
+| **A method name as a span attribute** | `mcp.method.name` and `rpc.method` are set only for a method the endpoint has. Any other is the client's text, and stays off the span |
 
 The W3C spec leaves to a receiving service whether an inbound trace crossing a
-trust boundary is honoured or restarted. agnosai honours it unconditionally
-today; that is a recorded choice, not an oversight.
+trust boundary is honoured or restarted. agnosai honours it unless told otherwise, and reads a
+setting it does not know as `restart`.
 
 ### 8. Crew logs on disk (`AGNOSAI_STATE_DIR`, [ADR 036](../adr/036-a-crew-keeps-a-log-and-resumes-from-it.md))
 
@@ -234,6 +242,6 @@ proxy" does not fix it on nginx's documented `$proxy_add_x_forwarded_for`, which
   No Byzantine fault tolerance. Suitable for trusted internal networks.
 - **Caller-controlled trace context** (surface 7): any caller of a traced route
   chooses the trace its spans join and can suppress their export with sampled
-  flag `0`. Accepted because joining the caller's trace is the point of the
-  feature and nothing but OTLP spans is lost; the operator switch that would
-  restart an untrusted inbound context is a roadmap item.
+  flag `0`. Accepted as the default because joining the caller's trace is the point of the
+  feature and nothing but OTLP spans is lost. A server that strangers reach sets
+  `AGNOSAI_OTEL_INBOUND=restart` (2.6.2).

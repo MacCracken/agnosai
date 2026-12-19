@@ -34,6 +34,9 @@
 # (ADR 026).
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 include "src/semaphore.cyr"
 include "src/orchestrator/multi_tenant.cyr"
 
@@ -544,7 +547,8 @@ fn _agnosai_orch_drop_logs(o, ids): i64 {
             var f[AGNOSAI_LOG_FIELDS_BYTES];
             var n = agnosai_log_fields_start(&f, vec_get(ids, i));
             n = agnosai_log_field_str(&f, n, "error", agnosai_error_message(err));
-            sakshi_log_kv(SK_WARN, "crew log could not be removed", 29, "crew_id", 7, &f, n);
+            agnosai_log_kv("agnosai::orchestrator::orchestrator", 0, SK_WARN, "crew log could not be removed", 29,
+              "crew_id", 7, &f, n);
         }
     }
     return 0;
@@ -555,7 +559,8 @@ fn _agnosai_orch_log_evicted(evicted): i64 {
     if (evicted == 0 || sakshi_get_level() < SK_INFO) { return 0; }
     var count[24];
     var len = fmt_int_buf(evicted, &count);
-    sakshi_log_kv(SK_INFO, "crew registry evicted finished crews", 36, "count", 5, &count, len);
+    agnosai_log_kv("agnosai::orchestrator::orchestrator", 0, SK_INFO, "crew registry evicted finished crews", 36,
+      "count", 5, &count, len);
     return evicted;
 }
 
@@ -739,8 +744,8 @@ fn _agnosai_orch_attach_log(o, runner, spec, rp): i64 {
             var f[AGNOSAI_LOG_FIELDS_BYTES];
             var n = agnosai_log_fields_start(&f, agnosai_crew_id(spec));
             n = agnosai_log_field_str(&f, n, "error", agnosai_error_message(load64(&err)));
-            sakshi_log_kv(SK_ERROR, "crew log could not be opened; the crew runs without one", 55, "crew_id", 7,
-              &f, n);
+            agnosai_log_kv("agnosai::orchestrator::orchestrator", 0, SK_ERROR,
+              "crew log could not be opened; the crew runs without one", 55, "crew_id", 7, &f, n);
         }
     }
     agnosai_crew_runner_with_log(runner, log);
@@ -948,7 +953,8 @@ fn _agnosai_orch_tenant_done(o, spec): i64 {
 fn _agnosai_orch_refused(o, spec, err): i64 {
     var why = agnosai_error_message(err);
     if (sakshi_get_level() >= SK_WARN) {
-        sakshi_log_kv(SK_WARN, "crew refused", 12, "reason", 6, str_data(why), str_len(why));
+        agnosai_log_kv("agnosai::orchestrator::orchestrator", 0, SK_WARN, "crew refused", 12, "reason", 6,
+          str_data(why), str_len(why));
     }
     if (load64(o + AGN_OR_AUDIT) != 0) {
         var s = agnosai_audit_scratch_acquire();
@@ -1067,8 +1073,8 @@ fn _agnosai_orch_timeout_state_a(a, crew_id: Str, timeout_secs): i64 {
         str_builder_add_int_a(a, msg, timeout_secs);
         str_builder_add_cstr_a(a, msg, "s");
         var m = str_builder_build_a(a, msg);
-        sakshi_log_kv(SK_WARN, str_data(m), str_len(m),
-          "crew_id", 7, str_data(crew_id), str_len(crew_id));
+        agnosai_log_kv("agnosai::orchestrator::orchestrator", 0, SK_WARN, str_data(m), str_len(m), "crew_id", 7,
+          str_data(crew_id), str_len(crew_id));
     }
     return agnosai_crew_state_with_reason(agnosai_crew_state_new_a(a, crew_id, AGNOSAI_CREW_FAILED),
       AGNOSAI_CREW_REASON_TIMEOUT);
@@ -1473,7 +1479,8 @@ fn agnosai_orchestrator_recover(o, out_restored): i64 {
     if (lerr != 0 && sakshi_get_level() >= SK_WARN) {
         var lf[AGNOSAI_LOG_FIELDS_BYTES];
         var ln = agnosai_log_fields_start(&lf, agnosai_error_message(lerr));
-        sakshi_log_kv(SK_WARN, "crew logs could not be listed", 29, "error", 5, &lf, ln);
+        agnosai_log_kv("agnosai::orchestrator::orchestrator", 0, SK_WARN, "crew logs could not be listed", 29, "error",
+          5, &lf, ln);
     }
     var resumed = 0;
     var restored = 0;
@@ -1495,7 +1502,8 @@ fn agnosai_orchestrator_recover(o, out_restored): i64 {
             var f[AGNOSAI_LOG_FIELDS_BYTES];
             var n = agnosai_log_fields_start(&f, id);
             n = agnosai_log_field_str(&f, n, "error", agnosai_error_message(err));
-            sakshi_log_kv(SK_WARN, "crew could not be recovered from its log", 40, "crew_id", 7, &f, n);
+            agnosai_log_kv("agnosai::orchestrator::orchestrator", 0, SK_WARN,
+              "crew could not be recovered from its log", 40, "crew_id", 7, &f, n);
         }
     }
     if (out_restored != 0) { store64(out_restored, restored); }
@@ -1503,7 +1511,8 @@ fn agnosai_orchestrator_recover(o, out_restored): i64 {
         var g[AGNOSAI_LOG_FIELDS_BYTES];
         var m = agnosai_log_fields_start_int(&g, resumed);
         m = agnosai_log_field_int(&g, m, "restored", restored);
-        sakshi_log_kv(SK_INFO, "crews recovered from their logs", 31, "resumed", 7, &g, m);
+        agnosai_log_kv("agnosai::orchestrator::orchestrator", 0, SK_INFO, "crews recovered from their logs", 31,
+          "resumed", 7, &g, m);
     }
     return resumed;
 }
@@ -1525,6 +1534,26 @@ fn agnosai_orchestrator_recover(o, out_restored): i64 {
 # this diverges on purpose. The check and the write share the registry lock, so
 # no completion can slip between them.
 fn agnosai_orchestrator_cancel_crew(o, crew_id: Str): i64 {
+    return agnosai_orchestrator_cancel_crew_in_a(default_alloc(), o, crew_id, 0);
+}
+
+# The name of a cancel's span.
+var _AGNOSAI_ORCH_CANCEL_S = str_from("cancel_crew");
+
+# `agnosai_orchestrator_cancel_crew` as a `cancel_crew` span under `sc`, its record in `a`, or with no
+# span for 0 (2.6.2). The crew's own spans are in the trace of whoever started it, so this is what
+# says who stopped it.
+fn agnosai_orchestrator_cancel_crew_in_a(a, o, crew_id: Str, sc): i64 {
+    var span = agnosai_span_open_internal_a(a, _AGNOSAI_ORCH_CANCEL_S, 0, sc);
+    agnosai_span_set_str(agnosai_span_open_record(span), AGNOSAI_GENAI_CREW_ID, crew_id);
+    var err = _agnosai_orchestrator_cancel(o, crew_id);
+    if (err == 0) { agnosai_span_close(span, AGNOSAI_OTLP_STATUS_OK); }
+    elif (agnosai_error_kind(err) == AGNOSAI_ERR_CREW_NOT_FOUND) { agnosai_span_close_error(span, "crew_not_found"); }
+    else { agnosai_span_close_error(span, "crew_finished"); }
+    return err;
+}
+
+fn _agnosai_orchestrator_cancel(o, crew_id: Str): i64 {
     var mtx = load64(o + AGN_OR_MUTEX);
     mutex_lock(mtx);
 

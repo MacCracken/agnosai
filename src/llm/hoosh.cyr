@@ -29,6 +29,9 @@
 # be unit-tested with no gateway running.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 # The 64 outbound TLS permits (ADR 033).
 include "src/tls_permit.cyr"
 
@@ -976,6 +979,9 @@ fn agnosai_hoosh_headers(api_key: Str): i64 {
     return h;
 }
 
+# The `gen_ai.provider.name` every chat span carries (ADR 023), minted once.
+var _AGNOSAI_HOOSH_PROVIDER_S = str_from("hoosh");
+
 # Close a chat span and hand it to the exporter. `ok` is 1 for success, and
 # `err_type` is the `error.type` of a failure, or 0.
 #
@@ -992,9 +998,9 @@ fn _agnosai_hoosh_span_done(span, self_sc, parent_sc, t0, ok, err_type): i64 {
 
 # An `error.type` from a cstring, or 0 when there is no span to carry it — so
 # a failure with telemetry off allocates nothing it would throw away.
-fn _agnosai_hoosh_error_type(span, name): i64 {
+fn _agnosai_hoosh_error_type(a, span, name): i64 {
     if (span == 0) { return 0; }
-    return str_from(name);
+    return str_from_a(a, name);
 }
 
 # A transport failure's `error.type`: sandhi's error-kind name LOWERCASED —
@@ -1172,11 +1178,14 @@ fn _agnosai_hoosh_headers_a(a, api_key: Str): i64 {
 }
 
 # Add `traceparent` for span context `sc` to `h`, in `a` (2.3.8): the chat span's own context, so
-# the gateway's span is its child. Nothing when `sc` is 0, which is telemetry off. Returns 0, or -1
+# the gateway's span is its child. With telemetry off it is the caller's, if the crew came with one:
+# a service that records no span of its own passes the trace through (2.6.2). Nothing when `sc` is 0.
+# Returns 0, or -1
 # when `a` runs out, as a header that is half written is not sent.
 #
 # The flags are the chat span's, which it took from its parent, so an unsampled crew stays unsampled
-# at the gateway too (ParentBased, ADR 023). `tracestate` is not passed on (roadmap 2.6.2).
+# at the gateway too (ParentBased, ADR 023). The trace's `tracestate` goes beside it when it has one
+# (2.6.2), as it came.
 fn _agnosai_hoosh_add_traceparent_a(a, h, sc): i64 {
     if (sc == 0) { return 0; }
     var tp = agnosai_otlp_span_context_format_a(a, sc);
@@ -1186,6 +1195,14 @@ fn _agnosai_hoosh_add_traceparent_a(a, h, sc): i64 {
     memcpy(v, str_data(tp), AGNOSAI_TRACEPARENT_LEN);
     store8(v + AGNOSAI_TRACEPARENT_LEN, 0);
     sandhi_headers_set_a(a, h, "traceparent", v);
+    var state = agnosai_otlp_span_context_state(sc);
+    if (state != 0) {
+        var sv = alloc_via(a, str_len(state) + 1);
+        if (sv == 0) { return 0 - 1; }
+        memcpy(sv, str_data(state), str_len(state));
+        store8(sv + str_len(state), 0);
+        sandhi_headers_set_a(a, h, "tracestate", sv);
+    }
     return 0;
 }
 
@@ -1227,7 +1244,7 @@ fn _agnosai_hoosh_detail_a(a, tree, body, body_len): i64 {
 # its span under the caller's, exporting `parentSpanId`. Through 2.10.2 it took the
 # inbound parent-id as its own span id, which would have repeated this span's id in
 # one trace, so a gateway older than that still does. With telemetry off there is
-# no span and nothing is sent.
+# no span, and `parent_sc` itself goes when the crew joined a caller's trace (2.6.2).
 fn agnosai_hoosh_chat_in(base_url: Str, api_key: Str, request, out_response, parent_sc): i64 {
     # ADR 017 — the oracle defines the GenAI span helpers and never calls them;
     # this port must, or the OTLP exporter has no producers. Built before the
@@ -1237,22 +1254,27 @@ fn agnosai_hoosh_chat_in(base_url: Str, api_key: Str, request, out_response, par
     # ⚠ Built ONLY when the exporter is on (ADR 023). With telemetry off the
     # span is 0, nothing is allocated, no random bytes are drawn, the clock is
     # not read, and `_agnosai_hoosh_span_done` returns at once on all five exits.
-    var _span = 0;
-    var _self = 0;
-    var _t0 = 0;
-    if (agnosai_telemetry_exporter() != 0) {
-        _span = agnosai_genai_chat_span(agnosai_inference_request_model(request),
-          str_from("hoosh"));
-        _self = agnosai_telemetry_span_ctx(parent_sc);
-        _t0 = clock_epoch_ns();
-    }
-
-    # One arena per call, from the pool, given back on every exit (2.1.6).
+    #
+    # One arena per call, from the pool, given back on every exit (2.1.6). The span is in it too
+    # (2.6.2), as the exporter keeps none of it.
     var pool = _agnosai_hoosh_pool();
     var a = agnosai_arena_pool_acquire(pool);
+    var ta = a;
+    if (ta == 0) { ta = default_alloc(); }
+    var _span = 0;
+    var _self = parent_sc;
+    var _t0 = 0;
+    if (agnosai_telemetry_exporter() != 0) {
+        _span = agnosai_genai_chat_span_a(ta, agnosai_inference_request_model(request),
+          _AGNOSAI_HOOSH_PROVIDER_S);
+        agnosai_genai_span_set_request(_span, agnosai_inference_request_max_tokens(request),
+          agnosai_inference_request_temperature_milli(request));
+        _self = agnosai_telemetry_span_ctx_a(ta, parent_sc);
+        _t0 = clock_epoch_ns();
+    }
     if (a == 0) {
         _agnosai_hoosh_span_done(_span, _self, parent_sc, _t0, 0,
-          _agnosai_hoosh_error_type(_span, "no_response"));
+          _agnosai_hoosh_error_type(ta, _span, "no_response"));
         return str_from_a(agnosai_inference_request_alloc(request),
           "hoosh transport error: no arena for the request");
     }
@@ -1306,7 +1328,7 @@ fn agnosai_hoosh_log_url_a(a, url): i64 {
 
 # Log a failed exchange with the gateway: the kind, and which gateway as
 # `agnosai_hoosh_log_url_a` gives it. In arena `a`, which the caller resets.
-fn _agnosai_hoosh_log_transport_a(a, url, kind): i64 {
+fn _agnosai_hoosh_log_transport_a(a, url, kind, sc): i64 {
     if (sakshi_get_level() < SK_WARN) { return 0; }
     var shown = agnosai_hoosh_log_url_a(a, url);
     var sb = str_builder_new_a(a);
@@ -1315,7 +1337,8 @@ fn _agnosai_hoosh_log_transport_a(a, url, kind): i64 {
     str_builder_add_cstr_a(a, sb, sandhi_err_kind_name(kind));
     var msg = str_builder_build_a(a, sb);
     if (msg == 0) { return 0; }
-    sakshi_log_kv(SK_WARN, str_data(msg), str_len(msg), "url", 3, str_data(shown), str_len(shown));
+    agnosai_log_kv("agnosai::llm::hoosh", sc, SK_WARN, str_data(msg), str_len(msg), "url", 3, str_data(shown),
+      str_len(shown));
     return 0;
 }
 
@@ -1335,7 +1358,7 @@ fn _agnosai_hoosh_chat_a(a, base_url: Str, api_key: Str, request, out_response,
     var body = agnosai_inference_request_to_json_a(a, request);
     if (url == 0 || headers == 0 || body == 0) {
         _agnosai_hoosh_span_done(_span, _self, parent_sc, _t0, 0,
-          _agnosai_hoosh_error_type(_span, "no_response"));
+          _agnosai_hoosh_error_type(a, _span, "no_response"));
         return str_from_a(ra, "hoosh transport error: could not build the request");
     }
 
@@ -1346,7 +1369,7 @@ fn _agnosai_hoosh_chat_a(a, base_url: Str, api_key: Str, request, out_response,
     agnosai_tls_permit_give(tls);
     if (r == 0) {
         _agnosai_hoosh_span_done(_span, _self, parent_sc, _t0, 0,
-          _agnosai_hoosh_error_type(_span, "no_response"));
+          _agnosai_hoosh_error_type(a, _span, "no_response"));
         return str_from_a(ra, "hoosh transport error: no response allocated");
     }
     var kind = sandhi_http_err_kind(r);
@@ -1355,7 +1378,7 @@ fn _agnosai_hoosh_chat_a(a, base_url: Str, api_key: Str, request, out_response,
         # `error`, so a consumer's API serves it to any reader and stores it for good. It
         # named the gateway's URL through 2.2.3, password included for a URL with userinfo.
         # The log line says which gateway instead, and that line is the operator's.
-        _agnosai_hoosh_log_transport_a(a, url, kind);
+        _agnosai_hoosh_log_transport_a(a, url, kind, _self);
         var sb = str_builder_new_a(a);
         str_builder_add_cstr_a(a, sb, "hoosh transport error: ");
         str_builder_add_cstr_a(a, sb, sandhi_err_kind_name(kind));
@@ -1386,7 +1409,7 @@ fn _agnosai_hoosh_chat_a(a, base_url: Str, api_key: Str, request, out_response,
     var parsed = _agnosai_hoosh_response_of_a(ra, tree);
     if (parsed == 0) {
         _agnosai_hoosh_span_done(_span, _self, parent_sc, _t0, 0,
-          _agnosai_hoosh_error_type(_span, "invalid_response"));
+          _agnosai_hoosh_error_type(a, _span, "invalid_response"));
         return str_from_a(ra, "hoosh returned a body with no choices[0].message.content");
     }
 
@@ -1401,6 +1424,7 @@ fn _agnosai_hoosh_chat_a(a, base_url: Str, api_key: Str, request, out_response,
     # The success path is the only one with usage to record: the responding
     # model may differ from the requested one, which is exactly what
     # `gen_ai.response.model` is for.
+    agnosai_genai_span_set_finish_reason(_span, agnosai_inference_response_finish_reason(parsed));
     agnosai_genai_record_usage(_span, agnosai_inference_response_prompt_tokens(parsed),
       agnosai_inference_response_completion_tokens(parsed),
       agnosai_inference_response_model(parsed));
@@ -1465,7 +1489,7 @@ fn agnosai_hoosh_get_a(a, base_url: Str, api_key: Str, path: Str, out_body): i64
     if (r == 0) { return 0 - SANDHI_ERR_INTERNAL; }
     var kind = sandhi_http_err_kind(r);
     if (kind != SANDHI_OK) {
-        _agnosai_hoosh_log_transport_a(a, url, kind);
+        _agnosai_hoosh_log_transport_a(a, url, kind, 0);
         return 0 - kind;
     }
     store64(out_body, str_new_a(a, sandhi_http_body(r), sandhi_http_body_len(r)));

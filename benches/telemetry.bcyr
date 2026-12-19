@@ -32,8 +32,7 @@ include "src/units.cyr"
 include "src/order.cyr"
 include "src/id.cyr"
 include "src/core/mod.cyr"
-include "src/telemetry/genai.cyr"
-include "src/telemetry/otlp.cyr"
+include "src/telemetry/mod.cyr"
 
 # One fully-populated inference span. Built once so the loops measure encoding
 # rather than construction.
@@ -228,6 +227,72 @@ fn _b_tel_encode_span_child(): i64 {
     return 0;
 }
 
+# 2.6.2 — a request's span, encoded: five attributes, a parent and no GenAI key.
+fn _b_tel_encode_server_span(): i64 {
+    var span = agnosai_http_server_span_a(default_alloc(), str_from("GET"), str_from("/api/v1/crews/{id}"),
+      str_from("/api/v1/crews/6ba7b810-9dad-41d1-80b4-00c04fd430c8"), str_from("http"), 200);
+    var ctx = _b_tel_ctx();
+    var n = 20000;
+    var b = bench_new("otlp_encode_server_span");
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) { agnosai_otlp_span_json(span, ctx); }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
+# 2.6.2 — what one step costs to trace, opened, given two attributes, closed and queued, and what it
+# costs with telemetry off, which is what nearly every deployment pays.
+fn _b_tel_step(on, name): i64 {
+    var a = arena_allocator(65536);
+    var svc = str_from("bench-svc");
+    var step = str_from("select_agent");
+    var v = str_from("6ba7b810-9dad-41d1-80b4-00c04fd430c8");
+    var parent = agnosai_otlp_span_context_new(1, 2, 3, 1);
+    var e = agnosai_otlp_exporter_new(0, svc, 1000);
+    if (on == 1) { _agnosai_telemetry_exporter = e; }
+    var ring = agnosai_otlp_exporter_ring(e);
+    var n = 20000;
+    var b = bench_new(name);
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) {
+            var o = agnosai_span_open_internal_a(a, step, 0, parent);
+            agnosai_span_set_str(agnosai_span_open_record(o), "agnosai.task.id", v);
+            agnosai_span_set_int(agnosai_span_open_record(o), "agnosai.selection.candidates", 3);
+            agnosai_span_close(o, AGNOSAI_OTLP_STATUS_OK);
+            reset_via(a);
+            if (i % 1024 == 1023) { agnosai_otlp_ring_drain(ring, svc); }
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    _agnosai_telemetry_exporter = 0;
+    return 0;
+}
+
+# 2.6.2 — one log line rendered, in no span and in one.
+fn _b_tel_log_line(sc, name): i64 {
+    var buf[4096];
+    _agnosai_telemetry_init_mdays();
+    var msg = "hoosh transport error: CONNECT";
+    var ml = strlen(msg);
+    var n = 50000;
+    var b = bench_new(name);
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) {
+            agnosai_telemetry_format_json_in(&buf, 4096, 1797630525878787000, SK_WARN, msg, ml, 0,
+              "agnosai::llm::hoosh", sc);
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
 
@@ -241,6 +306,12 @@ fn main(): i64 {
     _b_tel_json_escape(1, "otlp_json_escape_clean");
     _b_tel_json_escape(0, "otlp_json_escape_escaping");
     _b_tel_post_url();
+    # 2.6.2. Last, so no row above moves.
+    _b_tel_encode_server_span();
+    _b_tel_step(0, "span_step_off");
+    _b_tel_step(1, "span_step_on");
+    _b_tel_log_line(0, "log_line_json");
+    _b_tel_log_line(agnosai_otlp_span_context_new(1, 2, 3, 1), "log_line_json_in_a_span");
 
     return 0;
 }

@@ -23,6 +23,9 @@
 #     omitted rather than null, because that omission is wire-visible.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 # ParameterSchema heap layout — 32 bytes.
 enum AgnosaiParamSchemaOff {
     AGN_PARAM_NAME = 0;
@@ -820,10 +823,15 @@ fn agnosai_tool_output_refused(t, text: Str): i64 {
 
 # `agnosai_tool_output_refused`, in allocator `a`.
 fn agnosai_tool_output_refused_a(a, t, text: Str): i64 {
+    return _agnosai_tool_output_refused_in_a(a, t, text, 0);
+}
+
+# `agnosai_tool_output_refused_a`, logged in the span whose context is `sc`, or 0 (2.6.2).
+fn _agnosai_tool_output_refused_in_a(a, t, text: Str, sc): i64 {
     if (sakshi_get_level() >= SK_WARN && t != 0) {
         var name = agnosai_tool_name(t);
-        sakshi_log_kv(SK_WARN, str_data(text), str_len(text),
-          "tool", 4, str_data(name), str_len(name));
+        agnosai_log_kv("agnosai::tools::native", sc, SK_WARN, str_data(text), str_len(text), "tool", 4, str_data(name),
+          str_len(name));
     }
     var o = alloc_via(a, AGN_OUTPUT_SIZE);
     store64(o + AGN_OUTPUT_SUCCESS, 0);
@@ -834,11 +842,11 @@ fn agnosai_tool_output_refused_a(a, t, text: Str): i64 {
 }
 
 # A gate's refusal, in the words a caller reads, in allocator `a`.
-fn _agnosai_tool_refused_a(a, t, reason: Str): i64 {
+fn _agnosai_tool_refused_a(a, t, reason: Str, sc): i64 {
     var sb = str_builder_new_a(a);
     str_builder_add_cstr_a(a, sb, "tool call refused: ");
     str_builder_add_a(a, sb, reason);
-    return agnosai_tool_output_refused_a(a, t, str_builder_build_a(a, sb));
+    return _agnosai_tool_output_refused_in_a(a, t, str_builder_build_a(a, sb), sc);
 }
 
 # Bind a call to its input, so a tool or a gate can read what it belongs to. Returns the input.
@@ -860,13 +868,16 @@ fn _agnosai_tool_run(t, input, task): i64 {
         # Fail closed: a gate cannot judge a call it cannot see.
         if (input == 0) {
             var d = default_alloc();
-            return _agnosai_tool_refused_a(d, t, str_from_a(d, "no input to judge"));
+            return _agnosai_tool_refused_a(d, t, str_from_a(d, "no input to judge"), 0);
         }
         var call_fp = load64(gate + AGN_GATE_CALL_FP);
         if (call_fp != 0) {
             var reason = callptr(call_fp, load64(gate + AGN_GATE_CTX), input);
             # The allocator is read here, as a gate that lets a call through pays nothing for it.
-            if (reason != 0) { return _agnosai_tool_refused_a(agnosai_tool_input_alloc(input), t, reason); }
+            if (reason != 0) {
+                return _agnosai_tool_refused_a(agnosai_tool_input_alloc(input), t, reason,
+                  agnosai_tool_input_span_ctx(input));
+            }
         }
     }
     var out = callptr(load64(t + AGN_TOOL_EXECUTE_FP), load64(t + AGN_TOOL_CTX), input);
@@ -901,9 +912,13 @@ fn _agnosai_tool_run(t, input, task): i64 {
 # encoder emitted.)
 fn agnosai_tool_execute_for(t, input, task, parent_sc): i64 {
     # ⚠ Built ONLY with the exporter on (ADR 023): with telemetry off a tool
-    # call allocates no span and reads no clock.
+    # call allocates no span and reads no clock. Its context is then `parent_sc`, so a caller's
+    # trace passes through to what the tool starts and to its log lines (2.6.2).
+    #
+    # In the call's allocator, as the call is over before its arena goes back.
+    var ta = agnosai_tool_input_alloc(input);
     var span = 0;
-    var self_sc = 0;
+    var self_sc = parent_sc;
     var t0 = 0;
     if (agnosai_telemetry_exporter() != 0) {
         var agent_name = 0;
@@ -912,14 +927,12 @@ fn agnosai_tool_execute_for(t, input, task, parent_sc): i64 {
             agent_name = load64(input + AGN_INPUT_AGENT_NAME);
             task_id = load64(input + AGN_INPUT_TASK_ID);
         }
-        span = agnosai_genai_tool_span(agnosai_tool_name(t), agent_name, task_id);
-        self_sc = agnosai_telemetry_span_ctx(parent_sc);
+        span = agnosai_genai_tool_span_a(ta, agnosai_tool_name(t), agent_name, task_id);
+        self_sc = agnosai_telemetry_span_ctx_a(ta, parent_sc);
         t0 = clock_epoch_ns();
-        if (input != 0) {
-            agnosai_genai_span_set_tool_call_id(span, load64(input + AGN_INPUT_CALL_ID));
-            store64(input + AGN_INPUT_SPAN_CTX, self_sc);
-        }
+        if (input != 0) { agnosai_genai_span_set_tool_call_id(span, load64(input + AGN_INPUT_CALL_ID)); }
     }
+    if (input != 0) { store64(input + AGN_INPUT_SPAN_CTX, self_sc); }
     var out = _agnosai_tool_run(t, input, task);
     if (span == 0) { return out; }
     if (input != 0) {
@@ -931,14 +944,14 @@ fn agnosai_tool_execute_for(t, input, task, parent_sc): i64 {
     # tool's 0 into a crash, which is exactly what the first draft did.
     # A 0 output is recorded as an ERROR span: no output is not success.
     var ok = 0;
-    if (out == 0) { agnosai_genai_span_set_error_type(span, str_from("no_output")); }
+    if (out == 0) { agnosai_genai_span_set_error_type(span, str_from_a(ta, "no_output")); }
     else {
         ok = agnosai_tool_output_success(out);
         if (ok != 1) {
             if (agnosai_tool_output_effect(out) == AGNOSAI_TOOL_EFFECT_NONE) {
-                agnosai_genai_span_set_error_type(span, str_from("refused"));
+                agnosai_genai_span_set_error_type(span, str_from_a(ta, "refused"));
             } else {
-                agnosai_genai_span_set_error_type(span, str_from("tool_error"));
+                agnosai_genai_span_set_error_type(span, str_from_a(ta, "tool_error"));
             }
         }
     }

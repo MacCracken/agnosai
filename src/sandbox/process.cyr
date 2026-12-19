@@ -27,6 +27,9 @@
 # trusted command string.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 include "src/log_fields.cyr"
 
 # ---------------------------------------------------------------------------
@@ -335,11 +338,11 @@ fn _agnosai_process_envp_from_a(a, c, src): i64 {
 # ---------------------------------------------------------------------------
 
 # A run's exit code, at DEBUG.
-fn _agnosai_process_log_exit(msg, msg_len, exit_code): i64 {
+fn _agnosai_process_log_exit(msg, msg_len, exit_code, sc): i64 {
     if (sakshi_get_level() < SK_DEBUG) { return 0; }
     var f[AGNOSAI_LOG_FIELDS_BYTES];
     var n = agnosai_log_fields_start_int(&f, exit_code);
-    sakshi_log_kv(SK_DEBUG, msg, msg_len, "exit_code", 9, &f, n);
+    agnosai_log_kv("agnosai::sandbox::process", sc, SK_DEBUG, msg, msg_len, "exit_code", 9, &f, n);
     return 0;
 }
 
@@ -351,11 +354,11 @@ fn _agnosai_process_log_exit(msg, msg_len, exit_code): i64 {
 # the buffers away — it never had them to return. `spawn` does have them, so the
 # blanking is explicit here rather than implicit there.
 fn _agnosai_process_finish(sp, what: Str, out_err): i64 {
-    return _agnosai_process_finish_a(default_alloc(), sp, what, out_err);
+    return _agnosai_process_finish_a(default_alloc(), sp, what, out_err, 0);
 }
 
 # `_agnosai_process_finish`, with the result in `a`.
-fn _agnosai_process_finish_a(a, sp, what: Str, out_err): i64 {
+fn _agnosai_process_finish_a(a, sp, what: Str, out_err, sc): i64 {
     if (agnosai_spawn_status(sp) == AGNOSAI_SPAWN_FAILED) {
         var cw = agnosai_spawn_confine_failure(sp);
         if (cw != 0) {
@@ -380,16 +383,16 @@ fn _agnosai_process_finish_a(a, sp, what: Str, out_err): i64 {
     # this to an error; see the note there.
     if (agnosai_spawn_stdin_write_failed(sp) == 1) {
         var im = str_cat(str_from("failed to write to process stdin: "), what);
-        sakshi_warn(str_data(im), str_len(im));
+        agnosai_log("agnosai::sandbox::process", sc, SK_WARN, str_data(im), str_len(im));
     }
 
     if (agnosai_spawn_timed_out(sp) == 1) {
         var m = str_cat(str_from("sandboxed process timed out, killing: "), what);
-        sakshi_warn(str_data(m), str_len(m));
+        agnosai_log("agnosai::sandbox::process", sc, SK_WARN, str_data(m), str_len(m));
         return agnosai_process_result_new_a(a, str_from_a(a, ""), str_from_a(a, ""), 0 - 1, 1);
     }
 
-    _agnosai_process_log_exit("sandboxed process finished", 26, agnosai_spawn_exit_code(sp));
+    _agnosai_process_log_exit("sandboxed process finished", 26, agnosai_spawn_exit_code(sp), sc);
     return agnosai_process_result_new_a(a, agnosai_spawn_stdout(sp), agnosai_spawn_stderr(sp),
       agnosai_spawn_exit_code(sp), 0);
 }
@@ -424,6 +427,22 @@ fn agnosai_process_execute_argv(c, argv, input: Str, out_err): i64 {
 # environment a config adds to, the captured streams and the result. A per-call arena then
 # keeps nothing on the global heap but an error.
 fn agnosai_process_execute_argv_a(a, c, argv, input: Str, out_err): i64 {
+    return agnosai_process_execute_argv_in_a(a, c, argv, input, out_err, 0);
+}
+
+# `agnosai_process_execute_argv_a` as a `sandbox process` span under `sc`, or with none for 0 (2.6.2).
+fn agnosai_process_execute_argv_in_a(a, c, argv, input: Str, out_err, sc): i64 {
+    var o = _agnosai_sandbox_span_open_a(a, _AGNOSAI_SANDBOX_PROCESS_S, sc);
+    var r = _agnosai_process_execute_argv_a(a, c, argv, input, out_err, agnosai_span_open_ctx(o, sc));
+    if (r == 0) { _agnosai_sandbox_span_close(o, 0, 0, 0); }
+    else {
+        _agnosai_sandbox_span_close(o, 1, agnosai_process_result_exit_code(r),
+          agnosai_process_result_timed_out(r));
+    }
+    return r;
+}
+
+fn _agnosai_process_execute_argv_a(a, c, argv, input: Str, out_err, sc): i64 {
     if (vec_len(argv) == 0) {
         store64(out_err, agnosai_error_sandbox(str_from("empty argv")));
         return 0;
@@ -440,7 +459,7 @@ fn agnosai_process_execute_argv_a(a, c, argv, input: Str, out_err): i64 {
 
     if (sakshi_get_level() >= SK_DEBUG) {
         var dm = str_cat_a(a, str_from_a(a, "spawning sandboxed process (argv mode): "), exe);
-        sakshi_debug(str_data(dm), str_len(dm));
+        agnosai_log("agnosai::sandbox::process", sc, SK_DEBUG, str_data(dm), str_len(dm));
     }
 
     var ok: i64[1];
@@ -452,7 +471,7 @@ fn agnosai_process_execute_argv_a(a, c, argv, input: Str, out_err): i64 {
     }
     var sp = agnosai_spawn_capture_confined_net_a(a, load64(raw), raw, _agnosai_process_envp_a(a, c),
       input, load64(c + AGN_PRC_TIMEOUT_MS), wd, cf, load64(c + AGN_PRC_NETWORK));
-    return _agnosai_process_finish_a(a, sp, exe, out_err);
+    return _agnosai_process_finish_a(a, sp, exe, out_err, sc);
 }
 
 # Run a command string through the configured executable.
@@ -481,7 +500,7 @@ fn agnosai_process_execute(c, command: Str, input: Str, out_err): i64 {
     store64(raw + (vec_len(args) + 2) * 8, 0);
 
     var dm = str_cat(str_from("spawning sandboxed process: "), exe);
-    sakshi_debug(str_data(dm), str_len(dm));
+    agnosai_log("agnosai::sandbox::process", 0, SK_DEBUG, str_data(dm), str_len(dm));
 
     var ok: i64[1];
     var cf = agnosai_confinement_resolve(load64(c + AGN_PRC_CONFINE), &ok);

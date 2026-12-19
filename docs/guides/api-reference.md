@@ -145,46 +145,55 @@ honoured). The spans follow the OTel GenAI semantic conventions, pinned at
 
 | span | kind | one per |
 |---|---|---|
+| `{method} {route}` | SERVER | request a guarded route answers (2.6.2) |
 | `invoke_workflow {crew name}` | INTERNAL | crew run |
+| `select_agent` | INTERNAL | task, the pick of its agent (2.6.2) |
 | `invoke_agent {agent name}` | INTERNAL | task |
 | `chat {model}` | CLIENT | inference attempt (hoosh call) |
 | `execute_tool {tool name}` | INTERNAL | tool call |
+| `sandbox {process, python, oci or wasm}` | INTERNAL | sandbox run (2.6.2) |
+| `cancel_crew` | INTERNAL | cancel (2.6.2) |
 
-Within a crew they form one trace: each task is the workflow's child, and each
-inference is its task's child. Since 2.3.8 each `chat` call sends `traceparent`
-to the gateway, naming its own span, so hoosh 2.10.3 and later record theirs as
-its child and the trace runs on to the provider. With telemetry off nothing is
-sent.
+They form one trace ([ADR 042](../adr/042-every-request-is-a-span-and-a-log-line-names-it.md)): a crew is the child of
+the request that started it, each task and each pick of an agent the crew's, each inference and tool call its task's,
+and a sandbox run its tool's. Since 2.3.8 each `chat` call sends `traceparent` to the gateway, naming its own span, so
+hoosh 2.10.3 and later record theirs as its child and the trace runs on to the provider.
 
-agnosai's own server records no span per HTTP request (roadmap B7). A program
-that embeds agnosai and serves its own HTTP can record one through the same
-exporter: `agnosai_http_server_span_a` builds a SERVER span named
-`<method> <route>` with the HTTP semantic-convention attributes, and
-`agnosai_telemetry_record_span_in` records it
+**A request gets a span once it is routed and authorized, on a route a credential guards.** The probes, the Agent Card,
+a 404, a 401 and a 429 get none. The span is named by the route's pattern, `GET /api/v1/crews/{id}`. A 5xx marks it an
+error, and any other status leaves its status unset. A request to `/mcp` carries its method as `mcp.method.name` and one
+to `/a2a` as `rpc.method`. A stream's span ends with the stream.
+
+A program that embeds agnosai and serves its own HTTP records its own, through the same exporter:
+`agnosai_http_server_span_a` builds the span and `agnosai_telemetry_record_span_in` records it
 ([ADR 024](../adr/024-an-embedding-consumer-records-http-server-spans.md)).
 
-**A W3C `traceparent` header joins the caller's trace** on the three routes
-that start traced work:
+**A W3C `traceparent` header joins the request to the caller's trace**, on every guarded route, and a `tracestate` beside
+it is carried onto each span and on to the gateway. Header names are case-insensitive.
 
-- `POST /api/v1/crews` — the crew's workflow span is the header's child;
-- `POST /api/v1/a2a/receive` — the delegated crew joins the delegating
-  system's trace;
-- `POST /mcp` with method `tools/call` — the tool span is the header's child.
+**`AGNOSAI_OTEL_INBOUND` says what a caller's header is worth** (2.6.2), read at start:
 
-Every other route ignores it. The header name is case-insensitive.
+| Value | What a request's `traceparent` does |
+|---|---|
+| `honour`, the default | The request joins its trace and keeps its sampling decision |
+| `restart` | The request starts a trace of its own, sampled, linked to the caller's span |
+| `record` | The request joins its trace, and is recorded whatever it says of sampling |
+
+Any other value is read as `restart`, with a warning. A server that strangers can reach wants `restart`.
 
 - **It never changes a response.** A missing, malformed or unsupported
   `traceparent` (anything but W3C Trace Context Level 1 version `00`: 55 bytes,
   lowercase hex, non-zero ids) is never a 4xx. The work simply starts a new
   trace.
-- **Sampling is ParentBased**, the OTel SDK default: a `traceparent` whose
-  trace-flags byte has the sampled bit clear (`-00`) suppresses that crew's
+- **Sampling is ParentBased** under `honour`, the OTel SDK default: a `traceparent` whose
+  trace-flags byte has the sampled bit clear (`-00`) suppresses the request's
   spans entirely.
-- ⚠ **The header is trusted as-is.** Any client that can reach these routes
+- ⚠ **Under `honour` the header is trusted as it is.** Any client that can reach a guarded route
   chooses the trace its spans join, and `-00` is a caller-controlled off switch
   for that work's spans (logs, audit and metrics are unaffected). See the
   [threat model](../development/threat-model.md), surface 7.
-- **No span is exported without `OTEL_EXPORTER_OTLP_ENDPOINT`**, header or not.
+- **No span is exported without a collector configured**, header or not. The caller's `traceparent` and
+  `tracestate` then go on to the gateway as they came (2.6.2).
 - **A tool's arguments and result** go on its `execute_tool` span only with
   `AGNOSAI_OTEL_CAPTURE_TOOL_CONTENT=1`, as either can hold what the tool was pointed at. Each is
   filtered by `AGNOSAI_OUTPUT_REDACT` when that is on, and cut at 4 KiB.
@@ -192,8 +201,24 @@ Every other route ignores it. The header name is case-insensitive.
   `gen_ai.workflow.name` attribute). The convention requires that name to be
   low-cardinality, so a client that puts run-specific text in every crew's name
   inflates span-name cardinality in its backend.
-- agnosai does not yet send `traceparent` onward to hoosh: hoosh 2.7.1 would
-  reuse the chat span's id as its own. That waits on a hoosh fix.
+
+### Log lines
+
+agnosai writes one JSON object a line to stderr, with a collector configured or without (2.6.2: through 2.6.1 a
+collector turned the lines to plain text).
+
+```json
+{"timestamp":"2026-12-18T21:48:45.878787Z","level":"WARN",
+ "fields":{"message":"hoosh transport error: CONNECT","url":"http://127.0.0.1:8088"},
+ "target":"agnosai::llm::hoosh",
+ "trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"d6db2e8a2c4155fa","trace_flags":"01"}
+```
+
+`target` is the module the line came from. `trace_id`, `span_id` and `trace_flags` name the span it was written in, as
+OpenTelemetry's log-correlation convention spells them, and are absent from a line in no span. Lines from a request, its
+crew, its tasks, their chat calls and tools, and a sandbox have them. Lines from start-up, the rate limiter,
+authentication, the event bus and the stores do not. With no collector the ids are the caller's, when it sent a
+`traceparent`. `RUST_LOG` sets the level: `debug`, or `agnosai=debug`.
 
 ---
 

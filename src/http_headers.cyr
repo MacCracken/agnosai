@@ -136,3 +136,37 @@ fn agnosai_http_header_value_ok(v): i64 {
     }
     return 1;
 }
+
+# The value of the header `name` (a cstr, any case), every line of it joined with `,` in the order
+# they came, which RFC 9110 §5.3 says a list field's lines mean, a Str in `a`; or 0 when the request
+# has none, or when `h` is 0 (2.6.2: W3C's `tracestate` may come on several).
+fn agnosai_http_header_joined_a(a, h, name): i64 {
+    var lines = agnosai_http_header_lines(h, name);
+    if (lines == 0) { return 0; }
+    if (lines == 1) { return str_from_a(a, agnosai_http_header_a(a, h, name)); }
+    var buf = load64(h + AGN_HH_BUF);
+    var end = load64(h + AGN_HH_END);
+    var nlen = strlen(name);
+    var sb = str_builder_new_a(a);
+    var seen = 0;
+    var i = 0;
+    while (i < end && load8(buf + i) != 10) { i = i + 1; }
+    i = i + 1;
+    while (i < end) {
+        var e = i;
+        while (e < end && load8(buf + e) != 10) { e = e + 1; }
+        if (e - i > nlen && load8(buf + i + nlen) == 58 && _agnosai_hh_iceq(buf + i, name, nlen) == 1) {
+            var vs = i + nlen + 1;
+            var ve = e;
+            while (vs < ve && (load8(buf + vs) == 32 || load8(buf + vs) == 9)) { vs = vs + 1; }
+            while (ve > vs && (load8(buf + ve - 1) == 13 || load8(buf + ve - 1) == 32 || load8(buf + ve - 1) == 9)) {
+                ve = ve - 1;
+            }
+            if (seen > 0) { str_builder_add_cstr_a(a, sb, ","); }
+            str_builder_add_a(a, sb, str_new_a(a, buf + vs, ve - vs));
+            seen = seen + 1;
+        }
+        i = e + 1;
+    }
+    return str_builder_build_a(a, sb);
+}

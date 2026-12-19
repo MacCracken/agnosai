@@ -7,6 +7,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.2] — 2026-12-18
+
+The tracing export, finished: every request a guarded route answers is a span, with its crew, the pick of each agent,
+each tool and each sandbox run under it; a log line names its module and its span; and the operator says what a caller's
+trace is worth ([ADR 042](docs/adr/042-every-request-is-a-span-and-a-log-line-names-it.md)). With it, the spans the Rust
+line had are all here, and `personality` is the last of the port.
+
+### ⚠ Behaviour changes
+
+- **stderr stays JSON with a collector configured.** Through 2.6.1 setting `OTEL_EXPORTER_OTLP_ENDPOINT` turned the log
+  to plain text, as the Rust line's did, which broke whatever parsed it.
+- **A log line's `target` is its module's path**, `agnosai::server::serve`, where every line said `agnosai`. A filter on
+  `target == "agnosai"` now matches only the binary's own lines and a dependency's.
+- **A crew from a request is the child of the request's span**, not of the caller's, so a query for root
+  `invoke_workflow` spans finds only crews no request started. A task is three spans where it was two.
+- **With no collector configured, a caller's `traceparent` goes on to the gateway**, as the W3C recommendation has a
+  service that records nothing do. Through 2.6.1 it was dropped.
+- **The exporter's ring holds 1,024 spans**, from 256.
+
+### Added
+
+- **`AGNOSAI_OTEL_INBOUND=honour|restart|record`** (`agnosai_telemetry_set_inbound`): whether a request joins its
+  caller's trace, starts its own and links to it, or joins it whatever the caller says of sampling. Any other value is
+  read as `restart`, with a warning.
+- **router**: a SERVER span for each request a guarded route answers, named by the route's pattern
+  (`agnosai_route_pattern`), begun by `agnosai_route_span_open_a` and ended by `agnosai_route_span_close`, or with its
+  stream. A probe, the Agent Card, a 404, a 401 and a 429 get none, as anyone can send those.
+- **The steps**, each a span under the one it happens in: `select_agent`; `sandbox process`, `python`, `oci` and `wasm`;
+  `cancel_crew`; and for a consumer that calls them, `delegate_tasks` and `estimate_crew_cost`. Each comes of an `_in`
+  form that takes the span context it runs under.
+- **telemetry**: `src/telemetry/opspan.cyr`, a span that is a name, a kind and up to eight attributes
+  (`agnosai_span_new_a`, `agnosai_span_set_str`, `_int`, `_f64`), and an open one (`agnosai_span_open_a`,
+  `agnosai_span_open_internal_a`, `agnosai_span_close`, `agnosai_span_close_error`). `_a` forms of the four GenAI
+  constructors and of `agnosai_telemetry_span_ctx`.
+- **`chat`** carries `gen_ai.request.max_tokens`, `gen_ai.request.temperature` and `gen_ai.response.finish_reasons`;
+  **`invoke_agent`** the tokens of every call its task made; **`invoke_workflow`** `agnosai.crew.process`; an `/mcp`
+  request `mcp.method.name`, and an `/a2a` one `rpc.method`.
+- **`tracestate`** is carried onto every span of its trace and on to the gateway, and **`Span.flags`** says whether a
+  span's parent is in another process. `agnosai_crew_with_span_context` runs a crew under a context its caller holds.
+- **`src/log.cyr`** (new, port-local): `agnosai_log` and `agnosai_log_kv`, which every log line goes out through, with
+  its module's `target` and its span. The JSON line carries `trace_id`, `span_id` and `trace_flags` for one in a span.
+  A consumer with a sakshi hook of its own sees what it saw.
+- **`scripts/check-log-lengths.py`** also fails a log call that names another module, or that goes round `src/log.cyr`.
+- **`agnosai_http_header_joined_a`**: every line of a list header as one value.
+- **`tests/telemetry_spans.tcyr`** and **`tests/telemetry_steps.tcyr`** (new), and `tests/span_helpers.cyr`, which reads an
+  exported batch. **`benches/traced.bcyr`** (new), and five rows at the end of `benches/telemetry.bcyr`.
+
+### Changed
+
+- The HTTP server span left the GenAI record, as ADR 024 said a third kind of span would have it do. Its constructor and
+  accessors are unchanged.
+- 129 log calls in 56 modules go through `src/log.cyr`. The `[lib.guard]` profile gains it, as both its modules log.
+
+### Fixed
+
+- **A SIGTERM killed the server where it stood when a collector was configured**, with nothing drained and the spans still
+  in the ring lost. The exporter's thread was made before the signals were blocked, so it took the signal, whose default
+  is to end the process. A crew that `AGNOSAI_STATE_DIR` resumed at start-up ran on such a thread too. The binary blocks
+  both signals before it makes any thread (`agnosai_serve_block_signals`), and the exporter's own thread blocks every one,
+  for a program that embeds it.
+- **A traced request keeps nothing on the global heap**, where each span left its record and its context there for good.
+  Both are in the arena of the work they describe now.
+- **A full exporter ring leaked each time it filled**, when its spans were over about 700 bytes: its arenas were fixed,
+  and spilled to the heap that is never freed. They grow now, and keep what they grew to.
+- **`tests/orch_lifecycle.tcyr` failed now and then on a busy machine.** It took two tasks to be at once by timing, and
+  the slow one's thread could start after the three instant ones had ended. The test makes them meet.
+
+### Performance
+
+Against 2.6.1, interleaved, the best of each side's rounds. The machine's clock is `hpet`, about 1.7 µs a read, and a span
+reads it as it begins and as it ends, so a span costs less where the clock does.
+
+- **With telemetry off a crew costs what it did**: `run_crew_1_task_sequential` 76.4 → 76.4 µs,
+  `run_crew_10_tasks_sequential` 334.5 → 334.7 µs, `run_crew_10_tasks_parallel_4` 425.0 → 425.8 µs.
+- **A request that sends a `traceparent` pays for its parse on every guarded route**, where only a crew's did:
+  `route_get_crew_untraced` 1.23 → 1.56 µs. One that sends none does not.
+- **A span that is recorded costs about 19 µs, its encoding in it**: `route_get_crew_traced`, which had no span and has one,
+  1.3 → 20.5 µs; `route_crew_2_tasks_traced`, six spans where it was three, 394 → 450 µs (+14%);
+  `run_crew_10_tasks_sequential_traced`, with ten more, 610 → 798 µs (+31%).
+- `tool_execute_no_gate` 27 → 32 ns: a tool's call now holds its caller's span context with telemetry off too.
+- New rows: `span_step_off` 48 ns, `span_step_on` 12.7 µs, `log_line_json` 931 ns, `log_line_json_in_a_span` 1.39 µs,
+  `otlp_encode_server_span` 9.56 µs.
+
 ## [2.6.1] — 2026-11-13
 
 Server edges: a stream ends when its client leaves or the server stops, and a stop drains what is in flight

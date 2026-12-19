@@ -47,20 +47,11 @@
 
 # The 64 outbound TLS permits (ADR 033).
 include "src/tls_permit.cyr"
+# The span record of everything but the four GenAI operations, and the span kinds.
+include "src/telemetry/opspan.cyr"
 
 # The default path when the endpoint carries none, per the OTLP/HTTP spec.
 var AGNOSAI_OTLP_DEFAULT_PATH = "/v1/traces";
-
-# OTel `SpanKind`. INTERNAL is 1 and CLIENT is 3 — the numbers are the wire
-# values, not an ordering.
-enum AgnosaiOtlpSpanKind {
-    AGNOSAI_OTLP_KIND_UNSPECIFIED = 0;
-    AGNOSAI_OTLP_KIND_INTERNAL = 1;
-    AGNOSAI_OTLP_KIND_SERVER = 2;
-    AGNOSAI_OTLP_KIND_CLIENT = 3;
-    AGNOSAI_OTLP_KIND_PRODUCER = 4;
-    AGNOSAI_OTLP_KIND_CONSUMER = 5;
-}
 
 # OTel `Status.code`. ⚠ UNSET is 0 and is NOT the same as OK — a collector
 # treats UNSET as "no opinion" and OK as an explicit success assertion.
@@ -70,8 +61,14 @@ enum AgnosaiOtlpStatusCode {
     AGNOSAI_OTLP_STATUS_ERROR = 2;
 }
 
-# Export context heap layout — 56 bytes. The identity and timing a span record
-# does not carry: the exporter supplies them at enqueue time.
+# `Span.flags` (2.6.2): the low byte is the W3C trace flags, bit 8 says the sender knows whether the
+# span's parent is in another process, and bit 9 that it is. Without bit 8 a collector reads
+# "unknown", which is what every span through 2.6.1 said.
+const AGNOSAI_OTLP_FLAG_HAS_IS_REMOTE = 256;
+const AGNOSAI_OTLP_FLAG_IS_REMOTE = 512;
+
+# Export context heap layout. The identity and timing a span record does not carry: the recorder
+# supplies them at enqueue time.
 #
 # `PARENT_SPAN_ID` is 0 for a root span, and the encoder then omits the
 # `parentSpanId` key entirely rather than sending sixteen zeros (ADR 023).
@@ -83,14 +80,20 @@ enum AgnosaiOtlpCtxOff {
     AGN_OTC_END_NS = 32;
     AGN_OTC_STATUS = 40;
     AGN_OTC_PARENT_SPAN_ID = 48;
-    AGN_OTC_SIZE = 56;
+    # `Span.flags`, and the trace's `tracestate`, a Str or 0 (2.6.2).
+    AGN_OTC_FLAGS = 56;
+    AGN_OTC_TRACE_STATE = 64;
+    # A span context this span is linked to, or 0: the caller's, under `restart` (ADR 042).
+    AGN_OTC_LINK = 72;
+    AGN_OTC_SIZE = 80;
 }
 
-# Fill an export context at `c`, which must hold `AGN_OTC_SIZE` bytes.
+# Fill an export context at `c`, which must hold `AGN_OTC_SIZE` bytes: a sampled span whose parent,
+# if it has one, is in this process, with no `tracestate` and no link.
 #
 # Split from the constructor so the recorder can build the context in a stack
 # buffer: `agnosai_otlp_ring_enqueue` encodes it and keeps nothing, so a heap
-# copy would be 56 bytes on the no-free global bump per span for nothing.
+# copy would be bytes on the no-free global bump per span for nothing.
 fn _agnosai_otlp_ctx_fill(c, trace_hi, trace_lo, span_id, parent_span_id, start_ns, end_ns,
   status): i64 {
     store64(c + AGN_OTC_TRACE_HI, trace_hi);
@@ -100,6 +103,9 @@ fn _agnosai_otlp_ctx_fill(c, trace_hi, trace_lo, span_id, parent_span_id, start_
     store64(c + AGN_OTC_END_NS, end_ns);
     store64(c + AGN_OTC_STATUS, status);
     store64(c + AGN_OTC_PARENT_SPAN_ID, parent_span_id);
+    store64(c + AGN_OTC_FLAGS, AGNOSAI_OTLP_FLAG_HAS_IS_REMOTE | 1);
+    store64(c + AGN_OTC_TRACE_STATE, 0);
+    store64(c + AGN_OTC_LINK, 0);
     return c;
 }
 
@@ -285,7 +291,11 @@ fn agnosai_otlp_add_span_id(sb, id): i64 {
 # The `traceparent` header is `version-traceid-parentid-flags`:
 # `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01` — 55 bytes.
 
-# Span context heap layout — 32 bytes.
+# Span context heap layout — 56 bytes.
+#
+# `STATE` is the trace's `tracestate`, a Str or 0, which every span of the trace carries on as it
+# came. `REMOTE` is 1 for a context read from a header, so its span is in another process. `SPAN` is
+# the open span the context is of, so code handed the context can add to it, or 0 (2.6.2).
 enum AgnosaiSpanContextOff {
     AGN_SPC_TRACE_HI = 0;
     AGN_SPC_TRACE_LO = 8;
@@ -293,7 +303,10 @@ enum AgnosaiSpanContextOff {
     # The W3C trace-flags byte. Bit 0 is `sampled`; the others are kept as they
     # arrived and passed on to children.
     AGN_SPC_FLAGS = 24;
-    AGN_SPC_SIZE = 32;
+    AGN_SPC_STATE = 32;
+    AGN_SPC_REMOTE = 40;
+    AGN_SPC_SPAN = 48;
+    AGN_SPC_SIZE = 56;
 }
 
 # The exact length of a version-00 `traceparent`.
@@ -301,11 +314,18 @@ var AGNOSAI_TRACEPARENT_LEN = 55;
 
 # A span context from its parts.
 fn agnosai_otlp_span_context_new(trace_hi, trace_lo, span_id, flags): i64 {
-    var sc = alloc(AGN_SPC_SIZE);
+    return _agnosai_otlp_span_context_fill(alloc(AGN_SPC_SIZE), trace_hi, trace_lo, span_id, flags);
+}
+
+# Fill a span context at `sc` from its parts: in this process, with no `tracestate` and no open span.
+fn _agnosai_otlp_span_context_fill(sc, trace_hi, trace_lo, span_id, flags): i64 {
     store64(sc + AGN_SPC_TRACE_HI, trace_hi);
     store64(sc + AGN_SPC_TRACE_LO, trace_lo);
     store64(sc + AGN_SPC_SPAN_ID, span_id);
     store64(sc + AGN_SPC_FLAGS, flags);
+    store64(sc + AGN_SPC_STATE, 0);
+    store64(sc + AGN_SPC_REMOTE, 0);
+    store64(sc + AGN_SPC_SPAN, 0);
     return sc;
 }
 
@@ -332,6 +352,61 @@ fn agnosai_otlp_span_context_flags(sc): i64 {
 # 1 when the context's `sampled` flag is set.
 fn agnosai_otlp_span_context_sampled(sc): i64 {
     return load64(sc + AGN_SPC_FLAGS) & 1;
+}
+
+# The trace's `tracestate`, a Str, or 0 (2.6.2).
+fn agnosai_otlp_span_context_state(sc): i64 {
+    if (sc == 0) { return 0; }
+    return load64(sc + AGN_SPC_STATE);
+}
+
+# 1 when the context came from another process, 0 for a span of this one and for no context (2.6.2).
+fn agnosai_otlp_span_context_remote(sc): i64 {
+    if (sc == 0) { return 0; }
+    return load64(sc + AGN_SPC_REMOTE);
+}
+
+# The open span `sc` is the context of, or 0 (2.6.2): what `agnosai_span_set_str` and its siblings
+# take. It is there while that span is open, and 0 for a context from a header.
+fn agnosai_otlp_span_context_span(sc): i64 {
+    if (sc == 0) { return 0; }
+    return load64(sc + AGN_SPC_SPAN);
+}
+
+# Say which open span `sc` is the context of. Answers `sc`.
+fn agnosai_otlp_span_context_of(sc, span): i64 {
+    if (sc != 0) { store64(sc + AGN_SPC_SPAN, span); }
+    return sc;
+}
+
+# The most of a `tracestate` agnosai carries on: what W3C Trace Context asks a vendor to propagate at
+# the least. A longer one loses whole members off its right end, the oldest, which the same section
+# allows; a member is never cut.
+const AGNOSAI_TRACESTATE_MAX = 512;
+
+# Give `sc` the trace's `tracestate`: `state`, cut to `AGNOSAI_TRACESTATE_MAX`, copied into `a`.
+# Answers `sc`.
+#
+# **Carried, not read.** Its members are other vendors', so they go on as they came. One holding a
+# byte no header may (anything but visible ASCII, space and tab) is dropped whole: it goes into an
+# outbound request's headers, and the spec has a receiver discard a `tracestate` it cannot parse.
+fn agnosai_otlp_span_context_with_state_a(a, sc, state: Str): i64 {
+    if (sc == 0 || state == 0) { return sc; }
+    var d = str_data(state);
+    var n = str_len(state);
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(d + i);
+        if (c != 9 && (c < 32 || c > 126)) { return sc; }
+    }
+    if (n > AGNOSAI_TRACESTATE_MAX) {
+        n = AGNOSAI_TRACESTATE_MAX;
+        # Back to the last comma at or before the limit: what precedes it is whole members.
+        while (n > 0 && load8(d + n) != 44) { n = n - 1; }
+    }
+    while (n > 0 && (load8(d + n - 1) == 32 || load8(d + n - 1) == 9 || load8(d + n - 1) == 44)) { n = n - 1; }
+    if (n == 0) { return sc; }
+    store64(sc + AGN_SPC_STATE, str_clone_a(a, str_new_a(a, d, n)));
+    return sc;
 }
 
 # The value of one LOWERCASE hex digit, or -1.
@@ -393,10 +468,10 @@ fn agnosai_otlp_span_context_parse_a(a, tp: Str): i64 {
 
     var sc = alloc_via(a, AGN_SPC_SIZE);
     if (sc == 0) { return 0; }
-    store64(sc + AGN_SPC_TRACE_HI, hi);
-    store64(sc + AGN_SPC_TRACE_LO, lo);
-    store64(sc + AGN_SPC_SPAN_ID, span);
-    store64(sc + AGN_SPC_FLAGS, flags);
+    _agnosai_otlp_span_context_fill(sc, hi, lo, span, flags);
+    # Read from text, so its span is in whatever process wrote it. A caller that formatted one of
+    # its own says otherwise (`agnosai_crew_with_span_context`).
+    store64(sc + AGN_SPC_REMOTE, 1);
     return sc;
 }
 
@@ -417,7 +492,15 @@ fn agnosai_otlp_span_context_parse(tp: Str): i64 {
 # failed `getrandom` leaves the fresh allocation's zeros, which the same guards
 # turn into a valid if unremarkable id — telemetry degrades, the work does not.
 fn agnosai_otlp_span_context_child(parent): i64 {
-    var sc = alloc(AGN_SPC_SIZE);
+    return agnosai_otlp_span_context_child_a(default_alloc(), parent);
+}
+
+# `agnosai_otlp_span_context_child` in `a` (2.6.2). 0 when `a` is exhausted. A child carries its
+# parent's `tracestate` on, and is in this process whatever its parent is.
+fn agnosai_otlp_span_context_child_a(a, parent): i64 {
+    var sc = alloc_via(a, AGN_SPC_SIZE);
+    if (sc == 0) { return 0; }
+    _agnosai_otlp_span_context_fill(sc, 0, 0, 0, 0);
     if (parent == 0) {
         random_bytes(sc, 24);
         if (agnosai_otlp_trace_id_is_zero(load64(sc + AGN_SPC_TRACE_HI),
@@ -429,6 +512,7 @@ fn agnosai_otlp_span_context_child(parent): i64 {
         store64(sc + AGN_SPC_TRACE_HI, load64(parent + AGN_SPC_TRACE_HI));
         store64(sc + AGN_SPC_TRACE_LO, load64(parent + AGN_SPC_TRACE_LO));
         store64(sc + AGN_SPC_FLAGS, load64(parent + AGN_SPC_FLAGS));
+        store64(sc + AGN_SPC_STATE, load64(parent + AGN_SPC_STATE));
         random_bytes(sc + AGN_SPC_SPAN_ID, 8);
     }
     if (load64(sc + AGN_SPC_SPAN_ID) == 0) { store64(sc + AGN_SPC_SPAN_ID, 1); }
@@ -487,6 +571,28 @@ fn _agnosai_otlp_attr_int(sb, k, v): i64 {
     return _agnosai_otlp_attr_int_a(default_alloc(), sb, k, v);
 }
 
+# One double attribute, `bits` an f64's: `{"key":"k","value":{"doubleValue":0.7}}` (2.6.2). bayan's
+# number writer, as `hoosh`'s request body uses, so a span says the temperature the request did.
+fn _agnosai_otlp_attr_f64_a(a, sb, k, bits): i64 {
+    str_builder_add_cstr_a(a, sb, "{\"key\":\"");
+    str_builder_add_cstr_a(a, sb, k);
+    str_builder_add_cstr_a(a, sb, "\",\"value\":{\"doubleValue\":");
+    str_builder_add_a(a, sb, bayan_json_v_build_a(a, bayan_json_v_float_new_a(a, bits)));
+    str_builder_add_cstr_a(a, sb, "}}");
+    return 0;
+}
+
+# A one-entry `string[]` attribute (2.6.2):
+# `{"key":"k","value":{"arrayValue":{"values":[{"stringValue":"v"}]}}}`.
+fn _agnosai_otlp_attr_str1_a(a, sb, k, v: Str): i64 {
+    str_builder_add_cstr_a(a, sb, "{\"key\":\"");
+    str_builder_add_cstr_a(a, sb, k);
+    str_builder_add_cstr_a(a, sb, "\",\"value\":{\"arrayValue\":{\"values\":[{\"stringValue\":");
+    _agnosai_otlp_json_str_a(a, sb, v);
+    str_builder_add_cstr_a(a, sb, "}]}}}");
+    return 0;
+}
+
 # Append one string attribute from the span, with a leading comma when anything
 # has already been written. Returns the updated "have written one" flag.
 #
@@ -522,18 +628,20 @@ fn _agnosai_otlp_emit_int_a(a, sb, span, key, wrote): i64 {
 # is built from CLIENT/SERVER pairs, so a mislabelled inference span drops the
 # provider edge. Before ADR 023 the chat call was named `gen_ai.invoke_agent`
 # and the kind keyed on that name; `invoke_agent` is now the INTERNAL task span.
+#
+# A plain span (`telemetry/opspan.cyr`) says its own: a request this process answered is SERVER, the
+# other end of a CLIENT/SERVER pair (2.1.7, ADR 024).
 fn agnosai_otlp_span_kind(span): i64 {
+    if (agnosai_span_is_plain(span) == 1) { return load64(span + AGN_OPS_KIND); }
     if (streq(agnosai_genai_span_name(span), AGNOSAI_GENAI_OP_CHAT) == 1) {
         return AGNOSAI_OTLP_KIND_CLIENT;
     }
-    # A request this process answered (2.1.7, ADR 024): the server end of a CLIENT/SERVER pair.
-    if (agnosai_span_is_http_server(span) == 1) { return AGNOSAI_OTLP_KIND_SERVER; }
     return AGNOSAI_OTLP_KIND_INTERNAL;
 }
 
 # --- encoding -------------------------------------------------------------
 
-# Encode one genai span as an OTLP/JSON `Span` object.
+# Encode one span, GenAI or plain, as an OTLP/JSON `Span` object.
 #
 # Only attributes the span actually carries are emitted — an absent attribute is
 # omitted rather than sent as null, because OTLP has no null attribute value and
@@ -551,7 +659,43 @@ fn agnosai_otlp_span_json(span, ctx): i64 {
 # convenience wrapper above allocates on the global, which is exactly what the
 # ring exists to avoid.
 fn _agnosai_otlp_span_json_into_a(a, sb, span, ctx): i64 {
-    if (agnosai_span_is_http_server(span) == 1) { return _agnosai_otlp_http_span_json_into_a(a, sb, span, ctx); }
+    var plain = agnosai_span_is_plain(span);
+    _agnosai_otlp_span_open_a(a, sb, ctx);
+    # `<operation> <subject>` (ADR 023), written as two escaped parts inside one
+    # pair of quotes — `agnosai_genai_span_full_name_a` builds the same string,
+    # and this avoids building it. The operation is the span's own `Str`, so
+    # nothing here allocates a name. (Until 2026-08-12 a bare `str_from` of the
+    # name was the last per-span allocation on the global bump.)
+    var name = 0;
+    var subject = 0;
+    if (plain == 1) {
+        name = load64(span + AGN_OPS_NAME);
+        subject = load64(span + AGN_OPS_SUBJECT);
+    } else {
+        name = agnosai_genai_span_attr_str(span, AGNOSAI_GENAI_OPERATION_NAME);
+        subject = agnosai_genai_span_name_suffix(span);
+    }
+    _agnosai_otlp_putc_a(a, sb, 34);
+    _agnosai_otlp_json_body_a(a, sb, name);
+    if (subject != 0 && str_len(subject) > 0) {
+        _agnosai_otlp_putc_a(a, sb, 32);
+        _agnosai_otlp_json_body_a(a, sb, subject);
+    }
+    _agnosai_otlp_putc_a(a, sb, 34);
+    str_builder_add_cstr_a(a, sb, ",\"kind\":");
+    str_builder_add_int_a(a, sb, agnosai_otlp_span_kind(span));
+    str_builder_add_cstr_a(a, sb, ",\"startTimeUnixNano\":\"");
+    str_builder_add_int_a(a, sb, load64(ctx + AGN_OTC_START_NS));
+    str_builder_add_cstr_a(a, sb, "\",\"endTimeUnixNano\":\"");
+    str_builder_add_int_a(a, sb, load64(ctx + AGN_OTC_END_NS));
+    str_builder_add_cstr_a(a, sb, "\",\"attributes\":[");
+    if (plain == 1) { _agnosai_otlp_plain_attrs_a(a, sb, span); }
+    else { _agnosai_otlp_genai_attrs_a(a, sb, span); }
+    return _agnosai_otlp_span_close_a(a, sb, ctx);
+}
+
+# A span object up to its name's value: the identity, the `tracestate` and the parent.
+fn _agnosai_otlp_span_open_a(a, sb, ctx): i64 {
     str_builder_add_cstr_a(a, sb, "{\"traceId\":\"");
     agnosai_otlp_add_trace_id_a(a, sb, load64(ctx + AGN_OTC_TRACE_HI),
       load64(ctx + AGN_OTC_TRACE_LO));
@@ -564,29 +708,53 @@ fn _agnosai_otlp_span_json_into_a(a, sb, span, ctx): i64 {
         str_builder_add_cstr_a(a, sb, "\",\"parentSpanId\":\"");
         agnosai_otlp_add_span_id_a(a, sb, parent);
     }
-    str_builder_add_cstr_a(a, sb, "\",\"name\":");
-    # `<operation> <subject>` (ADR 023), written as two escaped parts inside one
-    # pair of quotes — `agnosai_genai_span_full_name_a` builds the same string,
-    # and this avoids building it. The operation is the span's own `Str`, so
-    # nothing here allocates a name. (Until 2026-08-12 a bare `str_from` of the
-    # name was the last per-span allocation on the global bump.)
-    _agnosai_otlp_putc_a(a, sb, 34);
-    _agnosai_otlp_json_body_a(a, sb, agnosai_genai_span_attr_str(span,
-        AGNOSAI_GENAI_OPERATION_NAME));
-    var suffix = agnosai_genai_span_name_suffix(span);
-    if (suffix != 0) {
-        _agnosai_otlp_putc_a(a, sb, 32);
-        _agnosai_otlp_json_body_a(a, sb, suffix);
+    str_builder_add_cstr_a(a, sb, "\",");
+    var state = load64(ctx + AGN_OTC_TRACE_STATE);
+    if (state != 0) {
+        str_builder_add_cstr_a(a, sb, "\"traceState\":");
+        _agnosai_otlp_json_str_a(a, sb, state);
+        str_builder_add_cstr_a(a, sb, ",");
     }
-    _agnosai_otlp_putc_a(a, sb, 34);
-    str_builder_add_cstr_a(a, sb, ",\"kind\":");
-    str_builder_add_int_a(a, sb, agnosai_otlp_span_kind(span));
-    str_builder_add_cstr_a(a, sb, ",\"startTimeUnixNano\":\"");
-    str_builder_add_int_a(a, sb, load64(ctx + AGN_OTC_START_NS));
-    str_builder_add_cstr_a(a, sb, "\",\"endTimeUnixNano\":\"");
-    str_builder_add_int_a(a, sb, load64(ctx + AGN_OTC_END_NS));
-    str_builder_add_cstr_a(a, sb, "\",\"attributes\":[");
+    str_builder_add_cstr_a(a, sb, "\"name\":");
+    return 0;
+}
 
+# A span object from the end of its attributes: its link when it has one, its status and its flags.
+fn _agnosai_otlp_span_close_a(a, sb, ctx): i64 {
+    str_builder_add_cstr_a(a, sb, "]");
+    var link = load64(ctx + AGN_OTC_LINK);
+    if (link != 0) {
+        str_builder_add_cstr_a(a, sb, ",\"links\":[{\"traceId\":\"");
+        agnosai_otlp_add_trace_id_a(a, sb, load64(link + AGN_SPC_TRACE_HI),
+          load64(link + AGN_SPC_TRACE_LO));
+        str_builder_add_cstr_a(a, sb, "\",\"spanId\":\"");
+        agnosai_otlp_add_span_id_a(a, sb, load64(link + AGN_SPC_SPAN_ID));
+        str_builder_add_cstr_a(a, sb, "\"}]");
+    }
+    str_builder_add_cstr_a(a, sb, ",\"status\":{\"code\":");
+    str_builder_add_int_a(a, sb, load64(ctx + AGN_OTC_STATUS));
+    str_builder_add_cstr_a(a, sb, "},\"flags\":");
+    str_builder_add_int_a(a, sb, load64(ctx + AGN_OTC_FLAGS));
+    str_builder_add_cstr_a(a, sb, "}");
+    return 0;
+}
+
+# A plain span's attributes, in the order its site set them.
+fn _agnosai_otlp_plain_attrs_a(a, sb, span): i64 {
+    for (var i = 0; i < load64(span + AGN_OPS_COUNT); i = i + 1) {
+        var r = span + AGN_OPS_ATTRS + i * AGN_OPA_SIZE;
+        var type = load64(r + AGN_OPA_TYPE);
+        var v = load64(r + AGN_OPA_VALUE);
+        if (i > 0) { str_builder_add_cstr_a(a, sb, ","); }
+        if (type == AGNOSAI_ATTR_STR) { _agnosai_otlp_attr_str_a(a, sb, load64(r + AGN_OPA_KEY), v); }
+        elif (type == AGNOSAI_ATTR_INT) { _agnosai_otlp_attr_int_a(a, sb, load64(r + AGN_OPA_KEY), v); }
+        else { _agnosai_otlp_attr_f64_a(a, sb, load64(r + AGN_OPA_KEY), v); }
+    }
+    return 0;
+}
+
+# A GenAI span's attributes.
+fn _agnosai_otlp_genai_attrs_a(a, sb, span): i64 {
     # Spec attributes first, then base semconv's `error.type`, then agnosai's
     # own — an order a reader can scan, and the order the suites pin.
     var wrote = 0;
@@ -598,81 +766,43 @@ fn _agnosai_otlp_span_json_into_a(a, sb, span, ctx): i64 {
     wrote = _agnosai_otlp_emit_str_a(a, sb, span, AGNOSAI_GENAI_WORKFLOW_NAME, wrote);
     wrote = _agnosai_otlp_emit_str_a(a, sb, span, AGNOSAI_GENAI_TOOL_NAME, wrote);
     # Only a tool span holds these, and each lookup is a chain of string compares: asked of every
-    # span they took `otlp_encode_span` from 12.0 to 13.9 µs.
+    # span they took `otlp_encode_span` from 12.0 to 13.9 µs. A chat span's are the same (2.6.2).
     if (agnosai_genai_span_attr_str(span, AGNOSAI_GENAI_TOOL_NAME) != 0) {
         wrote = _agnosai_otlp_emit_str_a(a, sb, span, AGNOSAI_GENAI_TOOL_CALL_ID, wrote);
         wrote = _agnosai_otlp_emit_str_a(a, sb, span, AGNOSAI_GENAI_TOOL_CALL_ARGUMENTS, wrote);
         wrote = _agnosai_otlp_emit_str_a(a, sb, span, AGNOSAI_GENAI_TOOL_CALL_RESULT, wrote);
     }
+    if (load64(span + AGN_GAS_PROVIDER) != 0) { wrote = _agnosai_otlp_chat_attrs_a(a, sb, span, wrote); }
     wrote = _agnosai_otlp_emit_str_a(a, sb, span, AGNOSAI_GENAI_ERROR_TYPE, wrote);
     wrote = _agnosai_otlp_emit_str_a(a, sb, span, AGNOSAI_GENAI_CREW_ID, wrote);
     wrote = _agnosai_otlp_emit_str_a(a, sb, span, AGNOSAI_GENAI_TASK_ID, wrote);
     wrote = _agnosai_otlp_emit_str_a(a, sb, span, AGNOSAI_GENAI_AGENT_KEY, wrote);
     wrote = _agnosai_otlp_emit_int_a(a, sb, span, AGNOSAI_GENAI_USAGE_INPUT_TOKENS, wrote);
     wrote = _agnosai_otlp_emit_int_a(a, sb, span, AGNOSAI_GENAI_USAGE_OUTPUT_TOKENS, wrote);
-    wrote = _agnosai_otlp_emit_int_a(a, sb, span, AGNOSAI_GENAI_CREW_TASK_COUNT, wrote);
-
-    str_builder_add_cstr_a(a, sb, "],\"status\":{\"code\":");
-    str_builder_add_int_a(a, sb, load64(ctx + AGN_OTC_STATUS));
-    str_builder_add_cstr_a(a, sb, "}}");
+    if (load64(span + AGN_GAS_CREW_ID) != 0) {
+        wrote = _agnosai_otlp_emit_str_a(a, sb, span, AGNOSAI_GENAI_CREW_PROCESS, wrote);
+        wrote = _agnosai_otlp_emit_int_a(a, sb, span, AGNOSAI_GENAI_CREW_TASK_COUNT, wrote);
+    }
     return 0;
 }
 
-# Encode one HTTP server span (2.1.7, ADR 024): named `<method> <route>`, SERVER, carrying the
-# HTTP semantic-convention attributes — `http.request.method`, `http.route`,
-# `http.response.status_code`, `url.path`, `url.scheme` — and none of the `gen_ai.*` ones.
-# The identity and timing are the GenAI encoder's, field for field.
-fn _agnosai_otlp_http_span_json_into_a(a, sb, span, ctx): i64 {
-    str_builder_add_cstr_a(a, sb, "{\"traceId\":\"");
-    agnosai_otlp_add_trace_id_a(a, sb, load64(ctx + AGN_OTC_TRACE_HI),
-      load64(ctx + AGN_OTC_TRACE_LO));
-    str_builder_add_cstr_a(a, sb, "\",\"spanId\":\"");
-    agnosai_otlp_add_span_id_a(a, sb, load64(ctx + AGN_OTC_SPAN_ID));
-    var parent = load64(ctx + AGN_OTC_PARENT_SPAN_ID);
-    if (parent != 0) {
-        str_builder_add_cstr_a(a, sb, "\",\"parentSpanId\":\"");
-        agnosai_otlp_add_span_id_a(a, sb, parent);
+# What a `chat` span says besides its model (2.6.2): what was asked for, and why the model stopped.
+fn _agnosai_otlp_chat_attrs_a(a, sb, span, wrote): i64 {
+    wrote = _agnosai_otlp_emit_int_a(a, sb, span, AGNOSAI_GENAI_REQUEST_MAX_TOKENS, wrote);
+    var milli = agnosai_genai_span_temperature_milli(span);
+    if (milli >= 0) {
+        if (wrote == 1) { str_builder_add_cstr_a(a, sb, ","); }
+        _agnosai_otlp_attr_f64_a(a, sb, AGNOSAI_GENAI_REQUEST_TEMPERATURE,
+          f64_div(f64_from(milli), f64_from(1000)));
+        wrote = 1;
     }
-    str_builder_add_cstr_a(a, sb, "\",\"name\":");
-    _agnosai_otlp_putc_a(a, sb, 34);
-    _agnosai_otlp_json_body_a(a, sb, agnosai_http_span_method(span));
-    var route = agnosai_http_span_route(span);
-    if (route != 0 && str_len(route) > 0) {
-        _agnosai_otlp_putc_a(a, sb, 32);
-        _agnosai_otlp_json_body_a(a, sb, route);
+    var reason = load64(span + AGN_GAS_FINISH_REASON);
+    if (reason != 0 && str_len(reason) > 0) {
+        if (wrote == 1) { str_builder_add_cstr_a(a, sb, ","); }
+        _agnosai_otlp_attr_str1_a(a, sb, AGNOSAI_GENAI_RESPONSE_FINISH_REASONS, reason);
+        wrote = 1;
     }
-    _agnosai_otlp_putc_a(a, sb, 34);
-    str_builder_add_cstr_a(a, sb, ",\"kind\":");
-    str_builder_add_int_a(a, sb, AGNOSAI_OTLP_KIND_SERVER);
-    str_builder_add_cstr_a(a, sb, ",\"startTimeUnixNano\":\"");
-    str_builder_add_int_a(a, sb, load64(ctx + AGN_OTC_START_NS));
-    str_builder_add_cstr_a(a, sb, "\",\"endTimeUnixNano\":\"");
-    str_builder_add_int_a(a, sb, load64(ctx + AGN_OTC_END_NS));
-    str_builder_add_cstr_a(a, sb, "\",\"attributes\":[");
-    _agnosai_otlp_attr_str_a(a, sb, AGNOSAI_HTTP_REQUEST_METHOD, agnosai_http_span_method(span));
-    if (route != 0 && str_len(route) > 0) {
-        str_builder_add_cstr_a(a, sb, ",");
-        _agnosai_otlp_attr_str_a(a, sb, AGNOSAI_HTTP_ROUTE, route);
-    }
-    var st = agnosai_http_span_status(span);
-    if (st >= 0) {
-        str_builder_add_cstr_a(a, sb, ",");
-        _agnosai_otlp_attr_int_a(a, sb, AGNOSAI_HTTP_RESPONSE_STATUS, st);
-    }
-    var path = agnosai_http_span_path(span);
-    if (path != 0) {
-        str_builder_add_cstr_a(a, sb, ",");
-        _agnosai_otlp_attr_str_a(a, sb, AGNOSAI_URL_PATH, path);
-    }
-    var scheme = agnosai_http_span_scheme(span);
-    if (scheme != 0) {
-        str_builder_add_cstr_a(a, sb, ",");
-        _agnosai_otlp_attr_str_a(a, sb, AGNOSAI_URL_SCHEME, scheme);
-    }
-    str_builder_add_cstr_a(a, sb, "],\"status\":{\"code\":");
-    str_builder_add_int_a(a, sb, load64(ctx + AGN_OTC_STATUS));
-    str_builder_add_cstr_a(a, sb, "}}");
-    return 0;
+    return wrote;
 }
 
 # Wrap `n` encoded spans (oldest first) in an OTLP `ResourceSpans` document.
@@ -779,29 +909,23 @@ fn agnosai_otlp_path(url): i64 {
 # Encoding happens inside the critical section. It is pure string work with no
 # I/O, and doing it there is what lets the fragment arena be reset safely.
 
-# Ring capacity. hoosh uses the same 256 — a second of spans at any rate a
-# single process can actually produce.
-var AGNOSAI_OTLP_RING_MAX = 256;
+# Ring capacity: how many spans wait for the next batch, a second away at most.
+#
+# 256 through 2.6.1, as hoosh has it. A task is three spans since 2.6.2, its pick, its agent and its
+# chat, where it was two, and more with tools, so a placeholder crew of 100 tasks, which ends in a
+# millisecond, is 301: it would have lost the first 45, its own start among them, where 2.6.1 kept all
+# 201. 1,024 holds one of 340.
+var AGNOSAI_OTLP_RING_MAX = 1024;
 
-# Per-arena capacity in bytes, sized from the RING's capacity so a full ring
-# never spills.
+# The first chunk of each of the ring's two arenas, in bytes. Each grows as a batch needs and keeps
+# what it grew to across resets, so both settle at the largest batch there has been.
 #
-# ⚠ **Size this against amplified cost, not final size.** `str_builder` starts
-# at a 64-byte inline buffer and doubles, and an arena has no free — so every
-# intermediate buffer stays. Measured 2026-08-12: a span fragment of ~700 bytes
-# costs **2,736 bytes** of arena (64+128+256+512+1024 of abandoned grows, plus
-# the built copy). Flat across 1, 10, 32 and 64 spans.
-#
-# 256 slots x 2,736 B = ~700 KB, so 768 KiB covers a completely full ring with
-# headroom. The previous 256 KiB held ~95 spans and then spilled — and
-# ARENA_FULL_SPILL spills to the **no-free global bump**, which is the leak this
-# module was fixed for. Measured at 128 spans on the old size: 180,928 bytes
-# spilled to the global in a single cycle.
-#
-# ⚠ The cost is VIRTUAL, not resident: arena chunks are anonymous overcommitted
-# mmaps and only touched pages count against RSS (`lib/alloc.cyr:150-155`). Two
-# arenas at 768 KiB is 1.5 MB of address space reserved once at startup, against
-# the per-operation global-bump growth it removes.
+# ⚠ **Growable since 2.6.2.** They were fixed, sized for a ring full of 700-byte spans, and spilled to
+# the no-free global bump past it. Nothing held a span to 700 bytes: a chat span with its request, a
+# path as long as a client likes, or a tool's captured result, 4 KiB, goes past it, and then a full
+# ring leaked each time it filled. A span's cost here is amplified: `str_builder` doubles from 64
+# bytes and an arena has no free, so a 1,100-byte fragment costs about 5 KiB of the fragment arena
+# until the next drain. Only touched pages are resident.
 var AGNOSAI_OTLP_ARENA_BYTES = 786432;
 
 # Ring heap layout — 56 bytes.
@@ -825,10 +949,8 @@ fn agnosai_otlp_ring_capacity(): i64 {
 
 # A new export ring with its lock and both arenas.
 #
-# Both arenas are `ARENA_FULL_SPILL`: an oversized batch is served from the
-# global allocator rather than returning 0, because a dropped *allocation*
-# inside the encoder would produce a truncated JSON document — malformed output
-# is worse than an unbounded byte.
+# Both arenas grow: a fixed one that filled would answer 0 inside the encoder, which would produce a
+# truncated JSON document, or spill to the heap that is never freed, as these did through 2.6.1.
 fn agnosai_otlp_ring_new(): i64 {
     var r = alloc(AGN_OTR_SIZE);
     var slots = alloc(AGNOSAI_OTLP_RING_MAX * 8);
@@ -838,12 +960,8 @@ fn agnosai_otlp_ring_new(): i64 {
     store64(r + AGN_OTR_COUNT, 0);
     store64(r + AGN_OTR_DROPPED, 0);
     store64(r + AGN_OTR_LOCK, mutex_new());
-    var fa = arena_allocator(AGNOSAI_OTLP_ARENA_BYTES);
-    arena_allocator_set_on_full(fa, ARENA_FULL_SPILL);
-    store64(r + AGN_OTR_FRAG_ARENA, fa);
-    var da = arena_allocator(AGNOSAI_OTLP_ARENA_BYTES);
-    arena_allocator_set_on_full(da, ARENA_FULL_SPILL);
-    store64(r + AGN_OTR_DOC_ARENA, da);
+    store64(r + AGN_OTR_FRAG_ARENA, arena_allocator_growable(AGNOSAI_OTLP_ARENA_BYTES));
+    store64(r + AGN_OTR_DOC_ARENA, arena_allocator_growable(AGNOSAI_OTLP_ARENA_BYTES));
     return r;
 }
 
@@ -1341,7 +1459,17 @@ fn agnosai_otlp_exporter_start(e): i64 {
     if (e == 0) { return 0; }
     mutex_lock(load64(e + AGN_OTE_LOCK));
     if (load64(e + AGN_OTE_THREAD) == 0 && load64(e + AGN_OTE_STOP) == 0) {
+        # ⚠ **With every signal blocked, which it inherits (2.6.2).** A signal sent to a process goes to
+        # any thread that does not block it. This one is started first of all, before a server has
+        # said how it wants to be stopped, so through 2.6.1 it took the SIGTERM, whose default is to
+        # kill the process. This thread's own mask is put back.
+        var all[8];
+        var old[8];
+        store64(&all, 0 - 1);
+        store64(&old, 0);
+        var masked = sys_sigprocmask(SIG_BLOCK, &all, &old);
         store64(e + AGN_OTE_THREAD, thread_create(&_agnosai_otlp_exporter_thread, e));
+        if (masked >= 0) { sys_sigprocmask(SIG_SETMASK, &old, 0); }
     }
     mutex_unlock(load64(e + AGN_OTE_LOCK));
     return 0;

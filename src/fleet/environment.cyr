@@ -31,6 +31,9 @@
 # passes every oracle test.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 include "src/log_fields.cyr"
 
 # The runtime environment of this process.
@@ -262,7 +265,8 @@ fn _agnosai_env_read(path): i64 {
 # then bare if `/proc/1/cgroup` exists at all, else unknown.
 fn agnosai_env_detect(): i64 {
     if (getenv("KUBERNETES_SERVICE_HOST") != 0) {
-        sakshi_info("detected Kubernetes environment via KUBERNETES_SERVICE_HOST", 59);
+        agnosai_log("agnosai::fleet::environment", 0, SK_INFO,
+          "detected Kubernetes environment via KUBERNETES_SERVICE_HOST", 59);
         return AGNOSAI_ENV_KUBERNETES;
     }
     var cgroup = _agnosai_env_read("/proc/1/cgroup");
@@ -270,26 +274,29 @@ fn agnosai_env_detect(): i64 {
         var c = _agnosai_env_classify_cgroup(cgroup);
         if (c >= 0) {
             if (c == AGNOSAI_ENV_KUBERNETES) {
-                sakshi_info("detected Kubernetes environment via /proc/1/cgroup", 50);
+                agnosai_log("agnosai::fleet::environment", 0, SK_INFO,
+                  "detected Kubernetes environment via /proc/1/cgroup", 50);
             } else {
-                sakshi_info("detected container environment via /proc/1/cgroup", 49);
+                agnosai_log("agnosai::fleet::environment", 0, SK_INFO,
+                  "detected container environment via /proc/1/cgroup", 49);
             }
             return c;
         }
     }
     if (file_exists("/.dockerenv") == 1) {
-        sakshi_info("detected container environment via /.dockerenv", 46);
+        agnosai_log("agnosai::fleet::environment", 0, SK_INFO, "detected container environment via /.dockerenv", 46);
         return AGNOSAI_ENV_CONTAINER;
     }
     if (file_exists("/sys/hypervisor/type") == 1) {
-        sakshi_info("detected VM environment via /sys/hypervisor/type", 48);
+        agnosai_log("agnosai::fleet::environment", 0, SK_INFO, "detected VM environment via /sys/hypervisor/type", 48);
         return AGNOSAI_ENV_VM;
     }
     if (file_exists("/proc/1/cgroup") == 1) {
-        sakshi_debug("no container or VM indicators found, assuming bare-metal", 56);
+        agnosai_log("agnosai::fleet::environment", 0, SK_DEBUG,
+          "no container or VM indicators found, assuming bare-metal", 56);
         return AGNOSAI_ENV_BARE;
     }
-    sakshi_debug("unable to determine runtime environment", 39);
+    agnosai_log("agnosai::fleet::environment", 0, SK_DEBUG, "unable to determine runtime environment", 39);
     return AGNOSAI_ENV_UNKNOWN;
 }
 
@@ -303,7 +310,8 @@ fn _agnosai_env_log_limits(r): i64 {
     var f[AGNOSAI_LOG_FIELDS_BYTES];
     var n = agnosai_log_fields_start_int(&f, cpu);
     n = agnosai_log_field_int(&f, n, "memory_limit_bytes", mem);
-    sakshi_log_kv(SK_DEBUG, "resource limits read from cgroup", 32, "cpu_quota", 9, &f, n);
+    agnosai_log_kv("agnosai::fleet::environment", 0, SK_DEBUG, "resource limits read from cgroup", 32, "cpu_quota", 9,
+      &f, n);
     return 0;
 }
 

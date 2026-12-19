@@ -19,6 +19,9 @@
 # see `server_routes_dashboard.cyr`'s header.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 # The oracle's three request caps (`crews.rs:74-81`).
 var AGNOSAI_CREW_MAX_AGENTS = 100;
 var AGNOSAI_CREW_MAX_TASKS = 1000;
@@ -691,9 +694,14 @@ fn agnosai_route_create_crew_a(a, state, body: Str): i64 {
 # rules; a malformed one starts a new trace and changes nothing about the
 # response. The response is byte-identical to `agnosai_route_create_crew_a`'s.
 #
-# `tp` lives in the request arena; `agnosai_crew_with_trace_parent` copies it,
-# because the registered spec outlives the request.
+# The router hands the crew its server span instead, through `agnosai_route_create_crew_in_a`.
 fn agnosai_route_create_crew_tp_a(a, state, body: Str, tp: Str): i64 {
+    return agnosai_route_create_crew_in_a(a, state, body, agnosai_telemetry_inbound_a(a, tp, 0, 0));
+}
+
+# `POST /api/v1/crews` in the span whose context is `sc`, or in none for 0 (2.6.2). The crew keeps a
+# copy of the context, because the registered spec outlives the request.
+fn agnosai_route_create_crew_in_a(a, state, body: Str, sc): i64 {
     var v = bayan_json_v_parse_buf_a(a, str_data(body), str_len(body));
     if (v == 0) {
         return agnosai_route_error_a(a, HTTP_BAD_REQUEST, str_from_a(a, "malformed JSON body"));
@@ -713,20 +721,20 @@ fn agnosai_route_create_crew_tp_a(a, state, body: Str, tp: Str): i64 {
 
     var err = agnosai_validate_crew_request_a(a, req);
     if (err != 0) {
-        _agnosai_route_crew_warn(agnosai_crew_req_name(req), err);
+        _agnosai_route_crew_warn(agnosai_crew_req_name(req), err, sc);
         var why = err;
         agnosai_crew_arena_give_back(ca);
         return agnosai_route_error_a(a, HTTP_BAD_REQUEST, why);
     }
 
     var spec = _agnosai_route_build_spec_in(ca, req);
-    if (tp != 0) { agnosai_crew_with_trace_parent(spec, str_clone_a(ca, tp)); }
+    agnosai_crew_with_span_context(spec, sc);
     # Held from here to the answer: the run ends, and another request's crew may evict this one
     # before the answer is built, and it does not go back while held.
     var hold = agnosai_orchestrator_own_crew(o, spec);
     var st = agnosai_orchestrator_run_crew(o, spec);
     if (st == 0) {
-        _agnosai_route_crew_run_error(agnosai_crew_req_name(req));
+        _agnosai_route_crew_run_error(agnosai_crew_req_name(req), sc);
         agnosai_orchestrator_let_go(o, hold);
         return agnosai_route_error_a(a, HTTP_INTERNAL, str_from_a(a, "crew execution failed"));
     }
@@ -787,7 +795,7 @@ fn agnosai_route_create_crew(state, body: Str): i64 {
 #
 # ⚠ **`err` was taken and never emitted**, so the record named the crew and not
 # the reason — which is the half an operator needs. The oracle logs both keys.
-fn _agnosai_route_crew_warn(name: Str, err: Str): i64 {
+fn _agnosai_route_crew_warn(name: Str, err: Str, sc): i64 {
     if (sakshi_get_level() < SK_WARN) { return 0; }
     # sakshi carries one key/value per record, so the two the oracle logs are
     # packed into one, on this stack: through 2.5.0 the line was built on the
@@ -795,16 +803,17 @@ fn _agnosai_route_crew_warn(name: Str, err: Str): i64 {
     var f[AGNOSAI_LOG_FIELDS_BYTES];
     var n = agnosai_log_fields_start(&f, name);
     n = agnosai_log_field_str(&f, n, "error", err);
-    sakshi_log_kv(SK_WARN, "crew request validation failed", 30, "crew", 4, &f, n);
+    agnosai_log_kv("agnosai::server::routes::crews", sc, SK_WARN, "crew request validation failed", 30, "crew", 4, &f,
+      n);
     return 0;
 }
 
 # The oracle's `tracing::error!(error = %e, crew = %crew_name, "crew execution
 # failed")` (`crews.rs:233`). Without it a crew whose execution failed left the
 # 500 on the wire and **no server-side record at all**.
-fn _agnosai_route_crew_run_error(name: Str): i64 {
+fn _agnosai_route_crew_run_error(name: Str, sc): i64 {
     if (sakshi_get_level() < SK_ERROR) { return 0; }
-    sakshi_log_kv(SK_ERROR, "crew execution failed", 21, "crew", 4,
+    agnosai_log_kv("agnosai::server::routes::crews", sc, SK_ERROR, "crew execution failed", 21, "crew", 4,
       str_data(name), str_len(name));
     return 0;
 }
@@ -867,6 +876,11 @@ fn agnosai_route_crew_snapshot_a(a, state, id: Str): i64 {
 # reports it does not know the crew, or 409 when the crew has already finished
 # (2.1.6) — it used to answer 200 and relabel finished work `cancelled`.
 fn agnosai_route_cancel_crew(state, id: Str): i64 {
+    return agnosai_route_cancel_crew_in_a(default_alloc(), state, id, 0);
+}
+
+# `agnosai_route_cancel_crew` in the span whose context is `sc`, its span record in `a` (2.6.2).
+fn agnosai_route_cancel_crew_in_a(a, state, id: Str, sc): i64 {
     var key = _agnosai_uuid_key(id);
     if (key == 0) {
         return agnosai_route_error(AGNOSAI_HTTP_UNPROCESSABLE,
@@ -876,7 +890,7 @@ fn agnosai_route_cancel_crew(state, id: Str): i64 {
     # **0 is success**, a non-zero value is the error object it built. The
     # oracle's `match .. { Ok(()) => .., Err(_) => 404 }` maps onto that, not
     # onto a truthy success flag.
-    var err = agnosai_orchestrator_cancel_crew(agnosai_app_state_orchestrator(state), key);
+    var err = agnosai_orchestrator_cancel_crew_in_a(a, agnosai_app_state_orchestrator(state), key, sc);
     if (err != 0) {
         if (agnosai_error_kind(err) == AGNOSAI_ERR_CREW_NOT_FOUND) {
             return agnosai_route_error(HTTP_NOT_FOUND, str_from("crew not found"));

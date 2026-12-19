@@ -687,10 +687,9 @@ fn agnosai_route_dispatch_ct_a(a, state, method, path: Str, auth_header: Str, ha
 # `agnosai_route_dispatch_ct_a` plus the request's `traceparent` header, or 0
 # when it carried none (ADR 023).
 #
-# Three routes start traced work and hand it on: `POST /api/v1/crews`,
-# `POST /api/v1/a2a/receive` and `/mcp`'s `tools/call`. Every other route
-# ignores it, and no route's response depends on it — a malformed header is
-# never a 4xx, the work simply starts a new trace.
+# Every route a credential guards answers in a span of its own (2.6.2, ADR 042), the caller's child,
+# and hands that span's context to what it starts: a crew, a tool call, a cancel. No route's
+# response depends on it — a malformed header is never a 4xx, the work simply starts a new trace.
 fn agnosai_route_dispatch_tp_a(a, state, method, path: Str, auth_header: Str, has_auth,
   body: Str, json_ct, traceparent: Str): i64 {
     return _agnosai_route_dispatch_inner(a, state, method, path, auth_header, has_auth, body,
@@ -706,6 +705,90 @@ fn agnosai_route_dispatch_h_a(a, state, method, path: Str, auth_header: Str, has
   body: Str, json_ct, traceparent: Str, hdrs): i64 {
     return _agnosai_route_dispatch_inner(a, state, method, path, auth_header, has_auth, body,
       json_ct, traceparent, hdrs);
+}
+
+# The patterns, minted once.
+var _AGN_RP_MCP = str_from("/mcp");
+var _AGN_RP_A2A_RPC = str_from("/a2a");
+var _AGN_RP_CREWS = str_from("/api/v1/crews");
+var _AGN_RP_CREW = str_from("/api/v1/crews/{id}");
+var _AGN_RP_CREW_CANCEL = str_from("/api/v1/crews/{id}/cancel");
+var _AGN_RP_CREW_STREAM = str_from("/api/v1/crews/{id}/stream");
+var _AGN_RP_CREW_SNAPSHOT = str_from("/api/v1/crews/{id}/snapshot");
+var _AGN_RP_A2A_RECEIVE = str_from("/api/v1/a2a/receive");
+var _AGN_RP_A2A_STATUS = str_from("/api/v1/a2a/status");
+var _AGN_RP_DEFINITIONS = str_from("/api/v1/agents/definitions");
+var _AGN_RP_TOOLS = str_from("/api/v1/tools");
+var _AGN_RP_TOOL = str_from("/api/v1/tools/{name}");
+var _AGN_RP_APPROVALS = str_from("/api/v1/approvals");
+var _AGN_RP_PRESETS = str_from("/api/v1/presets");
+var _AGN_RP_HISTORY = str_from("/api/v1/dashboard/crews");
+var _AGN_RP_PERFORMANCE = str_from("/api/v1/dashboard/agents");
+
+# A route's path as its pattern, `/api/v1/crews/{id}`, for its span: what the HTTP conventions call
+# `http.route`, one name for every request it answers (2.6.2). 0 for a route that gets no span.
+#
+# **The routes no credential guards get none**: the three probes and the Agent Card. Anyone may ask
+# them, as often as the limiter lets them or, for a probe, with no limit, and the exporter's ring
+# drops its oldest span when it is full. A flood of those would push out the crews'.
+fn agnosai_route_pattern(id): i64 {
+    if (id == AGN_ROUTE_MCP) { return _AGN_RP_MCP; }
+    if (id == AGN_ROUTE_A2A_RPC) { return _AGN_RP_A2A_RPC; }
+    if (id == AGN_ROUTE_CREATE_CREW) { return _AGN_RP_CREWS; }
+    if (id == AGN_ROUTE_GET_CREW) { return _AGN_RP_CREW; }
+    if (id == AGN_ROUTE_CANCEL_CREW) { return _AGN_RP_CREW_CANCEL; }
+    if (id == AGN_ROUTE_CREW_STREAM) { return _AGN_RP_CREW_STREAM; }
+    if (id == AGN_ROUTE_CREW_SNAPSHOT) { return _AGN_RP_CREW_SNAPSHOT; }
+    if (id == AGN_ROUTE_A2A_RECEIVE) { return _AGN_RP_A2A_RECEIVE; }
+    if (id == AGN_ROUTE_A2A_STATUS) { return _AGN_RP_A2A_STATUS; }
+    if (id == AGN_ROUTE_LIST_DEFINITIONS) { return _AGN_RP_DEFINITIONS; }
+    if (id == AGN_ROUTE_CREATE_DEFINITION) { return _AGN_RP_DEFINITIONS; }
+    if (id == AGN_ROUTE_LIST_TOOLS) { return _AGN_RP_TOOLS; }
+    if (id == AGN_ROUTE_REMOVE_TOOL) { return _AGN_RP_TOOL; }
+    if (id == AGN_ROUTE_LIST_PENDING) { return _AGN_RP_APPROVALS; }
+    if (id == AGN_ROUTE_SUBMIT_APPROVAL) { return _AGN_RP_APPROVALS; }
+    if (id == AGN_ROUTE_LIST_PRESETS) { return _AGN_RP_PRESETS; }
+    if (id == AGN_ROUTE_CREW_HISTORY) { return _AGN_RP_HISTORY; }
+    if (id == AGN_ROUTE_AGENT_PERFORMANCE) { return _AGN_RP_PERFORMANCE; }
+    return 0;
+}
+
+# The three methods the router knows, as a span names them.
+var _AGN_RM_GET = str_from("GET");
+var _AGN_RM_POST = str_from("POST");
+var _AGN_RM_DELETE = str_from("DELETE");
+# agnosai's server speaks plain HTTP; a proxy in front may have spoken TLS, which it cannot see.
+var _AGN_RP_SCHEME = str_from("http");
+
+fn _agnosai_route_method_name(method): i64 {
+    if (method == AGNOSAI_METHOD_POST) { return _AGN_RM_POST; }
+    if (method == AGNOSAI_METHOD_DELETE) { return _AGN_RM_DELETE; }
+    return _AGN_RM_GET;
+}
+
+# Begin the server span of a request route `id` is about to answer (2.6.2, ADR 042), in `a`. Answers
+# the open span, or 0 when there is none to record, and through `out_sc` the context the route's work
+# runs under: the span's own, or with no span the caller's, or 0.
+#
+# `tp` is the request's `traceparent`, a Str or 0, and its `tracestate` is read from `hdrs`. What is
+# made of them is `AGNOSAI_OTEL_INBOUND`'s to say (`agnosai_telemetry_inbound_a`).
+#
+# ⚠ **Called once a request is routed and authorized, never before.** A request turned away at the
+# door is one anyone can send, so it gets no span, for the reason the open routes get none. It is
+# logged and counted, as it was.
+fn agnosai_route_span_open_a(a, id, method, path: Str, tp: Str, hdrs, out_sc): i64 {
+    var link: i64[1];
+    var state = 0;
+    if (tp != 0) { state = agnosai_http_header_joined_a(a, hdrs, "tracestate"); }
+    var parent = agnosai_telemetry_inbound_a(a, tp, state, &link);
+    store64(out_sc, parent);
+    if (agnosai_telemetry_exporter() == 0) { return 0; }
+    var pattern = agnosai_route_pattern(id);
+    if (pattern == 0) { return 0; }
+    var o = agnosai_span_open_a(a, agnosai_http_server_span_a(a, _agnosai_route_method_name(method), pattern,
+        path, _AGN_RP_SCHEME, 0 - 1), parent, load64(&link));
+    store64(out_sc, agnosai_span_open_ctx(o, parent));
+    return o;
 }
 
 # The routes whose handler parses a JSON request body.
@@ -761,28 +844,39 @@ fn _agnosai_route_dispatch_inner(a, state, method, path: Str, auth_header: Str, 
           str_from_a(al, "path parameter is not valid UTF-8"));
     }
 
-    var param = agnosai_route_match_param(m);
+    var sc: i64[1];
+    var span = agnosai_route_span_open_a(al, id, method, path, tp, hdrs, &sc);
+    var resp = _agnosai_route_answer(a, al, state, id, agnosai_route_match_param(m), body, load64(&sc), hdrs);
+    # A stream has answered nothing yet: its span ends when it does.
+    if (span != 0 && agnosai_route_is_stream(resp) == 1) { return agnosai_route_with_span(resp, span); }
+    if (span != 0) { agnosai_route_span_close(span, agnosai_route_status(resp)); }
+    return resp;
+}
+
+# Route `id`'s answer. `sc` is the span context its work runs under, or 0. `a` is the request arena or
+# 0, and `al` what to allocate in either way.
+fn _agnosai_route_answer(a, al, state, id, param: Str, body: Str, sc, hdrs): i64 {
     if (id == AGN_ROUTE_HEALTH) { return agnosai_route_health(); }
     if (id == AGN_ROUTE_READY) { return agnosai_route_ready(); }
     if (id == AGN_ROUTE_METRICS) { return agnosai_route_metrics(); }
-    # The three traced routes take `al`, which is `default_alloc()` when there
+    # The traced routes take `al`, which is `default_alloc()` when there
     # is no request arena — exactly what each bare form passes its `_a` form.
-    if (id == AGN_ROUTE_MCP) { return agnosai_route_mcp_h_a(al, state, body, tp, hdrs); }
+    if (id == AGN_ROUTE_MCP) { return agnosai_route_mcp_in_a(al, state, body, sc, hdrs); }
     if (id == AGN_ROUTE_CREATE_CREW) {
-        return agnosai_route_create_crew_tp_a(al, state, body, tp);
+        return agnosai_route_create_crew_in_a(al, state, body, sc);
     }
     if (id == AGN_ROUTE_GET_CREW) {
         if (a != 0) { return agnosai_route_get_crew_a(a, state, param); }
         return agnosai_route_get_crew(state, param);
     }
-    if (id == AGN_ROUTE_CANCEL_CREW) { return agnosai_route_cancel_crew(state, param); }
+    if (id == AGN_ROUTE_CANCEL_CREW) { return agnosai_route_cancel_crew_in_a(al, state, param, sc); }
     if (id == AGN_ROUTE_CREW_SNAPSHOT) { return agnosai_route_crew_snapshot_a(al, state, param); }
     if (id == AGN_ROUTE_A2A_RECEIVE) {
-        return agnosai_route_a2a_receive_tp_a(al, state, body, tp);
+        return agnosai_route_a2a_receive_in_a(al, state, body, sc);
     }
     if (id == AGN_ROUTE_A2A_STATUS) { return agnosai_route_a2a_status(); }
     if (id == AGN_ROUTE_A2A_CARD) { return agnosai_route_a2a_card_a(al, state, hdrs); }
-    if (id == AGN_ROUTE_A2A_RPC) { return agnosai_route_a2a_rpc_h_a(al, state, body, tp, hdrs); }
+    if (id == AGN_ROUTE_A2A_RPC) { return agnosai_route_a2a_rpc_in_a(al, state, body, sc, hdrs); }
     if (id == AGN_ROUTE_LIST_DEFINITIONS) {
         if (a != 0) { return agnosai_route_list_definitions_a(a, state); }
         return agnosai_route_list_definitions(state);

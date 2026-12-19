@@ -1005,14 +1005,27 @@ var _t_sw_most = 0;
 var _t_sw_calls = 0;
 
 # A chat that takes 300 ms for a task whose request names SLOW, and none for any other.
+#
+# With `_t_sw_meet` 1 a fast call waits, 3 s at most, until the slow one is inside too. Nothing else
+# says they overlap: on a busy machine the slow task's thread can start after three instant ones have
+# come and gone, and then two were never at once though the window let them be (seen at 2.6.2).
+var _t_sw_meet = 0;
+var _t_sw_slow_in = 0;
 fn _t_stub_chat_timed(client, request, out_response, parent_sc): i64 {
     var now = atomic_fetch_add(&_t_sw_inside, 1) + 1;
+    var is_slow = str_contains_cstr(agnosai_inference_request_to_json(request), "SLOW");
     var seen = atomic_load(&_t_sw_most);
     while (now > seen) {
         if (atomic_cas(&_t_sw_most, seen, now) == 1) { break; }
         seen = atomic_load(&_t_sw_most);
     }
-    if (str_contains_cstr(agnosai_inference_request_to_json(request), "SLOW") == 1) { sleep_ms(300); }
+    if (is_slow == 1) {
+        atomic_store(&_t_sw_slow_in, 1);
+        sleep_ms(300);
+    } elif (_t_sw_meet == 1) {
+        var until = clock_now_ns() + 3000 * AGNOSAI_NS_PER_MS;
+        while (clock_now_ns() < until && atomic_load(&_t_sw_slow_in) == 0) { sleep_ms(1); }
+    }
     atomic_fetch_add(&_t_sw_inside, 0 - 1);
     atomic_fetch_add(&_t_sw_calls, 1);
     return _t_stub_chat(client, request, out_response, parent_sc);
@@ -1065,8 +1078,10 @@ fn test_sliding_window(): i64 {
     _t_sw_inside = 0;
     _t_sw_most = 0;
     _t_sw_calls = 0;
+    _t_sw_meet = 1;
     var evs = _t_run_checked(_t_crew_of("lc-window", ts, agnosai_process_parallel(2)), &_t_stub_chat_timed,
       "a parallel crew whose slow task does not hold up the others");
+    _t_sw_meet = 0;
     var order = _t_completed_order(evs);
     assert_eq(vec_len(order), 4, "all four are reported");
     if (vec_len(order) == 4) {

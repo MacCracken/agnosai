@@ -56,6 +56,9 @@
 # discards — a silent divergence that looks like being more helpful.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 include "src/shutdown.cyr"
 
 # Poll interval for the stream loop, in milliseconds.
@@ -128,7 +131,7 @@ fn _agnosai_sse_event_json(a, e, fallback: Str): Str {
 # Emit a warning carrying one string field, level-gated like the rest of `src/`.
 fn _agnosai_sse_warn(msg, msg_len, key, key_len, val: Str): i64 {
     if (sakshi_get_level() < SK_WARN) { return 0; }
-    sakshi_log_kv(SK_WARN, msg, msg_len, key, key_len, str_data(val), str_len(val));
+    agnosai_log_kv("agnosai::server::routes::sse", 0, SK_WARN, msg, msg_len, key, key_len, str_data(val), str_len(val));
     return 0;
 }
 
@@ -152,6 +155,11 @@ fn _agnosai_sse_warn(msg, msg_len, key, key_len, val: Str): i64 {
 # uppercase id would pass the route's validity gate, then miss the bus, and the
 # client would get "crew not found" for a crew that is running.
 fn agnosai_sse_crew_stream(state, cfd, id_raw: Str): i64 {
+    return agnosai_sse_crew_stream_in(state, cfd, id_raw, 0);
+}
+
+# `agnosai_sse_crew_stream` in the span whose context is `sc`, or in none for 0 (2.6.2).
+fn agnosai_sse_crew_stream_in(state, cfd, id_raw: Str, sc): i64 {
     var a = sandhi_server_request_arena();
     var bus = agnosai_app_state_events(state);
     var o = agnosai_app_state_orchestrator(state);
@@ -311,7 +319,8 @@ fn agnosai_sse_crew_stream(state, cfd, id_raw: Str): i64 {
     }
     # INFO, not a warning: a client that stops reading is what every client does in the end.
     if (w < 0 && sakshi_get_level() >= SK_INFO) {
-        sakshi_log_kv(SK_INFO, "SSE: client left, closing stream", 32, "crew_id", 7,
+        agnosai_log_kv("agnosai::server::routes::sse", sc, SK_INFO, "SSE: client left, closing stream", 32, "crew_id",
+          7,
           str_data(crew_id), str_len(crew_id));
     }
 

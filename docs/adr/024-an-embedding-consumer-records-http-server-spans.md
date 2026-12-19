@@ -72,3 +72,10 @@ the exporter's vocabulary.
 - **A generic span API (any name, kind and attribute list).** Not now: it would let a consumer
   emit attributes the semantic conventions do not define under agnosai's scope, and the one need
   in hand is a server span.
+
+## Addendum (2.6.2)
+
+[ADR 042](042-every-request-is-a-span-and-a-log-line-names-it.md) has agnosai's own server record these, and splits the
+record, as *Consequences* said a third kind of span would: an HTTP server span is a plain one
+(`src/telemetry/opspan.cyr`). `agnosai_http_server_span_a`, its accessors and what it encodes to are unchanged, but for
+the `flags` every span now carries.

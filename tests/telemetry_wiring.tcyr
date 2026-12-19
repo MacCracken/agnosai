@@ -80,78 +80,15 @@ include "src/orchestrator/crew_runner.cyr"
 include "src/sandbox/mod.cyr"
 include "src/tools/mod.cyr"
 include "tests/test_helpers.cyr"
-
-# Every span object in an exported batch, in order — each starts at
-# `{"traceId":`, and runs to the next one.
-fn _t_frags(doc): i64 {
-    var v = vec_new();
-    var mark = "{\"traceId\":";
-    var off = 0;
-    var start = 0 - 1;
-    var n = str_len(doc);
-    while (off < n) {
-        var rest = str_sub(doc, off, n - off);
-        var i = str_index_of_cstr(rest, mark);
-        if (i < 0) { break; }
-        if (start >= 0) { vec_push(v, str_sub(doc, start, off + i - start)); }
-        start = off + i;
-        off = off + i + 1;
-    }
-    if (start >= 0) { vec_push(v, str_sub(doc, start, n - start)); }
-    return v;
-}
-
-# The fragments whose name is exactly `name`.
-fn _t_named(frags, name): i64 {
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "\"name\":\"");
-    str_builder_add_cstr(sb, name);
-    str_builder_add_cstr(sb, "\"");
-    var needle = str_builder_build(sb);
-    var v = vec_new();
-    for (var i = 0; i < vec_len(frags); i = i + 1) {
-        if (str_contains(vec_get(frags, i), needle) == 1) { vec_push(v, vec_get(frags, i)); }
-    }
-    return v;
-}
-
-# The string value of `"key":"<value>"` in a fragment, or the empty Str.
-fn _t_val(frag, key): i64 {
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "\"");
-    str_builder_add_cstr(sb, key);
-    str_builder_add_cstr(sb, "\":\"");
-    var k = str_builder_build(sb);
-    var i = str_index_of_cstr(frag, str_cstr(k));
-    if (i < 0) { return str_from(""); }
-    var from = i + str_len(k);
-    var rest = str_sub(frag, from, str_len(frag) - from);
-    var q = str_index_of(rest, 34);
-    return str_sub(rest, 0, q);
-}
-
-# How many times `needle` occurs in `s`.
-fn _t_count(s, needle): i64 {
-    var n = 0;
-    var off = 0;
-    var len = str_len(s);
-    var nl = strlen(needle);
-    while (off < len) {
-        var i = str_index_of_cstr(str_sub(s, off, len - off), needle);
-        if (i < 0) { break; }
-        n = n + 1;
-        off = off + i + nl;
-    }
-    return n;
-}
+include "tests/span_helpers.cyr"
 
 # Run `spec` once and drain what it exported.
 fn _t_run_doc(ring, spec): i64 {
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     var err: i64[1];
     store64(&err, 0);
     agnosai_crew_runner_run(agnosai_crew_runner_new(spec), &err);
-    return agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    return _t_drain(ring);
 }
 
 # A crew of `n` tasks named `name`, run under `process`.
@@ -176,7 +113,7 @@ fn _t_linked(frags, name, n_tasks): i64 {
     if (vec_len(wf) != 1) { return 0; }
     var w = vec_get(wf, 0);
     var tasks = _t_named(frags, "invoke_agent");
-    if (vec_len(tasks) != n_tasks) { return 0; }
+    if (vec_len(tasks) != n_tasks) { return 0; }  # 0 asks only for the one workflow span
     for (var i = 0; i < vec_len(tasks); i = i + 1) {
         var t = vec_get(tasks, i);
         if (str_eq(_t_val(t, "traceId"), _t_val(w, "traceId")) == 0) { return 0; }
@@ -256,11 +193,11 @@ fn _t_tool_crew_doc(ring, reg): i64 {
     var r = agnosai_crew_runner_with_tools(agnosai_crew_runner_with_llm(agnosai_crew_runner_new(spec),
         agnosai_hoosh_client_with_chat(agnosai_hoosh_client_new(str_from("http://127.0.0.1:1"),
             str_from("")), &_t_chat_tool)), reg, 0);
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     var err: i64[1];
     store64(&err, 0);
     agnosai_crew_runner_run(r, &err);
-    return agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    return _t_drain(ring);
 }
 
 # The W3C example traceparent, which tests pass in as a caller would.
@@ -322,7 +259,8 @@ fn _t_gw_serve(arg): i64 {
 
 fn _t_gw_start(): i64 {
     var bb = str_builder_new();
-    str_builder_add_cstr(bb, "{\"model\":\"gpt-4o\",\"choices\":[{\"message\":{\"content\":\"hi\"}}],");
+    str_builder_add_cstr(bb,
+      "{\"model\":\"gpt-4o\",\"choices\":[{\"message\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],");
     str_builder_add_cstr(bb, "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}");
     var body = str_cstr(str_builder_build(bb));
     var sb = str_builder_new();
@@ -366,6 +304,131 @@ fn _t_gw_traceparent(): i64 {
     return str_new(seen + at + 15, AGNOSAI_TRACEPARENT_LEN);
 }
 
+# A gateway that asks for `echo` once, then answers, and counts what each call used.
+fn _t_chat_counted(client, request, out_response, parent_sc): i64 {
+    var a = agnosai_inference_request_alloc(request);
+    var msgs = agnosai_inference_request_messages(request);
+    if (agnosai_chat_message_role(vec_get(msgs, vec_len(msgs) - 1)) == AGNOSAI_ROLE_TOOL) {
+        store64(out_response, agnosai_hoosh_response_from_body_a(a, str_cat(str_from(
+                "{\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"done\"}}],"),
+              str_from("\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5}}"))));
+        return 0;
+    }
+    store64(out_response, agnosai_hoosh_response_from_body_a(a, str_cat(str_cat(str_from(
+              "{\"model\":\"m\",\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c7\",\"function\":"),
+            str_from("{\"name\":\"echo\",\"arguments\":\"{\\\"message\\\":\\\"hi\\\"}\"}}]}}],")),
+          str_from("\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":7}}"))));
+    return 0;
+}
+
+fn _t_agent(key, tool): i64 {
+    var ag = agnosai_agent_new(str_from(key), str_from("r"), str_from("g"));
+    if (tool == 0) { return ag; }
+    var tools = vec_new();
+    vec_push(tools, str_from(tool));
+    return agnosai_agent_with_tools(ag, tools);
+}
+
+# 2.6.2 (ADR 042): what a crew's spans say besides who ran and under whom.
+fn _t_new_fields(ring, reg, tp): i64 {
+    test_group("the rest of the export (2.6.2)");
+    var err: i64[1];
+    store64(&err, 0);
+
+    # A pick of an agent is a span, and one of it, however many were scored.
+    var spec = _t_crew("picks", 2, agnosai_process_parallel(2));
+    agnosai_task_with_context(vec_get(agnosai_crew_tasks(spec), 0), str_from("domain"),
+      bayan_json_v_str_new(str_from("law")));
+    var agents = vec_new();
+    vec_push(agents, agnosai_agent_with_domain(_t_agent("cook", 0), str_from("food")));
+    vec_push(agents, agnosai_agent_with_domain(_t_agent("lawyer", 0), str_from("law")));
+    vec_push(agents, agnosai_agent_with_domain(_t_agent("baker", 0), str_from("food")));
+    agnosai_crew_with_agents(spec, agents);
+    var fr = _t_frags(_t_run_doc(ring, spec));
+    var wf = _t_one(fr, "invoke_workflow picks");
+    assert_eq(str_contains_cstr(wf, "{\"key\":\"agnosai.crew.process\",\"value\":{\"stringValue\":\"parallel\"}}"), 1,
+      "⭐ a crew's span says its process");
+    var picks = _t_named(fr, "select_agent");
+    assert_eq(vec_len(picks), 2, "⭐ one select_agent span a task, not one an agent scored");
+    for (var i = 0; i < vec_len(picks); i = i + 1) {
+        assert_eq(_t_under(vec_get(picks, i), wf), 1, "under the crew's");
+        assert_eq(str_contains_cstr(vec_get(picks, i),
+            "{\"key\":\"agnosai.selection.candidates\",\"value\":{\"intValue\":\"3\"}}"), 1, "of three candidates");
+    }
+    var law = str_from("");
+    for (var j = 0; j < vec_len(picks); j = j + 1) {
+        if (str_contains_cstr(vec_get(picks, j), "\"stringValue\":\"lawyer\"") == 1) { law = vec_get(picks, j); }
+    }
+    assert_eq(str_contains_cstr(law, "{\"key\":\"agnosai.agent.key\",\"value\":{\"stringValue\":\"lawyer\"}}"), 1,
+      "⭐ the law task's names the agent that won it");
+    # The f64 sum of the five weighted factors, whose last digit is the sum's own and not 0.925's.
+    assert_eq(str_contains_cstr(law, "{\"key\":\"agnosai.selection.score\",\"value\":{\"doubleValue\":0.92"), 1,
+      "and the score it won by");
+    assert_eq(str_contains_cstr(law, "\"agnosai.task.id\""), 1, "for the task");
+    assert_eq(_t_linked(fr, "picks", 0), 1, "and each task's own span is no pick's");
+    assert_eq(vec_len(_t_named(fr, "invoke_agent lawyer")), 1, "the winner ran it");
+
+    # What its calls used between them, and what each was asked.
+    var ts = _t_crew("counted", 1, agnosai_process_sequential());
+    var ta = vec_new();
+    vec_push(ta, _t_agent("worker", "echo"));
+    agnosai_crew_with_agents(ts, ta);
+    var client = agnosai_hoosh_client_with_chat(agnosai_hoosh_client_new(str_from("http://127.0.0.1:1"),
+        str_from("")), &_t_chat_counted);
+    _t_drain(ring);
+    agnosai_crew_runner_run(agnosai_crew_runner_with_tools(agnosai_crew_runner_with_llm(
+          agnosai_crew_runner_new(ts), client), reg, 0), &err);
+    var ag = _t_one(_t_frags(_t_drain(ring)), "invoke_agent worker");
+    assert_eq(str_contains_cstr(ag, "{\"key\":\"gen_ai.usage.input_tokens\",\"value\":{\"intValue\":\"30\"}}"), 1,
+      "⭐ a task's span has every call's input tokens: 10 for the call that asked for a tool, 20 for the answer");
+    assert_eq(str_contains_cstr(ag, "{\"key\":\"gen_ai.usage.output_tokens\",\"value\":{\"intValue\":\"12\"}}"), 1,
+      "and output tokens");
+    var plain = _t_one(_t_frags(_t_run_doc(ring, _t_crew("plain", 1, agnosai_process_sequential()))), "invoke_agent");
+    assert_eq(str_contains_cstr(plain, "gen_ai.usage"), 0, "⭐ a task no model answered has none, not 0");
+
+    # A real exchange: what was asked, why it stopped, and the trace's state to the gateway.
+    var creq = agnosai_inference_request_new(str_from("gpt-4o"));
+    agnosai_inference_request_with_max_tokens(creq, 64);
+    agnosai_inference_request_with_temperature_milli(creq, 250);
+    var cresp: i64[1];
+    store64(&cresp, 0);
+    var sp = agnosai_otlp_span_context_parse(str_from(_T_TP));
+    agnosai_otlp_span_context_with_state_a(default_alloc(), sp, str_from("rojo=1,congo=2"));
+    _t_drain(ring);
+    assert_eq(agnosai_hoosh_chat_in(_t_gw_url(), str_from(""), creq, &cresp, sp), 0,
+      "a chat with a tracestate answers");
+    var cs = _t_one(_t_frags(_t_drain(ring)), "chat gpt-4o");
+    assert_eq(str_contains_cstr(cs, "{\"key\":\"gen_ai.request.max_tokens\",\"value\":{\"intValue\":\"64\"}}"), 1,
+      "⭐ its max_tokens");
+    assert_eq(str_contains_cstr(cs, "{\"key\":\"gen_ai.request.temperature\",\"value\":{\"doubleValue\":0.25}}"), 1,
+      "⭐ its temperature");
+    assert_eq(str_contains_cstr(cs, "{\"arrayValue\":{\"values\":[{\"stringValue\":\"stop\"}]}}"), 1,
+      "⭐ and why the model stopped");
+    assert_eq(str_contains_cstr(cs, "\"traceState\":\"rojo=1,congo=2\""), 1, "⭐ the trace's state is on the span");
+    var seen = str_from(atomic_load(&_T_GW_SEEN));
+    assert_eq(str_contains_cstr(seen, "\r\ntracestate: rojo=1,congo=2\r\n"), 1, "⭐ and goes on to the gateway");
+    store64(&cresp, 0);
+    agnosai_hoosh_chat_in(_t_gw_url(), str_from(""), creq, &cresp, tp);
+    assert_eq(str_contains_cstr(str_from(atomic_load(&_T_GW_SEEN)), "tracestate"), 0, "a trace with none sends none");
+
+    # Whose span the crew is under.
+    var far = _t_crew("far", 1, agnosai_process_sequential());
+    agnosai_crew_with_trace_parent(far, str_from(_T_TP));
+    var fw = _t_one(_t_frags(_t_run_doc(ring, far)), "invoke_workflow far");
+    assert_eq(str_contains_cstr(fw, "\"flags\":769}"), 1, "⭐ a crew given a header is under another process's span");
+    var near = _t_crew("near", 1, agnosai_process_sequential());
+    var child = agnosai_otlp_span_context_child(sp);
+    agnosai_crew_with_span_context(near, child);
+    assert_eq(agnosai_crew_trace_local(near), 1, "one given a context of ours knows it");
+    assert_eq(str_eq_cstr(agnosai_crew_trace_state(near), "rojo=1,congo=2"), 1, "with the trace's state");
+    var nfr = _t_frags(_t_run_doc(ring, near));
+    assert_eq(str_contains_cstr(_t_one(nfr, "invoke_workflow near"), "\"flags\":257}"), 1, "⭐ and its span says so");
+    assert_eq(_t_count(_t_one(nfr, "invoke_agent"), "\"traceState\":\"rojo=1,congo=2\""), 1, "⭐ down to its tasks");
+    assert_eq(agnosai_crew_with_span_context(near, 0), near, "no context changes nothing");
+    assert_eq(agnosai_crew_trace_local(near), 1, "of what it had");
+    return 0;
+}
+
 fn main(): i64 {
     # A crew with no `llm_model` needs a model to send, and which one is not what this suite is about.
     agnosai_model_set_tier_override(AGNOSAI_TIER_CAPABLE, str_from("stub-model"));
@@ -382,7 +445,7 @@ fn main(): i64 {
     assert(echo != 0, "the echo builtin is registered");
 
     # Drain-and-discard to isolate each phase — the real API, not a test hook.
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     var input = agnosai_tool_input_new();
     agnosai_tool_input_set(input, str_from("message"), bayan_json_v_str_new(str_from("hi")));
     var out = agnosai_tool_execute(echo, input);
@@ -391,7 +454,7 @@ fn main(): i64 {
     assert_eq(agnosai_otlp_ring_count(ring), 1,
       "executing a tool through the vtable queued exactly ONE span");
 
-    var tdoc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var tdoc = _t_drain(ring);
     assert_eq(str_contains_cstr(tdoc, "\"name\":\"execute_tool echo\""), 1,
       "named `execute_tool {tool}` (ADR 023)");
     assert_eq(str_contains_cstr(tdoc, "\"gen_ai.tool.name\""), 1, "carrying the tool name");
@@ -404,7 +467,7 @@ fn main(): i64 {
     # rate useless.
     var bad = agnosai_tool_execute(echo, agnosai_tool_input_new());
     assert_eq(agnosai_tool_output_success(bad), 0, "echo without a message fails");
-    var bdoc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var bdoc = _t_drain(ring);
     assert_eq(str_contains_cstr(bdoc, "\"status\":{\"code\":2}"), 1,
       "and its span carries ERROR, not OK");
     assert_eq(str_contains_cstr(bdoc,
@@ -422,7 +485,7 @@ fn main(): i64 {
     var null_tool = agnosai_tool_new(str_from("nothing"), str_from("answers 0"),
       &_t_null_schema, &_t_null_exec, 0);
     assert_eq(agnosai_tool_execute(null_tool, input), 0, "a tool may answer 0");
-    var ndoc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var ndoc = _t_drain(ring);
     assert_eq(str_contains_cstr(ndoc, "\"name\":\"execute_tool nothing\""), 1,
       "and its call is still recorded");
     assert_eq(str_contains_cstr(ndoc,
@@ -432,7 +495,7 @@ fn main(): i64 {
     # Under a caller's context, the tool span joins its trace.
     var tp = agnosai_otlp_span_context_parse(str_from(_T_TP));
     agnosai_tool_execute_in(echo, input, tp);
-    var pdoc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var pdoc = _t_drain(ring);
     assert_eq(str_contains_cstr(pdoc, "\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\""), 1,
       "tool_execute_in records in the parent's trace");
     assert_eq(str_contains_cstr(pdoc, "\"parentSpanId\":\"00f067aa0ba902b7\""), 1,
@@ -445,7 +508,7 @@ fn main(): i64 {
     vec_push(tasks, agnosai_task_new(str_from("second")));
     agnosai_crew_with_tasks(spec, tasks);
 
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     var run_err: i64[1];
     store64(&run_err, 0);
     var state = agnosai_crew_runner_run(agnosai_crew_runner_new(spec), &run_err);
@@ -456,7 +519,7 @@ fn main(): i64 {
     assert_eq(agnosai_otlp_ring_count(ring), 3,
       "a 2-task crew queues exactly 3 spans: its workflow and each task's agent");
 
-    var cdoc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var cdoc = _t_drain(ring);
     assert_eq(str_contains_cstr(cdoc, "\"name\":\"invoke_workflow wired-crew\""), 1,
       "named `invoke_workflow {crew}` (ADR 023)");
     assert_eq(str_contains_cstr(cdoc, "\"gen_ai.workflow.name\""), 1, "carrying the crew name");
@@ -493,7 +556,8 @@ fn main(): i64 {
           str_from("tester"), str_from("test")), str_from("Tester")));
     agnosai_crew_with_agents(aspec, agents);
     var afr = _t_frags(_t_run_doc(ring, aspec));
-    assert_eq(vec_len(afr), 2, "a 1-task crew with an agent exports 2 spans");
+    assert_eq(vec_len(afr), 3,
+      "a 1-task crew with an agent exports 3 spans: its own, the pick of its agent and the task's");
     assert_eq(vec_len(_t_named(afr, "invoke_agent")), 0, "none of them a bare invoke_agent");
     var atk = _t_named(afr, "invoke_agent Tester");
     assert_eq(vec_len(atk), 1, "the task span is `invoke_agent {agent name}` (ADR 023)");
@@ -537,10 +601,10 @@ fn main(): i64 {
     agnosai_crew_with_trace_parent(spec,
       str_from("00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01"));
     store64(&run_err, 0);
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     var bad_state = agnosai_crew_runner_run(agnosai_crew_runner_new(spec), &run_err);
     assert(bad_state != 0 && load64(&run_err) == 0, "an uppercase traceparent still runs");
-    var mdoc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var mdoc = _t_drain(ring);
     assert_eq(_t_count(mdoc, "4bf92f3577b34da6a3ce929d0e0e4736"), 0, "in a new trace");
     assert_eq(_t_count(mdoc, "\"parentSpanId\":"), 2, "whose root is the workflow span");
     agnosai_crew_with_trace_parent(spec, 0);
@@ -581,11 +645,11 @@ fn main(): i64 {
     var llm_r = agnosai_crew_runner_with_llm(agnosai_crew_runner_new(llm_spec),
       agnosai_hoosh_client_with_chat(agnosai_hoosh_client_new(str_from("http://127.0.0.1:1"),
           str_from("")), &_t_chat_capture));
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     _t_chat_parent = 0;
     agnosai_crew_runner_run(llm_r, &run_err);
     assert(_t_chat_parent != 0, "the chat call is handed a span context");
-    var lfr = _t_frags(agnosai_otlp_ring_drain(ring, str_from("agnosai")));
+    var lfr = _t_frags(_t_drain(ring));
     var ltask = vec_get(_t_named(lfr, "invoke_agent"), 0);
     var psb = str_builder_new();
     agnosai_otlp_add_span_id(psb, agnosai_otlp_span_context_span_id(_t_chat_parent));
@@ -602,9 +666,9 @@ fn main(): i64 {
         _t_crew("moved-crew", 1, agnosai_process_sequential())),
       agnosai_hoosh_client_with_get(agnosai_hoosh_client_with_chat(agnosai_hoosh_client_new(
             str_from("http://moved-gw"), str_from("")), &_t_chat_refuses_old), &_t_get_moved));
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     agnosai_crew_runner_run(moved_r, &run_err);
-    var mtask = vec_get(_t_named(_t_frags(agnosai_otlp_ring_drain(ring, str_from("agnosai"))),
+    var mtask = vec_get(_t_named(_t_frags(_t_drain(ring)),
         "invoke_agent"), 0);
     assert_eq(str_contains_cstr(mtask, "span-new"), 1, "a re-selected task's span names the new id");
     assert_eq(str_contains_cstr(mtask, "span-old"), 0, "and not the one the gateway refused");
@@ -616,9 +680,9 @@ fn main(): i64 {
         _t_crew("fail-crew", 1, agnosai_process_sequential())),
       agnosai_hoosh_client_with_chat(agnosai_hoosh_client_new(str_from("http://127.0.0.1:1"),
           str_from("")), &_t_chat_fail));
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     agnosai_crew_runner_run(fail_r, &run_err);
-    var fdoc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var fdoc = _t_drain(ring);
     assert_eq(_t_count(fdoc, "\"stringValue\":\"task_failed\""), 2,
       "a failed task is task_failed on its own span and on the crew's");
     assert_eq(_t_count(fdoc, "\"status\":{\"code\":2}"), 2, "both ERROR");
@@ -628,9 +692,9 @@ fn main(): i64 {
     var bud_r = agnosai_crew_runner_with_budget(agnosai_crew_runner_new(_t_crew("bud-crew", 2,
           agnosai_process_sequential())), agnosai_budget_tracker_limits_a(default_alloc(), 0, AGNOSAI_NO_LIMIT, 0,
         "crew"));
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     agnosai_crew_runner_run(bud_r, &run_err);
-    var budget_doc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var budget_doc = _t_drain(ring);
     assert_eq(vec_len(_t_frags(budget_doc)), 1, "a crew spent before its first task records its workflow span alone");
     assert_eq(str_contains_cstr(budget_doc,
         "{\"key\":\"error.type\",\"value\":{\"stringValue\":\"budget_exceeded\"}}"), 1,
@@ -642,11 +706,11 @@ fn main(): i64 {
     var creq = agnosai_inference_request_new(str_from("gpt-4o"));
     var cresp: i64[1];
     store64(&cresp, 0);
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     var cerr = agnosai_hoosh_chat_in(str_from("http://127.0.0.1:1"), str_from(""), creq,
       &cresp, tp);
     assert(cerr != 0, "a refused connection is an error");
-    var hdoc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var hdoc = _t_drain(ring);
     assert_eq(vec_len(_t_frags(hdoc)), 1, "and the chat call records one span");
     assert_eq(str_contains_cstr(hdoc, "\"name\":\"chat gpt-4o\",\"kind\":3"), 1,
       "`chat {model}`, CLIENT");
@@ -669,7 +733,7 @@ fn main(): i64 {
     store64(&cresp, 0);
     assert(agnosai_hoosh_chat(str_from("http://127.0.0.1:1"), str_from(""), creq, &cresp) != 0,
       "the parentless chat call fails the same way");
-    var rdoc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var rdoc = _t_drain(ring);
     assert_eq(str_contains_cstr(rdoc, "\"name\":\"chat gpt-4o\""), 1, "and records its span");
     assert_eq(str_contains_cstr(rdoc, "parentSpanId"), 0, "as a root");
 
@@ -678,12 +742,12 @@ fn main(): i64 {
     # in the caller's trace, so the gateway's own span is the chat span's child.
     if (_t_gw_start() == 0) { return assert(0, "a loopback port for the gateway"); }
     store64(&cresp, 0);
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     assert_eq(agnosai_hoosh_chat_in(_t_gw_url(), str_from("sk-t"), creq, &cresp, tp), 0,
       "a chat call to the gateway answers");
     var gtp = _t_gw_traceparent();
     assert(gtp != 0, "and sends a traceparent");
-    var gdoc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var gdoc = _t_drain(ring);
     var gspan = vec_get(_t_named(_t_frags(gdoc), "chat gpt-4o"), 0);
     if (gtp != 0 && gspan != 0) {
         var want = str_builder_new();
@@ -712,10 +776,10 @@ fn main(): i64 {
     assert_eq(agnosai_otlp_ring_count(ring), 0, "and the unsampled chat span is not queued here");
     # A root chat call is a root at the gateway's side too: a fresh trace, its own span.
     store64(&cresp, 0);
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     agnosai_hoosh_chat(_t_gw_url(), str_from(""), creq, &cresp);
     var rtp = _t_gw_traceparent();
-    var rspan = vec_get(_t_named(_t_frags(agnosai_otlp_ring_drain(ring, str_from("agnosai"))),
+    var rspan = vec_get(_t_named(_t_frags(_t_drain(ring)),
         "chat gpt-4o"), 0);
     if (rtp != 0 && rspan != 0) {
         assert(str_contains_cstr(rtp, str_cstr(_t_val(rspan, "traceId"))) == 1,
@@ -728,7 +792,7 @@ fn main(): i64 {
     var live = agnosai_hoosh_client_new(str_from("http://127.0.0.1:1"), str_from(""));
     store64(&cresp, 0);
     callptr(agnosai_hoosh_client_chat_fp(live), live, creq, &cresp, tp);
-    var ldoc0 = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var ldoc0 = _t_drain(ring);
     assert_eq(str_contains_cstr(ldoc0, "\"parentSpanId\":\"00f067aa0ba902b7\""), 1,
       "the live chat pointer passes the span context through to the chat span");
 
@@ -737,7 +801,7 @@ fn main(): i64 {
     assert(str_eq_cstr(_agnosai_hoosh_status_error_type(1, 503), "503") == 1,
       "an HTTP failure's error.type is its decimal status");
     assert_eq(_agnosai_hoosh_status_error_type(0, 503), 0, "built only for a span");
-    assert_eq(_agnosai_hoosh_error_type(0, "no_response"), 0, "as is every error.type");
+    assert_eq(_agnosai_hoosh_error_type(default_alloc(), 0, "no_response"), 0, "as is every error.type");
     # Each transport kind lowercased — a timed-out chat is the SAME class as a
     # timed-out crew, `timeout`, not `TIMEOUT`.
     assert(str_eq_cstr(_agnosai_hoosh_kind_error_type(1, SANDHI_ERR_TIMEOUT), "timeout") == 1,
@@ -752,7 +816,7 @@ fn main(): i64 {
     # no task runs and there are no results to fail: before ADR 022 the empty
     # result list made the status Completed and the span OK, which hid every
     # timeout from a collector's error rate.
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     var late = agnosai_crew_new(str_from("late-crew"));
     var late_tasks = vec_new();
     vec_push(late_tasks, agnosai_task_new(str_from("never runs")));
@@ -762,7 +826,7 @@ fn main(): i64 {
     agnosai_crew_runner_run(late_r, &run_err);
     assert_eq(agnosai_crew_runner_timed_out(late_r), 1, "a crew past its deadline times out");
     assert_eq(agnosai_otlp_ring_count(ring), 1, "and closes exactly one span, its crew's");
-    var ldoc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var ldoc = _t_drain(ring);
     assert_eq(str_contains_cstr(ldoc, "\"late-crew\""), 1, "carrying the crew name");
     assert_eq(str_contains_cstr(ldoc, "\"status\":{\"code\":2}"), 1,
       "with an ERROR status — OK before ADR 022");
@@ -774,7 +838,7 @@ fn main(): i64 {
         agnosai_process_sequential()));
     agnosai_crew_runner_cancel(cancel_r);
     agnosai_crew_runner_run(cancel_r, &run_err);
-    var kdoc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    var kdoc = _t_drain(ring);
     assert_eq(vec_len(_t_frags(kdoc)), 1, "a crew cancelled before it starts runs no task");
     assert_eq(str_contains_cstr(kdoc, "\"stringValue\":\"cancelled\""), 1,
       "and its span's error.type is cancelled");
@@ -782,12 +846,12 @@ fn main(): i64 {
     # ⚠ Past the oracle in the sharpest way available here: a crew span must
     # close on EVERY exit, the same discipline the `crews_active` gauge follows.
     # An empty crew is the cheapest second path through the function.
-    agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    _t_drain(ring);
     var empty = agnosai_crew_new(str_from("empty-crew"));
     agnosai_crew_with_tasks(empty, vec_new());
     agnosai_crew_runner_run(agnosai_crew_runner_new(empty), &run_err);
     assert_eq(agnosai_otlp_ring_count(ring), 1, "an empty crew still closes its span");
-    assert_eq(str_contains_cstr(agnosai_otlp_ring_drain(ring, str_from("agnosai")),
+    assert_eq(str_contains_cstr(_t_drain(ring),
         "\"agnosai.crew.task_count\",\"value\":{\"intValue\":\"0\"}"), 1,
       "reporting a task count of 0 — present, not unset");
 
@@ -849,6 +913,8 @@ fn main(): i64 {
     assert_eq(vec_len(_t_named(_t_frags(_t_run_doc(ring, nspec)), "invoke_workflow delegate:y")), 1,
       "a delegated crew with no context keeps its own span");
 
+    _t_new_fields(ring, reg, tp);
+
     # --- telemetry off is the common path ---------------------------------
     # ⚠ Every call site runs unconditionally, so with no exporter installed the
     # same calls must be harmless. This is the configuration almost every
@@ -868,14 +934,32 @@ fn main(): i64 {
     assert(agnosai_hoosh_chat_in(str_from("http://127.0.0.1:1"), str_from(""), creq, &cresp,
         tp) != 0, "the chat call still answers its error");
     assert_eq(agnosai_otlp_ring_count(ring), 0, "and the stopped exporter's ring stays empty");
-    # No span, so no header: a caller's context is not passed through either, as no crew built
-    # with telemetry off has one.
+    # ⚠ No span of its own, so the caller's context goes on as it came (2.6.2): a service that records
+    # nothing passes the trace through, or the gateway's span and the caller's would never meet. 2.6.1
+    # dropped it.
     store64(&cresp, 0);
     atomic_store(&_T_GW_SEEN, 0);
     assert_eq(agnosai_hoosh_chat_in(_t_gw_url(), str_from(""), creq, &cresp, tp), 0,
       "a chat call with telemetry off reaches the gateway");
     assert(atomic_load(&_T_GW_SEEN) != 0, "which saw it");
-    assert_eq(_t_gw_traceparent(), 0, "and sends no traceparent");
+    var ptp = _t_gw_traceparent();
+    assert(ptp != 0 && str_eq_cstr(ptp, _T_TP) == 1, "⭐ and the caller's own traceparent, unchanged");
+    store64(&cresp, 0);
+    atomic_store(&_T_GW_SEEN, 0);
+    agnosai_hoosh_chat_in(_t_gw_url(), str_from(""), creq, &cresp, 0);
+    assert_eq(_t_gw_traceparent(), 0, "⭐ and with no caller's context there is none to send");
+    # The same through a whole crew: what its tasks' calls are handed is the crew's own parent.
+    var off_spec = _t_crew("off-crew", 1, agnosai_process_parallel(1));
+    agnosai_crew_with_trace_parent(off_spec, str_from(_T_TP));
+    _t_chat_parent = 0;
+    agnosai_crew_runner_run(agnosai_crew_runner_with_llm(agnosai_crew_runner_new(off_spec),
+        agnosai_hoosh_client_with_chat(agnosai_hoosh_client_new(str_from("http://127.0.0.1:1"), str_from("")),
+          &_t_chat_capture)), &run_err);
+    assert(_t_chat_parent != 0, "⭐ a crew with telemetry off hands its caller's trace to its calls");
+    if (_t_chat_parent != 0) {
+        assert_eq(agnosai_otlp_span_context_span_id(_t_chat_parent), 0x00f067aa0ba902b7,
+          "the caller's span, no one's between");
+    }
 
     # ⚠ With telemetry off the span sites allocate NOTHING (ADR 023). Under ADR
     # 017 every tool call, inference and crew run built a 104-byte record and an

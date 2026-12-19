@@ -18,6 +18,11 @@
 # same split, same names.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+# Its spans, and the context they are under (2.6.2).
+include "src/telemetry/mod.cyr"
+
 include "src/log_fields.cyr"
 
 # An assignment: which agent should run which task.
@@ -55,7 +60,8 @@ fn _agnosai_hier_log(level, msg, msg_len, key: Str, detail): i64 {
         str_builder_add(sb, detail);
     }
     var line = str_builder_build(sb);
-    sakshi_log_kv(level, msg, msg_len, "delegate", 8, str_data(line), str_len(line));
+    agnosai_log_kv("agnosai::orchestrator::hierarchical", 0, level, msg, msg_len, "delegate", 8, str_data(line),
+      str_len(line));
     return 0;
 }
 
@@ -69,6 +75,29 @@ fn _agnosai_hier_log(level, msg, msg_len, key: Str, detail): i64 {
 # independently: two tasks in one call can go to different agents, and the same
 # agent can take several — there is no round-robin and no capacity limit here.
 fn agnosai_delegate_tasks(manager, agents, tasks): i64 {
+    return agnosai_delegate_tasks_in(manager, agents, tasks, 0);
+}
+
+# The name of a delegation's span, and its counts.
+var _AGNOSAI_HIER_DELEGATE_S = str_from("delegate_tasks");
+var AGNOSAI_DELEGATION_AGENTS = "agnosai.delegation.agents";
+var AGNOSAI_DELEGATION_TASKS = "agnosai.delegation.tasks";
+
+# `agnosai_delegate_tasks` as a `delegate_tasks` span under `sc`, or with none for 0 (2.6.2). For a
+# consumer that delegates itself: a crew's run picks each worker as it comes to its task, and records
+# a `select_agent` span for it.
+fn agnosai_delegate_tasks_in(manager, agents, tasks, sc): i64 {
+    var span = agnosai_span_open_internal_a(default_alloc(), _AGNOSAI_HIER_DELEGATE_S, 0, sc);
+    var rec = agnosai_span_open_record(span);
+    agnosai_span_set_str(rec, AGNOSAI_GENAI_AGENT_KEY, agnosai_agent_key(manager));
+    agnosai_span_set_int(rec, AGNOSAI_DELEGATION_AGENTS, vec_len(agents));
+    agnosai_span_set_int(rec, AGNOSAI_DELEGATION_TASKS, vec_len(tasks));
+    var assignments = _agnosai_delegate_tasks(manager, agents, tasks);
+    agnosai_span_close(span, AGNOSAI_OTLP_STATUS_OK);
+    return assignments;
+}
+
+fn _agnosai_delegate_tasks(manager, agents, tasks): i64 {
     var assignments = vec_new();
     var manager_key = agnosai_agent_key(manager);
 
@@ -192,12 +221,18 @@ fn agnosai_worker_within_a(a, worker, manager): i64 {
 # Warn that `manager` withholds `held`, a vec of `worker`'s tool names. A run says it once a worker,
 # and `delegate` once a call. The tools are named in the record, not here.
 fn agnosai_log_withheld(manager, worker, held): i64 {
+    return agnosai_log_withheld_in(manager, worker, held, 0);
+}
+
+# `agnosai_log_withheld` in the span whose context is `sc`, or in none for 0 (2.6.2).
+fn agnosai_log_withheld_in(manager, worker, held, sc): i64 {
     if (sakshi_get_level() < SK_WARN) { return 0; }
     var f[AGNOSAI_LOG_FIELDS_BYTES];
     var n = agnosai_log_fields_start(&f, agnosai_agent_key(worker));
     n = agnosai_log_field_str(&f, n, "manager", agnosai_agent_key(manager));
     n = agnosai_log_field_int(&f, n, "withheld", vec_len(held));
-    sakshi_log_kv(SK_WARN, "a worker's tools its manager does not hold are withheld", 55, "worker", 6, &f, n);
+    agnosai_log_kv("agnosai::orchestrator::hierarchical", sc, SK_WARN,
+      "a worker's tools its manager does not hold are withheld", 55, "worker", 6, &f, n);
     return 0;
 }
 

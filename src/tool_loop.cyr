@@ -43,6 +43,9 @@
 # `src/orchestrator/crew_runner.cyr`.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 include "src/done_word.cyr"
 
 # How many turns of tool calls a task may take. A turn is one answer that asked for tools.
@@ -830,8 +833,9 @@ fn _agnosai_tool_log_finding_a(a, c, finding: Str): i64 {
     str_builder_add_cstr_a(a, sb, " finding=");
     str_builder_add_a(a, sb, finding);
     var line = str_builder_build_a(a, sb);
-    sakshi_log_kv(SK_WARN, "tool result matched an injection pattern", 40,
-      "tool", 4, str_data(line), str_len(line));
+    agnosai_log_kv("agnosai::tool_loop", load64(load64(c + AGN_TC_ST) + AGN_TT_SPAN_CTX), SK_WARN,
+      "tool result matched an injection pattern", 40, "tool", 4,
+      str_data(line), str_len(line));
     return 0;
 }
 
@@ -898,7 +902,8 @@ fn _agnosai_tool_journal(st, phase, c): i64 {
 
 # Stop `c`: it will not run, and the model reads `reason`.
 fn _agnosai_tool_call_refuse_a(ra, c, reason: Str): i64 {
-    store64(c + AGN_TC_OUTPUT, agnosai_tool_output_refused_a(ra, load64(c + AGN_TC_TOOL), reason));
+    store64(c + AGN_TC_OUTPUT, _agnosai_tool_output_refused_in_a(ra, load64(c + AGN_TC_TOOL), reason,
+        load64(load64(c + AGN_TC_ST) + AGN_TT_SPAN_CTX)));
     store64(c + AGN_TC_REFUSED, 1);
     return 0;
 }

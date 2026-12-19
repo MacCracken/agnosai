@@ -28,8 +28,12 @@
 # them entirely, because they are no longer in `msg`. Verified against the real
 # binary in both directions before and after this change.
 #
-# What is still not reachable through the hook, and stated at each site below:
-# the `span` / `spans` objects, and per-module `target` values.
+# **Every line agnosai writes goes round the hook (2.6.2, ADR 042).** sakshi's event has no place for
+# the module it came from or the span it was in, so agnosai's own events come through `src/log.cyr`,
+# whose sink this module sets. Those lines carry their module's `target`, and `trace_id`, `span_id`
+# and `trace_flags` when their code holds a span context. The hook stays for what a dependency logs
+# through sakshi itself, which has neither. The `span` / `spans` objects `tracing` nests are not
+# written: the ids say which span, and the exporter has its name and attributes.
 #
 # ## The hook must not allocate, and must be reentrant
 #
@@ -62,12 +66,20 @@
 # the `init_tracing` path, which is why `main` does not call it.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+# `_agnosai_hex_digit`, which every id is written with.
+include "src/id.cyr"
+
 # `pub mod genai;` — the oracle declares it before its own code, and it depends
 # on nothing here, so it leads the single-pass include order too.
 include "src/telemetry/genai.cyr"
 
-# The OTLP encoder. No oracle module — see its header. It reads genai spans, so
-# it follows genai and precedes `init_tracing`, which will drive it.
+# Every other span: a request, a sandbox run, a pick of an agent (2.6.2).
+include "src/telemetry/opspan.cyr"
+
+# The OTLP encoder. No oracle module — see its header. It reads both kinds of span, so
+# it follows them and precedes `init_tracing`, which drives it.
 include "src/telemetry/otlp.cyr"
 
 # The oracle's `DEFAULT_SERVICE_NAME`.
@@ -388,12 +400,11 @@ fn _agnosai_telemetry_level_name(level): i64 {
     return "UNKNOWN";
 }
 
-# The `target` every line carries.
+# The `target` of a line that names none: the binary's own, and a dependency's through sakshi.
 #
-# ⚠ `tracing` derives `target` from the emitting **module path**
-# (`agnosai::server::serve`), and sakshi has no target concept at all. The crate
-# name is what a top-level `tracing::info!` in `main.rs` produces, so top-level
-# lines match exactly and nested ones are coarser. Stated, not hidden.
+# `tracing` derives `target` from the emitting **module path** (`agnosai::server::serve`), and the
+# crate name is what a top-level `tracing::info!` in `main.rs` produces. Since 2.6.2 each of agnosai's
+# modules passes its own path (`src/log.cyr`), where every line said `agnosai` before.
 fn agnosai_telemetry_log_target(): i64 {
     return "agnosai";
 }
@@ -408,7 +419,9 @@ fn agnosai_telemetry_log_target(): i64 {
 # first field that will not fit rather than writing a truncated member — a
 # half-written `"key":"va` is unparseable JSON, where a dropped field is merely
 # incomplete.
-fn _agnosai_telemetry_write_fields(buf, cap, pos, fields): i64 {
+#
+# `tail` is the room the rest of the line needs.
+fn _agnosai_telemetry_write_fields(buf, cap, pos, fields, tail): i64 {
     if (fields == 0) { return pos; }
     var n = load64(fields);
     for (var i = 0; i < n; i = i + 1) {
@@ -416,11 +429,11 @@ fn _agnosai_telemetry_write_fields(buf, cap, pos, fields): i64 {
         var klen = load64(rec + 8);
         var vlen = load64(rec + 16 + 8);
         # `,"":""` is 6 bytes of framing; escaping can double each byte.
-        if (pos + 6 + klen * 6 + vlen * 6 + 32 > cap) { return pos; }
+        if (pos + 6 + klen * 6 + vlen * 6 + tail > cap) { return pos; }
         pos = _agnosai_telemetry_write_lit(buf, pos, ",\"");
-        pos = _agnosai_telemetry_write_escaped(buf, cap - 32, pos, load64(rec), klen);
+        pos = _agnosai_telemetry_write_escaped(buf, cap - tail, pos, load64(rec), klen);
         pos = _agnosai_telemetry_write_lit(buf, pos, "\":\"");
-        pos = _agnosai_telemetry_write_escaped(buf, cap - 32, pos, load64(rec + 16), vlen);
+        pos = _agnosai_telemetry_write_escaped(buf, cap - tail, pos, load64(rec + 16), vlen);
         pos = _agnosai_telemetry_write_lit(buf, pos, "\"");
     }
     return pos;
@@ -454,21 +467,70 @@ fn agnosai_telemetry_format_json(buf, cap, epoch_ns, level, msg, msg_len): i64 {
 # field unquoted; that distinction is not recoverable here, and inventing it by
 # sniffing digits would mis-type an id like `007` or a version like `1.2.3`.
 fn agnosai_telemetry_format_json_f(buf, cap, epoch_ns, level, msg, msg_len, fields): i64 {
-    if (cap < AGNOSAI_TELEMETRY_MIN_CAP) { return 0; }
+    return agnosai_telemetry_format_json_in(buf, cap, epoch_ns, level, msg, msg_len, fields,
+      agnosai_telemetry_log_target(), 0);
+}
+
+# What `,"trace_id":"…","span_id":"…","trace_flags":"…"` adds to a line.
+const _AGNOSAI_TELEMETRY_IDS_LEN = 94;
+
+# The same, from the module `target` (a cstr) and in the span whose context is `sc`, or 0 (2.6.2).
+#
+# `trace_id`, `span_id` and `trace_flags` are top-level and spelled as OpenTelemetry's *Trace Context
+# in non-OTLP Log Formats* has them for JSON, so a log backend joins a line to its span with no
+# mapping. They are left out, not zeroed, for a line in no span.
+#
+# ⚠ Their room, and the target's past the crate name's, is added to what the message and the fields
+# leave free, so a long message loses its end and never the line its tail. A buffer that cannot hold
+# the fixed part answers 0, as for `agnosai_telemetry_format_json`.
+fn agnosai_telemetry_format_json_in(buf, cap, epoch_ns, level, msg, msg_len, fields, target, sc): i64 {
+    var tail = 32;
+    var tlen = strlen(target);
+    if (tlen > 7) { tail = tail + tlen - 7; }
+    if (sc != 0) { tail = tail + _AGNOSAI_TELEMETRY_IDS_LEN; }
+    if (cap < AGNOSAI_TELEMETRY_MIN_CAP + tail - 32) { return 0; }
     var pos = _agnosai_telemetry_write_lit(buf, 0, "{\"timestamp\":\"");
     pos = _agnosai_telemetry_write_ts(buf, pos, epoch_ns);
     pos = _agnosai_telemetry_write_lit(buf, pos, "\",\"level\":\"");
     pos = _agnosai_telemetry_write_lit(buf, pos, _agnosai_telemetry_level_name(level));
     pos = _agnosai_telemetry_write_lit(buf, pos, "\",\"fields\":{\"message\":\"");
     # Leave room for the fixed tail plus the closing quote.
-    pos = _agnosai_telemetry_write_escaped(buf, cap - 32, pos, msg, msg_len);
+    pos = _agnosai_telemetry_write_escaped(buf, cap - tail, pos, msg, msg_len);
     pos = _agnosai_telemetry_write_lit(buf, pos, "\"");
-    pos = _agnosai_telemetry_write_fields(buf, cap, pos, fields);
+    pos = _agnosai_telemetry_write_fields(buf, cap, pos, fields, tail);
     pos = _agnosai_telemetry_write_lit(buf, pos, "},\"target\":\"");
-    pos = _agnosai_telemetry_write_lit(buf, pos, agnosai_telemetry_log_target());
+    pos = _agnosai_telemetry_write_lit(buf, pos, target);
+    if (sc != 0) {
+        pos = _agnosai_telemetry_write_lit(buf, pos, "\",\"trace_id\":\"");
+        pos = _agnosai_telemetry_write_hex(buf, pos, agnosai_otlp_span_context_trace_hi(sc), 16);
+        pos = _agnosai_telemetry_write_hex(buf, pos, agnosai_otlp_span_context_trace_lo(sc), 16);
+        pos = _agnosai_telemetry_write_lit(buf, pos, "\",\"span_id\":\"");
+        pos = _agnosai_telemetry_write_hex(buf, pos, agnosai_otlp_span_context_span_id(sc), 16);
+        pos = _agnosai_telemetry_write_lit(buf, pos, "\",\"trace_flags\":\"");
+        pos = _agnosai_telemetry_write_hex(buf, pos, agnosai_otlp_span_context_flags(sc), 2);
+    }
     pos = _agnosai_telemetry_write_lit(buf, pos, "\"}");
     store8(buf + pos, 10);
     return pos + 1;
+}
+
+# Write the low `width` hex digits of `n`, lowercase, most significant first. Returns the new pos.
+fn _agnosai_telemetry_write_hex(buf, pos, n, width): i64 {
+    for (var i = width - 1; i >= 0; i = i - 1) {
+        store8(buf + pos, _agnosai_hex_digit((n >> (i * 4)) & 15));
+        pos = pos + 1;
+    }
+    return pos;
+}
+
+# The sink `src/log.cyr` sends agnosai's own events to: the same line as the hook below, with the
+# event's target and the ids of its span (2.6.2).
+fn _agnosai_telemetry_json_sink(target, sc, level, msg, msg_len, fields): i64 {
+    var buf[4096];
+    var n = agnosai_telemetry_format_json_in(&buf, AGNOSAI_TELEMETRY_LINE_CAP, clock_epoch_ns(), level,
+      msg, msg_len, fields, target, sc);
+    syscall(SYS_WRITE, 2, &buf, n);
+    return 0;
 }
 
 # The sakshi emit hook: format each event as JSON and write it to fd 2.
@@ -496,10 +558,21 @@ fn _agnosai_telemetry_json_hook(ts, level, category, msg, msg_len, sixth): i64 {
     return 0;
 }
 
-# Route sakshi through the JSON formatter. Idempotent.
+# Write every log line as JSON to stderr: agnosai's own events through `src/log.cyr`'s sink, and a
+# dependency's through sakshi's hook. Idempotent.
 fn agnosai_telemetry_init_json_logging(): i64 {
     _agnosai_telemetry_init_mdays();
     sakshi_set_emit_hook(&_agnosai_telemetry_json_hook);
+    agnosai_log_set_sink(&_agnosai_telemetry_json_sink);
+    return 0;
+}
+
+# Undo `agnosai_telemetry_init_json_logging` (2.6.2): both go back to sakshi's own text on stderr.
+# A consumer that takes logging over with a hook of its own calls this first, or agnosai's own events
+# go on to the sink and never reach it.
+fn agnosai_telemetry_clear_json_logging(): i64 {
+    agnosai_log_set_sink(0);
+    sakshi_clear_emit_hook();
     return 0;
 }
 
@@ -527,11 +600,11 @@ fn agnosai_tracing_guard_service_name(g): i64 {
 
 # Initialise logging, and OTLP export when `otlp_endpoint` is non-zero.
 #
-# ⚠ **stderr is JSON only when OTLP is OFF.** The oracle's OTLP branch builds
-# `fmt::layer().with_writer(stderr)` — the *text* formatter — and only its
-# non-OTLP branch calls `.json()`. So turning OTLP on silently changes the
-# stderr format. Reproduced rather than smoothed over: an operator whose log
-# shipper parses JSON needs to know that enabling the collector breaks it.
+# **stderr is JSON with OTLP on or off (2.6.2, ADR 042).** The oracle's OTLP branch built
+# `fmt::layer().with_writer(stderr)`, the *text* formatter, and only its other branch called
+# `.json()`, so turning the collector on broke the log shipper of anyone who parsed the lines. The
+# port reproduced that through 2.6.1. It also left a trace id nowhere to go, as a span has a context
+# to name only with OTLP on.
 #
 # The exporter half is `agnosai_telemetry_init_export`, which an in-process
 # consumer calls on its own (ADR 023).
@@ -557,18 +630,8 @@ fn _agnosai_telemetry_init_tracing_as(otlp_endpoint, as_is): i64 {
     var lvl = agnosai_telemetry_env_filter_level();
     if (lvl < 0) { lvl = SK_INFO; }
     sakshi_set_level(lvl);
-
-    if (otlp_endpoint == 0) {
-        var g = alloc(AGN_TG_SIZE);
-        store64(g + AGN_TG_SERVICE_NAME, service_name);
-        store64(g + AGN_TG_EXPORTER, 0);
-        agnosai_telemetry_init_json_logging();
-        store64(g + AGN_TG_OTEL, 0);
-        return g;
-    }
-
-    # Text stderr, as the oracle's OTLP branch uses.
-    sakshi_clear_emit_hook();
+    agnosai_telemetry_init_json_logging();
+    # With an endpoint of 0 this is a guard with OTLP off, and starts nothing.
     return _agnosai_telemetry_init_export_as(otlp_endpoint, service_name, as_is);
 }
 
@@ -610,7 +673,7 @@ fn _agnosai_telemetry_init_export_as(otlp_endpoint, service_name: Str, as_is): i
     var existing = _agnosai_telemetry_exporter;
     if (existing != 0) {
         if (sakshi_get_level() >= SK_DEBUG) {
-            sakshi_debug("OpenTelemetry OTLP export already running; reusing it", 53);
+            agnosai_log("agnosai::telemetry", 0, SK_DEBUG, "OpenTelemetry OTLP export already running; reusing it", 53);
         }
         store64(g + AGN_TG_EXPORTER, existing);
         store64(g + AGN_TG_OTEL, 1);
@@ -643,7 +706,7 @@ fn _agnosai_telemetry_init_log(endpoint: Str, service_name: Str): i64 {
     str_builder_add_cstr(sb, " service_name=");
     str_builder_add(sb, service_name);
     var line = str_builder_build(sb);
-    sakshi_log_kv(SK_INFO, "OpenTelemetry OTLP export initialised", 37, "endpoint", 8,
+    agnosai_log_kv("agnosai::telemetry", 0, SK_INFO, "OpenTelemetry OTLP export initialised", 37, "endpoint", 8,
       str_data(line), str_len(line));
     return 0;
 }
@@ -711,8 +774,14 @@ fn agnosai_telemetry_shutdown(g): i64 {
 # child is simply "no parent" — and with telemetry off the child records
 # nothing either.
 fn agnosai_telemetry_span_ctx(parent_sc): i64 {
+    return agnosai_telemetry_span_ctx_a(default_alloc(), parent_sc);
+}
+
+# `agnosai_telemetry_span_ctx` in `a` (2.6.2): a context outlives its span only where the span's
+# children do, so the arena of the work it is of is long enough.
+fn agnosai_telemetry_span_ctx_a(a, parent_sc): i64 {
     if (agnosai_telemetry_exporter() == 0) { return 0; }
-    return agnosai_otlp_span_context_child(parent_sc);
+    return agnosai_otlp_span_context_child_a(a, parent_sc);
 }
 
 # Record a finished genai span under its own context `self_sc`, a child of
@@ -740,6 +809,15 @@ fn agnosai_telemetry_span_ctx(parent_sc): i64 {
 # ⚠ Returns 0 immediately when OTLP is off or `span` is 0, which is the common
 # case. Nothing above that line allocates.
 fn agnosai_telemetry_record_span_in(span, self_sc, parent_sc, start_ns, end_ns, status): i64 {
+    return agnosai_telemetry_record_span_linked(span, self_sc, parent_sc, start_ns, end_ns, status, 0);
+}
+
+# `agnosai_telemetry_record_span_in`, linked to `link_sc`, or to nothing when it is 0 (2.6.2). A link
+# names a span that is related and not the parent: the caller's, when its trace is not joined.
+fn agnosai_telemetry_record_span_linked(span, self_sc, parent_sc, start_ns, end_ns, status,
+  link_sc): i64 {
+    # Whatever becomes of it, the span is over: nothing may add to it through its context.
+    if (span != 0) { agnosai_otlp_span_context_of(self_sc, 0); }
     var e = agnosai_telemetry_exporter();
     if (e == 0) { return 0; }
     if (span == 0) { return 0; }
@@ -750,12 +828,17 @@ fn agnosai_telemetry_record_span_in(span, self_sc, parent_sc, start_ns, end_ns, 
     var parent_id = 0;
     if (parent_sc != 0) { parent_id = agnosai_otlp_span_context_span_id(parent_sc); }
     # The export context lives on this frame: `ring_enqueue` encodes it and
-    # keeps nothing, so a heap copy would be 56 bytes per span on the no-free
-    # global bump for nothing. `var ctx[56]` is `AGN_OTC_SIZE` bytes.
-    var ctx[56];
+    # keeps nothing, so a heap copy would be bytes per span on the no-free
+    # global bump for nothing. `var ctx[80]` is `AGN_OTC_SIZE` bytes.
+    var ctx[80];
     _agnosai_otlp_ctx_fill(&ctx, agnosai_otlp_span_context_trace_hi(sc),
       agnosai_otlp_span_context_trace_lo(sc), agnosai_otlp_span_context_span_id(sc),
       parent_id, start_ns, end_ns, status);
+    var flags = agnosai_otlp_span_context_flags(sc) | AGNOSAI_OTLP_FLAG_HAS_IS_REMOTE;
+    if (agnosai_otlp_span_context_remote(parent_sc) == 1) { flags = flags | AGNOSAI_OTLP_FLAG_IS_REMOTE; }
+    store64(&ctx + AGN_OTC_FLAGS, flags);
+    store64(&ctx + AGN_OTC_TRACE_STATE, agnosai_otlp_span_context_state(sc));
+    store64(&ctx + AGN_OTC_LINK, link_sc);
     return agnosai_otlp_ring_enqueue(agnosai_otlp_exporter_ring(e), span, &ctx);
 }
 
@@ -773,4 +856,140 @@ fn agnosai_telemetry_record_span(span, start_ns, end_ns, status): i64 {
 fn agnosai_telemetry_status_of(ok): i64 {
     if (ok == 1) { return AGNOSAI_OTLP_STATUS_OK; }
     return AGNOSAI_OTLP_STATUS_ERROR;
+}
+
+# --- a caller's trace context (2.6.2, ADR 042) ------------------------------
+
+# What the server does with a trace context a request brings.
+enum AgnosaiInboundTrace {
+    # Join its trace and keep its sampling decision. The default, and all there was through 2.6.1.
+    AGNOSAI_INBOUND_HONOUR = 0;
+    # Start a trace of its own, and link it to the caller's.
+    AGNOSAI_INBOUND_RESTART = 1;
+    # Join its trace, and record whatever it says of sampling.
+    AGNOSAI_INBOUND_RECORD = 2;
+}
+
+var _agnosai_telemetry_inbound = 0;
+
+# Set what is done with a request's trace context, an `AGNOSAI_INBOUND_*`. Process-wide. Call at
+# start-up. Reads no environment: the binary reads `AGNOSAI_OTEL_INBOUND`.
+fn agnosai_telemetry_set_inbound(mode): i64 {
+    _agnosai_telemetry_inbound = mode;
+    return 0;
+}
+
+# What is done with a request's trace context.
+fn agnosai_telemetry_inbound(): i64 {
+    return _agnosai_telemetry_inbound;
+}
+
+# The `AGNOSAI_INBOUND_*` the cstr `v` names, in any case, or -1 when it names none.
+fn agnosai_telemetry_inbound_parse(v): i64 {
+    var n = strlen(v);
+    if (_agnosai_telemetry_eq_ci(v, n, "honour") == 1) { return AGNOSAI_INBOUND_HONOUR; }
+    if (_agnosai_telemetry_eq_ci(v, n, "honor") == 1) { return AGNOSAI_INBOUND_HONOUR; }
+    if (_agnosai_telemetry_eq_ci(v, n, "restart") == 1) { return AGNOSAI_INBOUND_RESTART; }
+    if (_agnosai_telemetry_eq_ci(v, n, "record") == 1) { return AGNOSAI_INBOUND_RECORD; }
+    return 0 - 1;
+}
+
+# The span context a request's work runs under, in `a`: its `traceparent` `tp` and `tracestate`
+# `state`, each a Str or 0, read as the operator's setting says. 0 for a request with no valid
+# `traceparent`, and for every request under `restart`, which then goes through `out_link` when that
+# is not 0: the caller's context, for the span that answers it to link to.
+#
+# A `tracestate` without a valid `traceparent` is nothing, as the W3C rules have it.
+fn agnosai_telemetry_inbound_a(a, tp: Str, state: Str, out_link): i64 {
+    if (out_link != 0) { store64(out_link, 0); }
+    if (tp == 0) { return 0; }
+    var sc = agnosai_otlp_span_context_parse_a(a, tp);
+    if (sc == 0) { return 0; }
+    if (_agnosai_telemetry_inbound == AGNOSAI_INBOUND_RESTART) {
+        if (out_link != 0) { store64(out_link, sc); }
+        return 0;
+    }
+    if (_agnosai_telemetry_inbound == AGNOSAI_INBOUND_RECORD) {
+        store64(sc + AGN_SPC_FLAGS, load64(sc + AGN_SPC_FLAGS) | 1);
+    }
+    return agnosai_otlp_span_context_with_state_a(a, sc, state);
+}
+
+# --- an open span (2.6.2) ---------------------------------------------------
+
+# A span that has begun: the record, its own context, its parent's and its link's, and when it began.
+enum AgnosaiOpenSpanOff {
+    AGN_OSP_SPAN = 0;
+    AGN_OSP_SELF = 8;
+    AGN_OSP_PARENT = 16;
+    AGN_OSP_LINK = 24;
+    AGN_OSP_START_NS = 32;
+    AGN_OSP_ALLOC = 40;
+    AGN_OSP_SIZE = 48;
+}
+
+# Begin `span`, a plain one (`telemetry/opspan.cyr`) in `a`, under `parent_sc`, or as a root when that
+# is 0, linked to `link_sc` or to nothing. Its clock starts here. Answers the open span, or 0 with
+# telemetry off, with no span, or with `a` exhausted.
+#
+# **0 is a span that records nothing**, which everything below takes, so a site opens, works and
+# closes with no test of its own, and the off path allocates nothing.
+fn agnosai_span_open_a(a, span, parent_sc, link_sc): i64 {
+    if (span == 0) { return 0; }
+    if (agnosai_telemetry_exporter() == 0) { return 0; }
+    var o = alloc_via(a, AGN_OSP_SIZE);
+    if (o == 0) { return 0; }
+    var sc = agnosai_otlp_span_context_child_a(a, parent_sc);
+    if (sc == 0) { return 0; }
+    store64(o + AGN_OSP_SPAN, span);
+    store64(o + AGN_OSP_SELF, agnosai_otlp_span_context_of(sc, span));
+    store64(o + AGN_OSP_PARENT, parent_sc);
+    store64(o + AGN_OSP_LINK, link_sc);
+    store64(o + AGN_OSP_ALLOC, a);
+    store64(o + AGN_OSP_START_NS, clock_epoch_ns());
+    return o;
+}
+
+# Begin an INTERNAL span named `<name> <subject>` under `parent_sc`: a step of work that is already
+# being traced.
+#
+# ⚠ **Only under a sampled parent.** A sandbox run or a pick of an agent says something inside the
+# trace it happened in. On its own it would be a trace of one span, for a function that takes
+# microseconds, so a caller with no context to give gets none, where the Rust line's `#[instrument]`
+# made a root of each.
+fn agnosai_span_open_internal_a(a, name: Str, subject: Str, parent_sc): i64 {
+    if (parent_sc == 0) { return 0; }
+    if (agnosai_telemetry_exporter() == 0) { return 0; }
+    if (agnosai_otlp_span_context_sampled(parent_sc) == 0) { return 0; }
+    return agnosai_span_open_a(a, agnosai_span_new_a(a, AGNOSAI_OTLP_KIND_INTERNAL, name, subject),
+      parent_sc, 0);
+}
+
+# The record of open span `o`, for its attributes, or 0.
+fn agnosai_span_open_record(o): i64 {
+    if (o == 0) { return 0; }
+    return load64(o + AGN_OSP_SPAN);
+}
+
+# The context the work inside `o` runs under: the span's own, or `parent_sc` when it records nothing,
+# so a trace passes through a step no one is recording.
+fn agnosai_span_open_ctx(o, parent_sc): i64 {
+    if (o == 0) { return parent_sc; }
+    return load64(o + AGN_OSP_SELF);
+}
+
+# End `o` with `status`, an `AGNOSAI_OTLP_STATUS_*`. Returns 1 if it was queued. Call it once.
+fn agnosai_span_close(o, status): i64 {
+    if (o == 0) { return 0; }
+    return agnosai_telemetry_record_span_linked(load64(o + AGN_OSP_SPAN), load64(o + AGN_OSP_SELF),
+      load64(o + AGN_OSP_PARENT), load64(o + AGN_OSP_START_NS), clock_epoch_ns(), status,
+      load64(o + AGN_OSP_LINK));
+}
+
+# End `o` as failed, `error_type` (a cstr) the class of failure its `error.type` says.
+fn agnosai_span_close_error(o, error_type): i64 {
+    if (o == 0) { return 0; }
+    agnosai_span_set_str(load64(o + AGN_OSP_SPAN), AGNOSAI_GENAI_ERROR_TYPE,
+      str_from_a(load64(o + AGN_OSP_ALLOC), error_type));
+    return agnosai_span_close(o, AGNOSAI_OTLP_STATUS_ERROR);
 }

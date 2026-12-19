@@ -12,6 +12,11 @@
 # with the integer operators.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+# Its spans, and the context they are under (2.6.2).
+include "src/telemetry/mod.cyr"
+
 include "src/log_fields.cyr"
 
 # GpuPricing heap layout — 40 bytes. Five USD-per-GPU-hour rates, each an f64
@@ -214,6 +219,32 @@ fn agnosai_cost_tier_rate(tier, pricing): i64 {
 # is total; the oracle's `0.0` is documented here rather than reproduced as a
 # branch nothing can enter (roadmap section E).
 fn agnosai_estimate_crew_cost(tasks, avg_tokens_per_task, model, pricing): i64 {
+    return agnosai_estimate_crew_cost_in(tasks, avg_tokens_per_task, model, pricing, 0);
+}
+
+# The name of an estimate's span, and what it was asked.
+var _AGNOSAI_COST_SPAN_S = str_from("estimate_crew_cost");
+var AGNOSAI_COST_TASKS = "agnosai.cost.tasks";
+var AGNOSAI_COST_TOKENS_PER_TASK = "agnosai.cost.avg_tokens_per_task";
+var AGNOSAI_COST_USD = "agnosai.cost.usd";
+
+# `agnosai_estimate_crew_cost` as an `estimate_crew_cost` span under `sc`, or with none for 0 (2.6.2).
+# Nothing in agnosai estimates a cost, so this is for the consumer that does.
+fn agnosai_estimate_crew_cost_in(tasks, avg_tokens_per_task, model, pricing, sc): i64 {
+    var span = agnosai_span_open_internal_a(default_alloc(), _AGNOSAI_COST_SPAN_S, 0, sc);
+    var usd = _agnosai_estimate_crew_cost(tasks, avg_tokens_per_task, model, pricing, sc);
+    if (span != 0) {
+        var rec = agnosai_span_open_record(span);
+        agnosai_span_set_int(rec, AGNOSAI_COST_TASKS, tasks);
+        agnosai_span_set_int(rec, AGNOSAI_COST_TOKENS_PER_TASK, avg_tokens_per_task);
+        agnosai_span_set_str(rec, AGNOSAI_GENAI_REQUEST_MODEL, model);
+        agnosai_span_set_f64(rec, AGNOSAI_COST_USD, usd);
+        agnosai_span_close(span, AGNOSAI_OTLP_STATUS_OK);
+    }
+    return usd;
+}
+
+fn _agnosai_estimate_crew_cost(tasks, avg_tokens_per_task, model, pricing, sc): i64 {
     var tier = _agnosai_cost_tier(model);
     var tps = agnosai_cost_tier_tps(tier);
     var hourly = agnosai_cost_tier_rate(tier, pricing);
@@ -225,7 +256,8 @@ fn agnosai_estimate_crew_cost(tasks, avg_tokens_per_task, model, pricing): i64 {
         var n = agnosai_log_fields_start_int(&f, tasks * avg_tokens_per_task);
         n = agnosai_log_field_f64(&f, n, "gpu_hours", hours);
         n = agnosai_log_field_f64(&f, n, "hourly_rate", hourly);
-        sakshi_log_kv(SK_DEBUG, "crew cost estimate", 18, "total_tokens", 12, &f, n);
+        agnosai_log_kv("agnosai::fleet::cost_planning", sc, SK_DEBUG, "crew cost estimate", 18, "total_tokens", 12, &f,
+          n);
     }
     return f64_mul(hours, hourly);
 }

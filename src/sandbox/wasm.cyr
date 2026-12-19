@@ -84,6 +84,9 @@
 # =========================================================================
 # The shared whole-file reader (2.1.7, roadmap B19); include-once, so this costs nothing
 # where `src/main.cyr` already has it.
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 include "src/read_file.cyr"
 include "src/log_fields.cyr"
 
@@ -163,20 +166,20 @@ fn _agnosai_wasm_log_int(level, msg, msg_len, key, key_len, val): i64 {
     if (sakshi_get_level() < level) { return 0; }
     var f[AGNOSAI_LOG_FIELDS_BYTES];
     var n = agnosai_log_fields_start_int(&f, val);
-    sakshi_log_kv(level, msg, msg_len, key, key_len, &f, n);
+    agnosai_log_kv("agnosai::sandbox::wasm", 0, level, msg, msg_len, key, key_len, &f, n);
     return 0;
 }
 
 # How a run ended: a guest stopped at its deadline is a warning, and any other end a debug line.
 fn _agnosai_wasm_log_done(exit_code, stdout_len): i64 {
     if (exit_code == AGNOSAI_WASM_EXIT_TIMEOUT) {
-        sakshi_warn("WASM execution interrupted by its deadline", 42);
+        agnosai_log("agnosai::sandbox::wasm", 0, SK_WARN, "WASM execution interrupted by its deadline", 42);
     }
     if (sakshi_get_level() < SK_DEBUG) { return 0; }
     var f[AGNOSAI_LOG_FIELDS_BYTES];
     var n = agnosai_log_fields_start_int(&f, exit_code);
     n = agnosai_log_field_int(&f, n, "stdout_len", stdout_len);
-    sakshi_log_kv(SK_DEBUG, "WASM execution complete", 23, "exit_code", 9, &f, n);
+    agnosai_log_kv("agnosai::sandbox::wasm", 0, SK_DEBUG, "WASM execution complete", 23, "exit_code", 9, &f, n);
     return 0;
 }
 
@@ -195,7 +198,7 @@ fn agnosai_wasm_sandbox_with_limits(max_memory_bytes, timeout_ms): i64 {
         var f[AGNOSAI_LOG_FIELDS_BYTES];
         var n = agnosai_log_fields_start_int(&f, max_memory_bytes / 1048576);
         n = agnosai_log_field_int(&f, n, "timeout_ms", timeout_ms);
-        sakshi_log_kv(SK_INFO, "WASM sandbox created", 20, "max_memory_mb", 13, &f, n);
+        agnosai_log_kv("agnosai::sandbox::wasm", 0, SK_INFO, "WASM sandbox created", 20, "max_memory_mb", 13, &f, n);
     }
     return s;
 }
@@ -517,7 +520,7 @@ fn agnosai_wasm_load_module_from_file(s, path: Str, out_err): i64 {
     if (sakshi_get_level() >= SK_DEBUG) {
         var f[AGNOSAI_LOG_FIELDS_BYTES];
         var n = agnosai_log_fields_start(&f, path);
-        sakshi_log_kv(SK_DEBUG, "loading WASM module from file", 29, "path", 4, &f, n);
+        agnosai_log_kv("agnosai::sandbox::wasm", 0, SK_DEBUG, "loading WASM module from file", 29, "path", 4, &f, n);
     }
     # The shared reader, `src/read_file.cyr` (2.1.7, roadmap B19) — until then this reached
     # into `definitions/loader`'s private one.
@@ -671,6 +674,21 @@ fn agnosai_wasm_result_exit_code(r): i64 {
 # create/RUNNING/exec/STOPPED/DESTROYED sequence — CLAUDE.md says extract at the
 # third.
 fn agnosai_wasm_execute(s, module, input: Str, out_err): i64 {
+    return agnosai_wasm_execute_in_a(default_alloc(), s, module, input, out_err, 0);
+}
+
+# `agnosai_wasm_execute` as a `sandbox wasm` span under `sc`, its record in `a`, or with none for 0
+# (2.6.2). The Rust line's WASM sandbox had no span, where its three siblings did. A module the
+# deadline ended is an error here, not a result, so it reads `not_started` as any other does.
+fn agnosai_wasm_execute_in_a(a, s, module, input: Str, out_err, sc): i64 {
+    var o = _agnosai_sandbox_span_open_a(a, _AGNOSAI_SANDBOX_WASM_S, sc);
+    var r = _agnosai_wasm_execute(s, module, input, out_err);
+    if (r == 0) { _agnosai_sandbox_span_close(o, 0, 0, 0); }
+    else { _agnosai_sandbox_span_close(o, 1, agnosai_wasm_result_exit_code(r), 0); }
+    return r;
+}
+
+fn _agnosai_wasm_execute(s, module, input: Str, out_err): i64 {
     var input_len = 0;
     if (input != 0) { input_len = str_len(input); }
     _agnosai_wasm_log_int(SK_DEBUG, "executing WASM module", 21, "input_len", 9, input_len);

@@ -93,6 +93,11 @@
 # data an attacker supplies.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+# Its spans, and the context they are under (2.6.2).
+include "src/telemetry/mod.cyr"
+
 # `F_SETFD` — the `fcntl` op that sets file-descriptor flags.
 var AGNOSAI_F_SETFD = 2;
 
@@ -492,11 +497,11 @@ fn agnosai_confinement_default(): i64 {
         if (c != 0) {
             if (load64(c + AGN_CF_LANDLOCK) == 0) {
                 var m = "this kernel has no landlock: process and Python tools run without filesystem confinement";
-                sakshi_warn(m, strlen(m));
+                agnosai_log("agnosai::sandbox::spawn", 0, SK_WARN, m, strlen(m));
             }
             if (agnosai_confinement_denies_network(c) == 0) {
                 var nm = "this kernel's landlock has no network rights: a tool denied the network keeps it";
-                sakshi_warn(nm, strlen(nm));
+                agnosai_log("agnosai::sandbox::spawn", 0, SK_WARN, nm, strlen(nm));
             }
             atomic_fence();
             atomic_store(&_AGNOSAI_CONFINE_DEFAULT, c);
@@ -1339,4 +1344,39 @@ fn agnosai_spawn_confine_failure(r): i64 {
 # server's own stdin. One implementation cannot drift from itself.
 fn agnosai_spawn_capture(path, argv, envp, timeout_ms, work_dir): i64 {
     return agnosai_spawn_capture_input(path, argv, envp, str_from(""), timeout_ms, work_dir);
+}
+
+# --- a run's span (2.6.2, ADR 042) ------------------------------------------
+#
+# The Rust line put a span on each backend's `execute` and one on the manager over it. Here a run is
+# one span, `sandbox {backend}`, whichever way it was reached, under the span of the tool that ran it.
+
+var _AGNOSAI_SANDBOX_SPAN_S = str_from("sandbox");
+var _AGNOSAI_SANDBOX_PROCESS_S = str_from("process");
+var _AGNOSAI_SANDBOX_PYTHON_S = str_from("python");
+var _AGNOSAI_SANDBOX_OCI_S = str_from("oci");
+var _AGNOSAI_SANDBOX_WASM_S = str_from("wasm");
+
+# The backend a run used, agnosai's own attribute, and its exit code, base semconv's.
+var AGNOSAI_SANDBOX_BACKEND = "agnosai.sandbox.backend";
+var AGNOSAI_PROCESS_EXIT_CODE = "process.exit.code";
+
+# Begin the span of a run in `backend`, under `sc`, its record in `a`. 0 when nothing records it.
+fn _agnosai_sandbox_span_open_a(a, backend: Str, sc): i64 {
+    var o = agnosai_span_open_internal_a(a, _AGNOSAI_SANDBOX_SPAN_S, backend, sc);
+    agnosai_span_set_str(agnosai_span_open_record(o), AGNOSAI_SANDBOX_BACKEND, backend);
+    return o;
+}
+
+# End a run's span. `ran` is 0 for one that never started, which has no exit code.
+#
+# `error.type` is `not_started`, `timeout` or `exit_code`: a tool that answers with a code other than
+# 0 has failed, as the tool over it reports.
+fn _agnosai_sandbox_span_close(o, ran, exit_code, timed_out): i64 {
+    if (o == 0) { return 0; }
+    if (ran == 0) { return agnosai_span_close_error(o, "not_started"); }
+    if (timed_out == 1) { return agnosai_span_close_error(o, "timeout"); }
+    agnosai_span_set_int(agnosai_span_open_record(o), AGNOSAI_PROCESS_EXIT_CODE, exit_code);
+    if (exit_code != 0) { return agnosai_span_close_error(o, "exit_code"); }
+    return agnosai_span_close(o, AGNOSAI_OTLP_STATUS_OK);
 }

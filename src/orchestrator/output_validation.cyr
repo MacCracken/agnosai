@@ -29,6 +29,9 @@
 #     format, so this changes what the model reads and nothing that is parsed.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 # The oracle's `MAX_VALIDATION_RETRIES`.
 var AGNOSAI_MAX_VALIDATION_RETRIES = 2;
 
@@ -275,6 +278,11 @@ fn agnosai_validation_log_retry(task_id: Str, attempt, error: Str): i64 {
 
 # `agnosai_validation_log_retry`, building its line in allocator `a`.
 fn agnosai_validation_log_retry_a(a, task_id: Str, attempt, error: Str): i64 {
+    return agnosai_validation_log_retry_in_a(a, task_id, attempt, error, 0);
+}
+
+# `agnosai_validation_log_retry_a` in the span whose context is `sc`, or in none for 0 (2.6.2).
+fn agnosai_validation_log_retry_in_a(a, task_id: Str, attempt, error: Str, sc): i64 {
     if (sakshi_get_level() < SK_WARN) { return 0; }
     var sb = str_builder_new_a(a);
     str_builder_add_a(a, sb, task_id);
@@ -285,7 +293,7 @@ fn agnosai_validation_log_retry_a(a, task_id: Str, attempt, error: Str): i64 {
     str_builder_add_cstr_a(a, sb, " error=");
     str_builder_add_a(a, sb, error);
     var line = str_builder_build_a(a, sb);
-    sakshi_log_kv(SK_WARN, "output validation failed, retrying", 34, "task", 4, str_data(line),
-      str_len(line));
+    agnosai_log_kv("agnosai::orchestrator::output_validation", sc, SK_WARN, "output validation failed, retrying", 34,
+      "task", 4, str_data(line), str_len(line));
     return 0;
 }

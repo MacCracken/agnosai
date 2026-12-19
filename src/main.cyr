@@ -28,9 +28,10 @@
 #      the oracle's JSON, byte for byte — **including per-event structured
 #      fields**, which sakshi 2.4.10 made reachable through the emit hook on
 #      this port's own report and which arrived with the cyrius 6.5.16 bump.
-#      What remains diverging is narrower still and is stated there: the
-#      `span`/`spans` objects, per-module `target` values, and field values
-#      rendered as JSON strings (sakshi carries them as bytes with no type tag,
+#      Since 2.6.2 a line has its module's `target` as the oracle's did, and the
+#      ids of the span it was in, which the oracle's never had (ADR 042). What
+#      remains diverging is narrower still and is stated there: the
+#      `span`/`spans` objects, and field values rendered as JSON strings (sakshi carries them as bytes with no type tag,
 #      so an integer field cannot be told from a numeric-looking string).
 #
 #      **Which of the oracle's two init paths this runs** is a choice the port
@@ -38,7 +39,8 @@
 #      this binary has no features. It runs the **otel-enabled** path —
 #      `telemetry::init_tracing(otlp_endpoint_from_env())` — because that is the
 #      superset: with no endpoint set it produces exactly the non-otel branch's
-#      JSON stderr. The one visible consequence is `RUST_LOG`, which
+#      JSON stderr, and with one it keeps it (2.6.2), where the oracle's turned to
+#      text. The one visible consequence is `RUST_LOG`, which
 #      `init_tracing` honours and the non-otel branch pins at INFO.
 #   4. **`definitions: DashMap::new()`** (`main.rs:116`). Built inside
 #      `agnosai_app_state_new` (`src/server/state.cyr:66`), not passed in.
@@ -78,6 +80,7 @@ include "src/strcase.cyr"
 include "src/arena_pool.cyr"
 include "src/done_word.cyr"
 include "src/semaphore.cyr"
+include "src/log.cyr"
 include "src/log_fields.cyr"
 include "src/http_headers.cyr"
 include "src/shutdown.cyr"
@@ -193,6 +196,30 @@ fn _agnosai_main_capture_tool_content(): i64 {
     return _agnosai_main_env_truthy(v);
 }
 
+# What the server does with a trace context a request brings (2.6.2, ADR 042): `AGNOSAI_OTEL_INBOUND`,
+# `honour` unset or empty.
+#
+# ⚠ **A value that is none of the three is read as `restart`**, the one that trusts a caller least. An
+# operator sets this to trust callers less, so a misspelling must not leave it at trusting them.
+fn _agnosai_main_load_inbound_trace(): i64 {
+    var v = getenv("AGNOSAI_OTEL_INBOUND");
+    if (v == 0) { return 0; }
+    if (strlen(v) == 0) { return 0; }
+    var mode = agnosai_telemetry_inbound_parse(v);
+    if (mode < 0) {
+        _agnosai_main_log_kv(SK_WARN, "AGNOSAI_OTEL_INBOUND is not honour, restart or record; using restart", 68,
+          "value", 5, str_from(v));
+        mode = AGNOSAI_INBOUND_RESTART;
+    }
+    agnosai_telemetry_set_inbound(mode);
+    var named = "restart";
+    if (mode == AGNOSAI_INBOUND_RECORD) { named = "record"; }
+    if (mode != AGNOSAI_INBOUND_HONOUR) {
+        _agnosai_main_log_kv(SK_INFO, "inbound trace context", 21, "mode", 4, str_from(named));
+    }
+    return 0;
+}
+
 # --- Rate limiting: ON by default (ADR 021) --------------------------------
 
 # Build the `AuthConfig` from the environment — `load_auth_config`
@@ -228,9 +255,8 @@ fn _agnosai_main_load_auth_config(): i64 {
         } }
 
     if (enabled == 1) { if (str_len(auth_sec) == 0) { if (jwt == 0) {
-                sakshi_warn(
-                  "Auth enabled but no secret or JWT key configured — all requests will be rejected",
-                  82);
+                agnosai_log("agnosai", 0, SK_WARN,
+                  "Auth enabled but no secret or JWT key configured — all requests will be rejected", 82);
             } } }
 
     if (jwt != 0) { return agnosai_auth_config_with_jwt(jwt); }
@@ -276,7 +302,8 @@ fn _agnosai_main_mcp_origins(): i64 {
     for (var i = 0; i < vec_len(list); i = i + 1) {
         var e = vec_get(list, i);
         if (str_eq_cstr(e, "*") == 1) {
-            sakshi_warn("AGNOSAI_MCP_ALLOWED_ORIGINS is *: /mcp checks no Origin, against DNS rebinding", 78);
+            agnosai_log("agnosai", 0, SK_WARN,
+              "AGNOSAI_MCP_ALLOWED_ORIGINS is *: /mcp checks no Origin, against DNS rebinding", 78);
         } else {
             _agnosai_main_log_kv(SK_INFO, "MCP allows origin", 17, "origin", 6, e);
         }
@@ -316,7 +343,7 @@ fn _agnosai_main_a2a_config(auth): i64 {
         }
     }
     if (agnosai_a2a_config_public_url(cfg) != 0 && agnosai_a2a_config_seal(cfg, auth) != 0) {
-        sakshi_error("A2A agent card would not sign; it is served unsigned", 52);
+        agnosai_log("agnosai", 0, SK_ERROR, "A2A agent card would not sign; it is served unsigned", 52);
         agnosai_a2a_config_with_signer(cfg, 0);
         agnosai_a2a_config_seal(cfg, auth);
     }
@@ -425,7 +452,7 @@ fn _agnosai_main_port(): i64 {
 # shape as `_agnosai_registry_log` (`src/tools/registry.cyr:145`).
 fn _agnosai_main_log_kv(level, msg, msg_len, key, key_len, val: Str): i64 {
     if (sakshi_get_level() < level) { return 0; }
-    sakshi_log_kv(level, msg, msg_len, key, key_len, str_data(val), str_len(val));
+    agnosai_log_kv("agnosai", 0, level, msg, msg_len, key, key_len, str_data(val), str_len(val));
     return 0;
 }
 
@@ -436,7 +463,7 @@ fn _agnosai_main_log_int(level, msg, msg_len, key, key_len, n): i64 {
     var sb = str_builder_new();
     str_builder_add_int(sb, n);
     var v = str_builder_build(sb);
-    sakshi_log_kv(level, msg, msg_len, key, key_len, str_data(v), str_len(v));
+    agnosai_log_kv("agnosai", 0, level, msg, msg_len, key, key_len, str_data(v), str_len(v));
     return 0;
 }
 
@@ -480,6 +507,9 @@ fn _agnosai_exit_process(code): i64 {
 # budget is explicit rather than `0`, and the JWT key is decoded eagerly.
 fn main(): i64 {
     alloc_init();
+    # ⚠ First, before anything that makes a thread (2.6.2): the exporter below does, and so does a crew
+    # that resumes. See `agnosai_serve_block_signals`. Failing is said where the handler is installed.
+    agnosai_serve_block_signals();
 
     # `main.rs:60-73` — the subscriber is installed before the first line is
     # emitted, so "AgnosAI server starting" is already JSON. See divergence #3
@@ -493,8 +523,9 @@ fn main(): i64 {
     # controls whether findings rewrite the response. ADR 020.
     agnosai_output_redact_set_enabled(_agnosai_main_output_redact_enabled());
     agnosai_telemetry_set_capture_tool_content(_agnosai_main_capture_tool_content());
+    _agnosai_main_load_inbound_trace();
 
-    sakshi_info("AgnosAI server starting", 23);
+    agnosai_log("agnosai", 0, SK_INFO, "AgnosAI server starting", 23);
 
     var events = agnosai_event_bus_new();
 
@@ -547,13 +578,13 @@ fn main(): i64 {
         # A bad key logs and boots anyway. Refusing to boot would diverge: the
         # oracle answers 500 per request rather than failing to start.
         if (jwt != 0) { if (agnosai_jwt_config_prepare(jwt) == 0) {
-                sakshi_warn(
+                agnosai_log("agnosai", 0, SK_WARN,
                   "JWT public key failed to decode — every JWT request will be rejected", 70);
             } }
     }
     if (agnosai_auth_config_enabled(auth) == 0) {
-        sakshi_warn(
-          "authentication disabled — set AGNOSAI_AUTH_ENABLED=true for production", 72);
+        agnosai_log("agnosai", 0, SK_WARN, "authentication disabled — set AGNOSAI_AUTH_ENABLED=true for production",
+          72);
     }
 
     # `orchestrator.audit().clone()` (`main.rs:105`) — the SAME chain the
@@ -579,7 +610,7 @@ fn main(): i64 {
             var n = agnosai_log_fields_start(&f, state_dir);
             n = agnosai_log_field_int(&f, n, "resumed", resumed);
             n = agnosai_log_field_int(&f, n, "restored", load64(&restored));
-            sakshi_log_kv(SK_INFO, "crew logs kept", 14, "state_dir", 9, &f, n);
+            agnosai_log_kv("agnosai", 0, SK_INFO, "crew logs kept", 14, "state_dir", 9, &f, n);
         }
     }
 
@@ -595,7 +626,7 @@ fn main(): i64 {
         str_builder_add_cstr(sb, "listening on 0.0.0.0:");
         str_builder_add_int(sb, port);
         var line = str_builder_build(sb);
-        sakshi_info(str_data(line), str_len(line));
+        agnosai_log("agnosai", 0, SK_INFO, str_data(line), str_len(line));
     }
 
     # `with_graceful_shutdown(shutdown_signal())` (`main.rs:130`, `:137-153`).
@@ -610,8 +641,7 @@ fn main(): i64 {
     # How long a stop waits for the requests in flight (2.6.1).
     AGNOSAI_SHUTDOWN_GRACE_SECS = agnosai_shutdown_grace_env();
     if (agnosai_serve_install_signals() == 0) {
-        sakshi_warn(
-          "could not install signal handlers — shutdown will not be graceful", 67);
+        agnosai_log("agnosai", 0, SK_WARN, "could not install signal handlers — shutdown will not be graceful", 67);
     }
 
     # `INADDR_ANY()` is the oracle's `([0, 0, 0, 0], port)`. Since cyrius 6.5.6
@@ -626,7 +656,7 @@ fn main(): i64 {
     var rl_x1000 = agnosai_rate_limit_env_x1000();
     var rc = 0;
     if (rl_x1000 <= 0) {
-        sakshi_warn("rate limiting DISABLED by AGNOSAI_RATE_LIMIT=0", 46);
+        agnosai_log("agnosai", 0, SK_WARN, "rate limiting DISABLED by AGNOSAI_RATE_LIMIT=0", 46);
         rc = agnosai_serve(state, INADDR_ANY(), port);
     } else {
         rc = agnosai_serve_with_rate_limit(state, INADDR_ANY(), port,
@@ -635,8 +665,8 @@ fn main(): i64 {
     # "Gracefully" only when the drain found nothing left in flight (2.6.1): a second signal or a grace
     # that ran out cut requests short, which the drain has already said at WARN.
     if (rc == 0) {
-        if (agnosai_serve_drain_left() == 0) { sakshi_info("server shut down gracefully", 27); }
-        else { sakshi_info("server shut down", 16); }
+        if (agnosai_serve_drain_left() == 0) { agnosai_log("agnosai", 0, SK_INFO, "server shut down gracefully", 27); }
+        else { agnosai_log("agnosai", 0, SK_INFO, "server shut down", 16); }
     }
 
     # The oracle's `_tracing_guard` flushes pending spans when it drops at the

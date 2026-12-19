@@ -107,6 +107,9 @@
 # leave `alloc_used()` where it found it.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 include "src/done_word.cyr"
 include "src/log_fields.cyr"
 include "src/orchestrator/budget.cyr"
@@ -142,15 +145,38 @@ include "src/crew_log.cyr"
 # roster means no agent, and the callers turn that into the generic system
 # prompt and the label "unassigned".
 fn _agnosai_crew_pick_best_agent(agents, task): i64 {
-    return _agnosai_crew_pick_best_agent_a(default_alloc(), agents, task);
+    return _agnosai_crew_pick_best_agent_a(default_alloc(), agents, task, 0);
 }
 
-# `_agnosai_crew_pick_best_agent`, in allocator `a`.
-fn _agnosai_crew_pick_best_agent_a(a, agents, task): i64 {
+# The name of a pick's span, and its attributes: how many agents were scored, and the winner's score.
+var _AGNOSAI_CREW_SELECT_S = str_from("select_agent");
+var AGNOSAI_SELECTION_CANDIDATES = "agnosai.selection.candidates";
+var AGNOSAI_SELECTION_SCORE = "agnosai.selection.score";
+
+# `_agnosai_crew_pick_best_agent`, in allocator `a`, as a `select_agent` span under `sc`, the crew's,
+# or with none for 0 (2.6.2).
+#
+# ⚠ **One span a pick, where the Rust line's `score_agent` made one an agent scored.** A crew of 10
+# tasks over 10 agents would be 100 spans of a microsecond each, in a ring that drops its oldest.
+# The winner's score is on the span, and `agnosai_explain_selection_a` has everyone's.
+fn _agnosai_crew_pick_best_agent_a(a, agents, task, sc): i64 {
     if (vec_len(agents) == 0) { return 0; }
 
+    var span = agnosai_span_open_internal_a(a, _AGNOSAI_CREW_SELECT_S, 0, sc);
     var ranked = agnosai_rank_agents_a(a, agents, task);
-    if (vec_len(ranked) == 0) { return 0; }
+    if (vec_len(ranked) == 0) {
+        agnosai_span_close_error(span, "no_agent");
+        return 0;
+    }
+    if (span != 0) {
+        var rec = agnosai_span_open_record(span);
+        agnosai_span_set_str(rec, AGNOSAI_GENAI_TASK_ID, agnosai_task_id(task));
+        agnosai_span_set_str(rec, AGNOSAI_GENAI_AGENT_KEY,
+          agnosai_agent_key(vec_get(agents, agnosai_scored_index(vec_get(ranked, 0)))));
+        agnosai_span_set_int(rec, AGNOSAI_SELECTION_CANDIDATES, vec_len(agents));
+        agnosai_span_set_f64(rec, AGNOSAI_SELECTION_SCORE, agnosai_scored_score(vec_get(ranked, 0)));
+        agnosai_span_close(span, AGNOSAI_OTLP_STATUS_OK);
+    }
 
     var best = vec_get(agents, agnosai_scored_index(vec_get(ranked, 0)));
     if (sakshi_get_level() >= SK_DEBUG) {
@@ -159,8 +185,9 @@ fn _agnosai_crew_pick_best_agent_a(a, agents, task): i64 {
         str_builder_add_cstr_a(a, sb, " task=");
         str_builder_add_a(a, sb, agnosai_task_id(task));
         var line = str_builder_build_a(a, sb);
-        sakshi_log_kv(SK_DEBUG, "picked best agent for task", 26, "agent_key", 9,
-          str_data(line), str_len(line));
+        agnosai_log_kv("agnosai::orchestrator::crew_runner", sc, SK_DEBUG, "picked best agent for task", 26,
+          "agent_key",
+          9, str_data(line), str_len(line));
     }
     return best;
 }
@@ -457,11 +484,11 @@ fn _agnosai_crew_infer_ctx_new_a(a, client, request, trace): i64 {
 # tell a genuine leak from ordinary text, exactly as the module's own signature
 # asks for.
 fn _agnosai_crew_filter_output(content: Str, agent, task_id: Str): i64 {
-    return _agnosai_crew_filter_output_a(default_alloc(), content, agent, task_id);
+    return _agnosai_crew_filter_output_a(default_alloc(), content, agent, task_id, 0);
 }
 
 # `_agnosai_crew_filter_output`, in allocator `a`.
-fn _agnosai_crew_filter_output_a(a, content: Str, agent, task_id: Str): i64 {
+fn _agnosai_crew_filter_output_a(a, content: Str, agent, task_id: Str, sc): i64 {
     var findings = agnosai_output_scan_a(a, content,
       agnosai_wrap_system_prompt_a(a, _agnosai_crew_build_system_prompt_a(a, agent)));
     var n = vec_len(findings);
@@ -477,7 +504,7 @@ fn _agnosai_crew_filter_output_a(a, content: Str, agent, task_id: Str): i64 {
             str_builder_add_cstr_a(a, sb, " pattern=");
             str_builder_add_a(a, sb, agnosai_finding_pattern(f));
             var line = str_builder_build_a(a, sb);
-            sakshi_log_kv(SK_WARN, "sensitive content in model output", 33,
+            agnosai_log_kv("agnosai::orchestrator::crew_runner", sc, SK_WARN, "sensitive content in model output", 33,
               "task_id", 7, str_data(line), str_len(line));
         }
     }
@@ -486,7 +513,7 @@ fn _agnosai_crew_filter_output_a(a, content: Str, agent, task_id: Str): i64 {
     return agnosai_output_redact_a(a, content);
 }
 
-fn _agnosai_crew_log_a(a, level, msg, msg_len, task_id: Str, agent_label: Str): i64 {
+fn _agnosai_crew_log_a(a, level, msg, msg_len, task_id: Str, agent_label: Str, sc): i64 {
     if (sakshi_get_level() < level) { return 0; }
     var sb = str_builder_new_a(a);
     str_builder_add_a(a, sb, task_id);
@@ -495,7 +522,8 @@ fn _agnosai_crew_log_a(a, level, msg, msg_len, task_id: Str, agent_label: Str): 
         str_builder_add_a(a, sb, agent_label);
     }
     var line = str_builder_build_a(a, sb);
-    sakshi_log_kv(level, msg, msg_len, "task_id", 7, str_data(line), str_len(line));
+    agnosai_log_kv("agnosai::orchestrator::crew_runner", sc, level, msg, msg_len, "task_id", 7, str_data(line),
+      str_len(line));
     return 0;
 }
 
@@ -702,7 +730,7 @@ fn _agnosai_crew_build_request_a(a, task, agent, model: Str, user_msg: Str): i64
 #
 # Output is the task description **verbatim**, status Completed, and metadata
 # carrying exactly `task_duration_ms`. Two oracle tests pin this shape.
-fn _agnosai_crew_placeholder_result_a(a, task, agent, start_ns): i64 {
+fn _agnosai_crew_placeholder_result_a(a, task, agent, start_ns, sc): i64 {
     # ⚠ The placeholder ECHOES the task description, which is request input — so
     # a key a user pasted into a description lands in crew output and the audit
     # trail. It goes through the same filter as model output for that reason.
@@ -716,8 +744,7 @@ fn _agnosai_crew_placeholder_result_a(a, task, agent, start_ns): i64 {
     # network-dominated, so the same scan is noise there.
     var placeholder = agnosai_task_description(task);
     if (agnosai_output_redact_enabled() == 1) {
-        placeholder = _agnosai_crew_filter_output_a(a, placeholder, agent,
-          agnosai_task_id(task));
+        placeholder = _agnosai_crew_filter_output_a(a, placeholder, agent, agnosai_task_id(task), sc);
     }
     var r = agnosai_task_result_new_a(a, agnosai_task_id(task), placeholder,
       AGNOSAI_STATUS_COMPLETED);
@@ -881,6 +908,10 @@ fn _agnosai_crew_invalid_result_a(a, task, content: Str, verr: Str, attempts, re
     return _agnosai_crew_answer_metadata_a(a, r, resp, start_ns, agent);
 }
 
+# The keys of a result's metadata that say what it spent, read by its metrics, its budget and its span.
+var _AGN_CREW_K_TOKENS = str_from("tokens");
+var _AGN_CREW_K_COST = str_from("cost_micro_usd");
+
 # The default retry policy every task shares: it is read and never written, and
 # minting one per task is 32 bytes for good on the global heap.
 var _AGNOSAI_CREW_RETRY = agnosai_retry_config_default();
@@ -941,13 +972,14 @@ fn _agnosai_crew_infer_within_a(ra, task_id: Str, client, request, trace, budget
                 var f[AGNOSAI_LOG_FIELDS_BYTES];
                 var n = agnosai_log_fields_start(&f, task_id);
                 n = agnosai_log_field_str(&f, n, "reason", why);
-                sakshi_log_kv(SK_WARN, "model call refused: a budget is spent", 37, "task_id", 7, &f, n);
+                agnosai_log_kv("agnosai::orchestrator::crew_runner", trace, SK_WARN,
+                  "model call refused: a budget is spent", 37, "task_id", 7, &f, n);
             }
             return why;
         }
     }
-    var err = agnosai_with_retry_a(ra, _AGNOSAI_CREW_RETRY, task_id, &_agnosai_crew_infer_fp,
-      _agnosai_crew_infer_ctx_new_a(ra, client, request, trace), out_resp);
+    var err = agnosai_with_retry_in_a(ra, _AGNOSAI_CREW_RETRY, task_id, &_agnosai_crew_infer_fp,
+      _agnosai_crew_infer_ctx_new_a(ra, client, request, trace), out_resp, trace);
     if (err == 0 && budget != 0) {
         var resp = load64(out_resp);
         agnosai_budget_tracker_record_tokens(budget, agnosai_inference_response_total_tokens(resp));
@@ -1024,7 +1056,7 @@ fn _agnosai_crew_answer_a(a, ra, task, agent, client, event_tx, crew_id: Str, sp
               agnosai_inference_response_content(load64(&resp)), schema, &extracted);
             if (verr == 0 || attempts > AGNOSAI_MAX_VALIDATION_RETRIES) { break; }
 
-            agnosai_validation_log_retry_a(ra, task_id, attempts, verr);
+            agnosai_validation_log_retry_in_a(ra, task_id, attempts, verr, self_sc);
 
             # The failed output is sanitized before it goes back to the model —
             # it is model output being fed to a model, which is an injection
@@ -1087,10 +1119,10 @@ fn _agnosai_crew_answer_a(a, ra, task, agent, client, event_tx, crew_id: Str, sp
     var response = load64(&resp);
     var answer = agnosai_inference_response_content(response);
     if (schema != 0 && verr == 0) { answer = load64(&extracted); }
-    var content = _agnosai_crew_filter_output_a(a, answer, agent, task_id);
+    var content = _agnosai_crew_filter_output_a(a, answer, agent, task_id, self_sc);
     if (verr != 0) {
         _agnosai_crew_log_a(a, SK_WARN, "task output never met its schema", 32, task_id,
-          _agnosai_crew_agent_label_a(a, agent));
+          _agnosai_crew_agent_label_a(a, agent), self_sc);
         return _agnosai_crew_invalid_result_a(a, task, content, verr, attempts, response,
           start_ns, agent);
     }
@@ -1119,7 +1151,7 @@ fn _agnosai_crew_answer_with_tools_a(a, task, agent, client, event_tx, crew_id: 
     var result = 0;
     if (st == 0) {
         _agnosai_crew_log_a(a, SK_WARN, "task refused: its agent names a tool it cannot have", 51,
-          agnosai_task_id(task), load64(&miss));
+          agnosai_task_id(task), load64(&miss), self_sc);
         result = _agnosai_crew_tool_failed_result_a(a, task, load64(&miss), start_ns);
     } else {
         result = _agnosai_crew_answer_a(a, ra, task, agent, client, event_tx, crew_id, span,
@@ -1140,12 +1172,12 @@ fn _agnosai_execute_task_body_a(a, task, agent, client, event_tx, crew_id: Str, 
 
     if (client == 0) {
         _agnosai_crew_log_a(a, SK_DEBUG, "executing task (placeholder - no LLM client)", 42,
-          task_id, _agnosai_crew_agent_label_a(a, agent));
-        return _agnosai_crew_placeholder_result_a(a, task, agent, start_ns);
+          task_id, _agnosai_crew_agent_label_a(a, agent), self_sc);
+        return _agnosai_crew_placeholder_result_a(a, task, agent, start_ns, self_sc);
     }
 
     _agnosai_crew_log_a(a, SK_DEBUG, "executing task via LLM", 22, task_id,
-      _agnosai_crew_agent_label_a(a, agent));
+      _agnosai_crew_agent_label_a(a, agent), self_sc);
 
     var selected: i64[1];
     store64(&selected, 0);
@@ -1153,7 +1185,7 @@ fn _agnosai_execute_task_body_a(a, task, agent, client, event_tx, crew_id: Str, 
       _agnosai_crew_sends_tools(agent, loop), &selected);
     if (unselected != 0) {
         _agnosai_crew_log_a(a, SK_WARN, "task refused: no model to send", 30, task_id,
-          _agnosai_crew_agent_label_a(a, agent));
+          _agnosai_crew_agent_label_a(a, agent), self_sc);
         return _agnosai_crew_error_result_a(a, task, unselected, start_ns);
     }
     var model = load64(&selected);
@@ -1219,6 +1251,19 @@ fn agnosai_execute_task_with_tools_a(a, task, agent, client, event_tx, crew_id: 
       0);
 }
 
+# Give a task's `invoke_agent` span the tokens its calls used between them (2.6.2): every call of its
+# tool loop and every validation retry, which its result's `tokens` already count. A task the model
+# never answered has none, and its span says none rather than 0.
+fn _agnosai_crew_span_usage(span, result): i64 {
+    var tok = map_get(agnosai_task_result_metadata(result), _AGN_CREW_K_TOKENS);
+    if (tok == 0 || bayan_json_v_is_obj(tok) == 0) { return 0; }
+    var p = bayan_json_v_obj_get_by_cstr(tok, "prompt");
+    var c = bayan_json_v_obj_get_by_cstr(tok, "completion");
+    if (p == 0 || c == 0) { return 0; }
+    if (bayan_json_v_is_int(p) == 0 || bayan_json_v_is_int(c) == 0) { return 0; }
+    return agnosai_genai_span_set_usage(span, bayan_json_v_int(p), bayan_json_v_int(c));
+}
+
 # `agnosai_execute_task_with_tools_a`, held to `budget`, a tracker or 0 (ADR 033).
 #
 # Every model call is checked against it first, and refused once it or any tracker above it is
@@ -1228,10 +1273,10 @@ fn agnosai_execute_task_with_tools_a(a, task, agent, client, event_tx, crew_id: 
 fn agnosai_execute_task_budgeted_a(a, task, agent, client, event_tx, crew_id: Str, parent_sc,
   loop, budget): i64 {
     # ⚠ Built ONLY with the exporter on. Off — the common case — this costs one
-    # load and a compare, no clock read, and the body is handed span 0 and
-    # context 0.
+    # load and a compare, no clock read, and the body is handed span 0 and the
+    # context `parent_sc`: a caller's trace passes through to the gateway and the log (2.6.2).
     var span = 0;
-    var self_sc = 0;
+    var self_sc = parent_sc;
     var span_t0 = 0;
     if (agnosai_telemetry_exporter() != 0) {
         var agent_name = 0;
@@ -1240,8 +1285,8 @@ fn agnosai_execute_task_budgeted_a(a, task, agent, client, event_tx, crew_id: St
             agent_name = agnosai_agent_name(agent);
             agent_key = agnosai_agent_key(agent);
         }
-        span = agnosai_genai_agent_span(agent_name, agent_key, agnosai_task_id(task));
-        self_sc = agnosai_telemetry_span_ctx(parent_sc);
+        span = agnosai_genai_agent_span_a(a, agent_name, agent_key, agnosai_task_id(task));
+        self_sc = agnosai_telemetry_span_ctx_a(a, parent_sc);
         span_t0 = clock_epoch_ns();
     }
 
@@ -1253,7 +1298,8 @@ fn agnosai_execute_task_budgeted_a(a, task, agent, client, event_tx, crew_id: St
     if (span != 0) {
         var ok = 0;
         if (agnosai_task_result_status(result) == AGNOSAI_STATUS_COMPLETED) { ok = 1; }
-        else { agnosai_genai_span_set_error_type(span, str_from("task_failed")); }
+        else { agnosai_genai_span_set_error_type(span, str_from_a(a, "task_failed")); }
+        _agnosai_crew_span_usage(span, result);
         agnosai_telemetry_record_span_in(span, self_sc, parent_sc, span_t0, clock_epoch_ns(),
           agnosai_telemetry_status_of(ok));
     }
@@ -1653,7 +1699,9 @@ fn _agnosai_crew_review_rerun_a(a, r, task, agent, calls, tx): i64 {
         var f[AGNOSAI_LOG_FIELDS_BYTES];
         var n = agnosai_log_fields_start(&f, task_id);
         n = agnosai_log_field_str(&f, n, "reason", reason);
-        sakshi_log_kv(SK_WARN, "task not resumed: re-running it was rejected", 44, "task_id", 7, &f, n);
+        agnosai_log_kv("agnosai::orchestrator::crew_runner", load64(r + AGN_CR_TRACE), SK_WARN,
+          "task not resumed: re-running it was rejected",
+          44, "task_id", 7, &f, n);
     }
     var sb = str_builder_new_a(a);
     str_builder_add_cstr_a(a, sb, "not resumed: re-running it was rejected (");
@@ -2088,7 +2136,9 @@ fn _agnosai_crew_review_a(a, r, task, agent, result, tx): i64 {
         var f[AGNOSAI_LOG_FIELDS_BYTES];
         var n = agnosai_log_fields_start(&f, task_id);
         n = agnosai_log_field_str(&f, n, "reason", reason);
-        sakshi_log_kv(SK_WARN, "task output withheld: approval rejected", 39, "task_id", 7, &f, n);
+        agnosai_log_kv("agnosai::orchestrator::crew_runner", load64(r + AGN_CR_TRACE), SK_WARN,
+          "task output withheld: approval rejected", 39,
+          "task_id", 7, &f, n);
     }
     var sb = str_builder_new_a(a);
     str_builder_add_cstr_a(a, sb, "output withheld: approval rejected (");
@@ -2137,7 +2187,7 @@ fn _agnosai_crew_run_in_order(r, pool, manager, withheld): i64 {
         var result = _agnosai_crew_carried(r, task);
         if (result != 0) { _agnosai_crew_carry(r, task, result); }
         else {
-            var agent = _agnosai_crew_pick_best_agent_a(a, pool, task);
+            var agent = _agnosai_crew_pick_best_agent_a(a, pool, task, load64(r + AGN_CR_TRACE));
             result = _agnosai_crew_run_one_a(r, task, agent, by_id, load64(r + AGN_CR_LOOP), ev_started,
               ev_completed);
         }
@@ -2183,7 +2233,7 @@ fn _agnosai_crew_run_one_a(r, task, agent, by_id, loop, ev_started, ev_completed
     var started = 0;
     if (wants_events == 1) { started = _agnosai_crew_started_data_a(a, task, agent); }
     _agnosai_crew_move_task(r, task, AGNOSAI_STATUS_RUNNING, ev_started, started);
-    agnosai_task_with_handoff(task, agnosai_handoff_render_a(a, task, by_id));
+    agnosai_task_with_handoff(task, agnosai_handoff_render_in_a(a, task, by_id, load64(r + AGN_CR_TRACE)));
     var result = _agnosai_crew_attempt_a(a, r, task, agent, load64(r + AGN_CR_CLIENT),
       task_tx, agnosai_crew_id(spec), load64(r + AGN_CR_TRACE), loop, load64(r + AGN_CR_BUDGET));
     result = _agnosai_crew_review_a(a, r, task, agent, result, task_tx);
@@ -2278,7 +2328,7 @@ fn _agnosai_crew_run_hierarchical(r, out_err): i64 {
             var held = agnosai_tools_withheld_a(a, ag, manager);
             if (vec_len(held) > 0) {
                 map_set_a(a, withheld, agnosai_agent_key(ag), held);
-                agnosai_log_withheld(manager, ag, held);
+                agnosai_log_withheld_in(manager, ag, held, load64(r + AGN_CR_TRACE));
             }
         }
     }
@@ -2352,7 +2402,7 @@ fn _agnosai_crew_run_wave(r, tasks, agents, results): i64 {
     var jobs = vec_new_a(a);
     for (var i = 0; i < vec_len(tasks); i = i + 1) {
         var task = vec_get(tasks, i);
-        var agent = _agnosai_crew_pick_best_agent_a(a, agents, task);
+        var agent = _agnosai_crew_pick_best_agent_a(a, agents, task, load64(r + AGN_CR_TRACE));
         _agnosai_crew_move_task(r, task, AGNOSAI_STATUS_QUEUED, 0, 0);
 
         var job = alloc_via(a, AGN_CJ_SIZE);
@@ -2596,7 +2646,7 @@ fn _agnosai_crew_run_dag(r, out_err): i64 {
         # holds for each, as a task becomes ready only once all of them have completed.
         for (var h = 0; h < vec_len(ready); h = h + 1) {
             var ht = vec_get(ready, h);
-            agnosai_task_with_handoff(ht, agnosai_handoff_render_a(a, ht, completed));
+            agnosai_task_with_handoff(ht, agnosai_handoff_render_in_a(a, ht, completed, load64(r + AGN_CR_TRACE)));
         }
         var before = vec_len(results);
         _agnosai_crew_run_wave(r, ready, agents, results);
@@ -2732,11 +2782,8 @@ fn _agnosai_crew_build_profile(r, results, wall_ms): i64 {
 # contributes nothing, matching the `cost_micro_usd` convention immediately below
 # it. One whose answers never met its schema has both, as those calls were paid for.
 #
-# The two keys are minted once for the process: this has no allocator of its own, and
+# Its two keys, `_AGN_CREW_K_*`, are minted once for the process: this has no allocator of its own, and
 # keeps nothing.
-var _AGN_CREW_K_TOKENS = str_from("tokens");
-var _AGN_CREW_K_COST = str_from("cost_micro_usd");
-
 fn _agnosai_crew_record_metrics(results): i64 {
     var m = agnosai_metrics_global();
     for (var i = 0; i < vec_len(results); i = i + 1) {
@@ -2772,11 +2819,11 @@ fn _agnosai_crew_record_metrics(results): i64 {
 
 # Close the crew's `invoke_workflow` span: OK when `err_type` (a cstring) is 0,
 # else ERROR carrying it as `error.type`. Nothing at all with telemetry off.
-fn _agnosai_crew_span_done(span, self_sc, parent_sc, t0, err_type): i64 {
+fn _agnosai_crew_span_done(a, span, self_sc, parent_sc, t0, err_type): i64 {
     if (span == 0) { return 0; }
     var status = AGNOSAI_OTLP_STATUS_OK;
     if (err_type != 0) {
-        agnosai_genai_span_set_error_type(span, str_from(err_type));
+        agnosai_genai_span_set_error_type(span, str_from_a(a, err_type));
         status = AGNOSAI_OTLP_STATUS_ERROR;
     }
     return agnosai_telemetry_record_span_in(span, self_sc, parent_sc, t0, clock_epoch_ns(),
@@ -2942,6 +2989,35 @@ fn _agnosai_crew_resume_start(r): i64 {
     return 0;
 }
 
+# Run `spec` inside the span whose context is `sc`, or outside any for 0: the form for a caller that
+# holds a context rather than a header (2.6.2). What the crew keeps is a copy, as with
+# `agnosai_crew_with_trace_parent`, and it keeps that the span is this process's. Returns the crew.
+fn agnosai_crew_with_span_context(spec, sc): i64 {
+    if (sc == 0) { return spec; }
+    var a = agnosai_crew_alloc(spec);
+    agnosai_crew_with_trace_parent(spec, agnosai_otlp_span_context_format_a(a, sc));
+    agnosai_crew_with_trace_state(spec, agnosai_otlp_span_context_state(sc));
+    return agnosai_crew_with_trace_local(spec, 1 - agnosai_otlp_span_context_remote(sc));
+}
+
+# The span context `spec` runs under, in `a`, from what it was given, or 0 for none. A malformed
+# `traceparent` is none, never an error (ADR 023).
+fn agnosai_crew_parent_context_a(a, spec): i64 {
+    var sc = agnosai_otlp_span_context_parse_a(a, agnosai_crew_trace_parent(spec));
+    if (sc == 0) { return 0; }
+    if (agnosai_crew_trace_local(spec) == 1) { store64(sc + AGN_SPC_REMOTE, 0); }
+    return agnosai_otlp_span_context_with_state_a(a, sc, agnosai_crew_trace_state(spec));
+}
+
+# The crew's process by its wire name, for its span.
+fn _agnosai_crew_process_name(spec): i64 {
+    var kind = agnosai_process_kind(agnosai_crew_process(spec));
+    if (kind == AGNOSAI_PROCESS_PARALLEL) { return AGN_JV_PARALLEL; }
+    if (kind == AGNOSAI_PROCESS_DAG) { return AGN_JV_DAG; }
+    if (kind == AGNOSAI_PROCESS_HIERARCHICAL) { return AGN_JV_HIERARCHICAL; }
+    return AGN_JV_SEQUENTIAL;
+}
+
 # Run the crew end to end — the oracle's `run`.
 #
 # Returns a CrewState, or 0 with an error stored through `out_err`. The split
@@ -2972,21 +3048,22 @@ fn agnosai_crew_runner_run(r, out_err): i64 {
     # `traceparent` when one parses under the W3C rules — a malformed one starts
     # a new root, never an error — and its context goes on the runner, where
     # every task (and through the wave job, every worker) finds its parent.
-    var parent_sc = 0;
+    # With telemetry off the parent itself is passed down, so the gateway and the log still get a
+    # caller's trace (2.6.2).
+    var parent_sc = agnosai_crew_parent_context_a(a, spec);
     var span = 0;
-    var self_sc = 0;
+    var self_sc = parent_sc;
     var span_t0 = 0;
     #
     # A crew a tool started has no span of its own, with a parent to hang its tasks from: the
     # conventions say a tool delegating to a sub-agent SHOULD NOT report one, so each
     # `invoke_agent` span goes straight under the tool's (ADR 029).
     if (agnosai_telemetry_exporter() != 0) {
-        parent_sc = agnosai_otlp_span_context_parse(agnosai_crew_trace_parent(spec));
-        if (parent_sc != 0 && agnosai_crew_delegated(spec) == 1) { self_sc = parent_sc; }
-        else {
-            span = agnosai_genai_workflow_span(agnosai_crew_id(spec), agnosai_crew_name(spec),
+        if (parent_sc == 0 || agnosai_crew_delegated(spec) == 0) {
+            span = agnosai_genai_workflow_span_a(a, agnosai_crew_id(spec), agnosai_crew_name(spec),
               vec_len(tasks));
-            self_sc = agnosai_telemetry_span_ctx(parent_sc);
+            agnosai_genai_span_set_crew_process(span, _agnosai_crew_process_name(spec));
+            self_sc = agnosai_telemetry_span_ctx_a(a, parent_sc);
             span_t0 = clock_epoch_ns();
         }
     }
@@ -3050,7 +3127,7 @@ fn agnosai_crew_runner_run(r, out_err): i64 {
             agnosai_metrics_record_crew_completed(agnosai_metrics_global());
             var why_type = "invalid_dag";
             if (why == AGNOSAI_CREW_REASON_INVALID_MANAGER) { why_type = "invalid_manager"; }
-            _agnosai_crew_span_done(span, self_sc, parent_sc, span_t0, why_type);
+            _agnosai_crew_span_done(a, span, self_sc, parent_sc, span_t0, why_type);
             # ⚠ **A last word, so a subscriber is not left waiting (ADR 032).** Through 2.3.8
             # this arm sent nothing, and the orchestrator put the crew back to PENDING, so a
             # submitted crew that could not run read `pending` for good. A cancel that landed
@@ -3160,7 +3237,7 @@ fn agnosai_crew_runner_run(r, out_err): i64 {
     elif (status == AGNOSAI_CREW_CANCELLED) { err_type = "cancelled"; }
     elif (reason == AGNOSAI_CREW_REASON_BUDGET_EXCEEDED) { err_type = "budget_exceeded"; }
     elif (status != AGNOSAI_CREW_COMPLETED) { err_type = "task_failed"; }
-    _agnosai_crew_span_done(span, self_sc, parent_sc, span_t0, err_type);
+    _agnosai_crew_span_done(a, span, self_sc, parent_sc, span_t0, err_type);
     return state;
 }
 

@@ -309,3 +309,12 @@ as a root in a trace of its own.
 - **A gateway before hoosh 2.10.3** still takes the parent-id as its own span id, so its span repeats the chat span's
   id. agnosai does not pin hoosh, and does not detect that.
 
+## Addendum (2.6.2): what this left open is closed
+
+[ADR 042](042-every-request-is-a-span-and-a-log-line-names-it.md) ships the list under *Out of scope, recorded*: the
+remaining spans, ids in log lines, aggregate usage on `invoke_agent`, the request parameters, `finish_reasons`,
+`Span.flags`, `tracestate` and the operator switch. It also changes three things decided here:
+
+- **A crew from a request is the request's child**, not the caller's.
+- **With telemetry off a caller's context passes through** to the gateway, where the 2.3.8 addendum sends nothing.
+- **The inbound context is trusted as it is only under `AGNOSAI_OTEL_INBOUND=honour`**, the default.

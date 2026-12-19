@@ -83,10 +83,9 @@ var AGNOSAI_GENAI_RESPONSE_MODEL = "gen_ai.response.model";
 var AGNOSAI_GENAI_USAGE_INPUT_TOKENS = "gen_ai.usage.input_tokens";
 # Number of output/completion tokens.
 var AGNOSAI_GENAI_USAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens";
-# Why the model stopped, one entry per choice. ⚠ **Declared, never emitted.**
-# The spec types it `string[]`, which needs an OTLP `arrayValue` the encoder
-# does not write yet (roadmap B7). The oracle's singular `finish_reason` was
-# never a spec attribute.
+# Why the model stopped, one entry per choice: a `string[]`, sent as an OTLP
+# `arrayValue` (2.6.2). agnosai reads one choice, so it holds one entry. The
+# oracle's singular `finish_reason` was never a spec attribute.
 var AGNOSAI_GENAI_RESPONSE_FINISH_REASONS = "gen_ai.response.finish_reasons";
 # Agent name.
 var AGNOSAI_GENAI_AGENT_NAME = "gen_ai.agent.name";
@@ -123,6 +122,9 @@ var AGNOSAI_GENAI_AGENT_KEY = "agnosai.agent.key";
 var AGNOSAI_GENAI_REQUEST_TEMPERATURE = "gen_ai.request.temperature";
 # Maximum tokens requested.
 var AGNOSAI_GENAI_REQUEST_MAX_TOKENS = "gen_ai.request.max_tokens";
+# A crew's process, `sequential`, `parallel`, `dag` or `hierarchical`, on its workflow span (2.6.2).
+# AgnosAI-specific, and a field of the oracle's `run` span.
+var AGNOSAI_GENAI_CREW_PROCESS = "agnosai.crew.process";
 # Task count on a workflow span. ⚠ The oracle spells this one inline rather
 # than in `attrs`, which is why it has no `attrs::` counterpart to mirror.
 var AGNOSAI_GENAI_CREW_TASK_COUNT = "agnosai.crew.task_count";
@@ -147,12 +149,9 @@ var _AGNOSAI_GENAI_OP_INVOKE_AGENT_S = str_from(AGNOSAI_GENAI_OP_INVOKE_AGENT);
 var _AGNOSAI_GENAI_OP_INVOKE_WORKFLOW_S = str_from(AGNOSAI_GENAI_OP_INVOKE_WORKFLOW);
 var _AGNOSAI_GENAI_OP_EXECUTE_TOOL_S = str_from(AGNOSAI_GENAI_OP_EXECUTE_TOOL);
 
-# GenAiSpan heap layout — 152 bytes (19 slots x 8). Str fields are 0 when the
-# span does not carry that attribute; integer fields are -1. The last four are an HTTP
-# server span's (2.1.7, ADR 024), and 0 / -1 on every GenAI one.
-#
-# ⚠ The prose said "112 bytes" until 2026-08-11 while `AGN_GAS_SIZE` was 104.
-# `alloc(AGN_GAS_SIZE)` always used the enum. Read the enum, not this line.
+# GenAiSpan heap layout. Str fields are 0 when the span does not carry that attribute; integer
+# fields are -1. An HTTP server span was four more slots here until 2.6.2, and is a record of its
+# own now (`telemetry/opspan.cyr`).
 enum AgnosaiGenAiSpanOff {
     # The operation, a cstring — one of the four `AGNOSAI_GENAI_OP_*`.
     AGN_GAS_NAME = 0;
@@ -174,16 +173,15 @@ enum AgnosaiGenAiSpanOff {
     AGN_GAS_AGENT_KEY = 104;
     # 0 until `agnosai_genai_span_set_error_type`.
     AGN_GAS_ERROR_TYPE = 112;
-    # An HTTP server span's request: the route as a pattern, the path as sent, and the
-    # status answered (2.1.7, ADR 024). The method is the operation slot's Str.
-    AGN_GAS_HTTP_ROUTE = 120;
-    AGN_GAS_URL_PATH = 128;
-    AGN_GAS_HTTP_STATUS = 136;
-    AGN_GAS_URL_SCHEME = 144;
+    # A `chat` span's request and why the model stopped (2.6.2). The temperature is in thousandths.
+    AGN_GAS_MAX_TOKENS = 120;
+    AGN_GAS_TEMPERATURE_MILLI = 128;
+    AGN_GAS_FINISH_REASON = 136;
     # An `execute_tool` span's call (ADR 029). The last two are set only on request.
-    AGN_GAS_TOOL_CALL_ID = 152;
-    AGN_GAS_TOOL_ARGUMENTS = 160;
-    AGN_GAS_TOOL_RESULT = 168;
+    AGN_GAS_TOOL_CALL_ID = 144;
+    AGN_GAS_TOOL_ARGUMENTS = 152;
+    AGN_GAS_TOOL_RESULT = 160;
+    AGN_GAS_CREW_PROCESS = 168;
     AGN_GAS_SIZE = 176;
 }
 
@@ -206,25 +204,9 @@ fn agnosai_telemetry_capture_tool_content(): i64 {
     return _AGNOSAI_GENAI_CAPTURE_TOOL_CONTENT;
 }
 
-# The operation an HTTP server span carries in place of a GenAI one (2.1.7, ADR 024). Not a
-# `gen_ai.operation.name` value: the encoder writes an HTTP span through its own branch.
-var AGNOSAI_SPAN_OP_HTTP_SERVER = "http.server";
-
-# The HTTP semantic-convention attribute keys an HTTP server span carries.
-var AGNOSAI_HTTP_REQUEST_METHOD = "http.request.method";
-var AGNOSAI_HTTP_ROUTE = "http.route";
-var AGNOSAI_HTTP_RESPONSE_STATUS = "http.response.status_code";
-var AGNOSAI_URL_PATH = "url.path";
-var AGNOSAI_URL_SCHEME = "url.scheme";
-
-# An empty span record for operation `op` (a cstring) and its `Str`. Every
-# attribute but the operation starts unset.
-fn _agnosai_genai_span_new(op, op_s: Str): i64 {
-    return _agnosai_genai_span_new_a(default_alloc(), op, op_s);
-}
-
-# `_agnosai_genai_span_new` in `a` (2.1.7). The export path encodes a span when it is
-# recorded and keeps nothing of it, so a span may live in a request's arena.
+# An empty span record for operation `op` (a cstring) and its `Str`, in `a`. Every attribute but the
+# operation starts unset. The export path encodes a span when it is recorded and keeps nothing of
+# it, so a span may live in a request's arena (2.1.7).
 fn _agnosai_genai_span_new_a(a, op, op_s: Str): i64 {
     var s = alloc_via(a, AGN_GAS_SIZE);
     if (s == 0) { return 0; }
@@ -243,68 +225,14 @@ fn _agnosai_genai_span_new_a(a, op, op_s: Str): i64 {
     store64(s + AGN_GAS_OUTPUT_TOKENS, 0 - 1);
     store64(s + AGN_GAS_AGENT_KEY, 0);
     store64(s + AGN_GAS_ERROR_TYPE, 0);
-    store64(s + AGN_GAS_HTTP_ROUTE, 0);
-    store64(s + AGN_GAS_URL_PATH, 0);
-    store64(s + AGN_GAS_HTTP_STATUS, 0 - 1);
-    store64(s + AGN_GAS_URL_SCHEME, 0);
+    store64(s + AGN_GAS_MAX_TOKENS, 0 - 1);
+    store64(s + AGN_GAS_TEMPERATURE_MILLI, 0 - 1);
+    store64(s + AGN_GAS_FINISH_REASON, 0);
+    store64(s + AGN_GAS_CREW_PROCESS, 0);
     store64(s + AGN_GAS_TOOL_CALL_ID, 0);
     store64(s + AGN_GAS_TOOL_ARGUMENTS, 0);
     store64(s + AGN_GAS_TOOL_RESULT, 0);
     return s;
-}
-
-# An HTTP server span, in `a`: one request this process answered — SERVER, named
-# `<method> <route>` (`GET /api/v1/crews/{id}`) as the HTTP semantic conventions name one
-# (2.1.7, ADR 024). `route` is the matched route's PATTERN, low-cardinality; `path` is the
-# path as the request sent it, and `scheme` `http` or `https`. `status` is the status
-# answered. Built for an EMBEDDING consumer: agnosai's own server does not record one yet
-# (roadmap B7), but a product tier that mints a crew's parent span id records it here, so
-# the crew's `invoke_workflow` span has a parent the backend can find.
-#
-# Answers 0 when `a` is exhausted or `method` is 0; `agnosai_telemetry_record_span_in` takes
-# 0 and records nothing.
-fn agnosai_http_server_span_a(a, method: Str, route: Str, path: Str, scheme: Str, status): i64 {
-    if (method == 0) { return 0; }
-    var s = _agnosai_genai_span_new_a(a, AGNOSAI_SPAN_OP_HTTP_SERVER, method);
-    if (s == 0) { return 0; }
-    store64(s + AGN_GAS_HTTP_ROUTE, route);
-    store64(s + AGN_GAS_URL_PATH, path);
-    store64(s + AGN_GAS_HTTP_STATUS, status);
-    store64(s + AGN_GAS_URL_SCHEME, scheme);
-    return s;
-}
-
-# 1 when `span` is an HTTP server span (`agnosai_http_server_span_a`), 0 for a GenAI one.
-fn agnosai_span_is_http_server(span): i64 {
-    if (span == 0) { return 0; }
-    return streq(load64(span + AGN_GAS_NAME), AGNOSAI_SPAN_OP_HTTP_SERVER);
-}
-
-# An HTTP server span's request method, route, path and scheme (Strs, or 0), and status
-# (-1 when unset). 0 / -1 on a GenAI span, and on no span at all.
-fn agnosai_http_span_method(span): i64 {
-    if (agnosai_span_is_http_server(span) == 0) { return 0; }
-    return load64(span + AGN_GAS_OPERATION);
-}
-# The matched route's pattern.
-fn agnosai_http_span_route(span): i64 {
-    if (span == 0) { return 0; }
-    return load64(span + AGN_GAS_HTTP_ROUTE);
-}
-# The path as the request sent it.
-fn agnosai_http_span_path(span): i64 {
-    if (span == 0) { return 0; }
-    return load64(span + AGN_GAS_URL_PATH);
-}
-# The URL scheme, `http` or `https`.
-fn agnosai_http_span_scheme(span): i64 {
-    if (span == 0) { return 0; }
-    return load64(span + AGN_GAS_URL_SCHEME);
-}
-# The status answered, or -1.
-fn agnosai_http_span_status(span): i64 {
-    if (span == 0) { return -1; }
-    return load64(span + AGN_GAS_HTTP_STATUS);
 }
 
 # --- the four span constructors ------------------------------------------
@@ -316,7 +244,14 @@ fn agnosai_http_span_status(span): i64 {
 # fills them. An unrecorded span is therefore distinguishable from one recorded
 # with zero tokens, which a 0 default would have collapsed.
 fn agnosai_genai_chat_span(model: Str, provider: Str): i64 {
-    var s = _agnosai_genai_span_new(AGNOSAI_GENAI_OP_CHAT, _AGNOSAI_GENAI_OP_CHAT_S);
+    return agnosai_genai_chat_span_a(default_alloc(), model, provider);
+}
+
+# `agnosai_genai_chat_span` in `a` (2.6.2): the exporter keeps nothing of a span, so it may live in
+# the arena of the work it describes. 0 when `a` is exhausted. The three below are the same.
+fn agnosai_genai_chat_span_a(a, model: Str, provider: Str): i64 {
+    var s = _agnosai_genai_span_new_a(a, AGNOSAI_GENAI_OP_CHAT, _AGNOSAI_GENAI_OP_CHAT_S);
+    if (s == 0) { return 0; }
     store64(s + AGN_GAS_PROVIDER, provider);
     store64(s + AGN_GAS_REQUEST_MODEL, model);
     return s;
@@ -328,8 +263,14 @@ fn agnosai_genai_chat_span(model: Str, provider: Str): i64 {
 # Any argument may be 0 — a task with no agent assigned still runs, and its
 # span is then named the bare `invoke_agent`.
 fn agnosai_genai_agent_span(agent_name: Str, agent_key: Str, task_id: Str): i64 {
-    var s = _agnosai_genai_span_new(AGNOSAI_GENAI_OP_INVOKE_AGENT,
+    return agnosai_genai_agent_span_a(default_alloc(), agent_name, agent_key, task_id);
+}
+
+# `agnosai_genai_agent_span` in `a`.
+fn agnosai_genai_agent_span_a(a, agent_name: Str, agent_key: Str, task_id: Str): i64 {
+    var s = _agnosai_genai_span_new_a(a, AGNOSAI_GENAI_OP_INVOKE_AGENT,
       _AGNOSAI_GENAI_OP_INVOKE_AGENT_S);
+    if (s == 0) { return 0; }
     store64(s + AGN_GAS_AGENT_NAME, agent_name);
     store64(s + AGN_GAS_AGENT_KEY, agent_key);
     store64(s + AGN_GAS_TASK_ID, task_id);
@@ -342,8 +283,14 @@ fn agnosai_genai_agent_span(agent_name: Str, agent_key: Str, task_id: Str): i64 
 # oracle a declared-but-`Empty` field and an undeclared one are both absent from
 # the emitted span, so the two collapse here and both read back unset.
 fn agnosai_genai_tool_span(tool_name: Str, agent_name: Str, task_id: Str): i64 {
-    var s = _agnosai_genai_span_new(AGNOSAI_GENAI_OP_EXECUTE_TOOL,
+    return agnosai_genai_tool_span_a(default_alloc(), tool_name, agent_name, task_id);
+}
+
+# `agnosai_genai_tool_span` in `a`.
+fn agnosai_genai_tool_span_a(a, tool_name: Str, agent_name: Str, task_id: Str): i64 {
+    var s = _agnosai_genai_span_new_a(a, AGNOSAI_GENAI_OP_EXECUTE_TOOL,
       _AGNOSAI_GENAI_OP_EXECUTE_TOOL_S);
+    if (s == 0) { return 0; }
     store64(s + AGN_GAS_TOOL_NAME, tool_name);
     store64(s + AGN_GAS_AGENT_NAME, agent_name);
     store64(s + AGN_GAS_TASK_ID, task_id);
@@ -357,8 +304,14 @@ fn agnosai_genai_tool_span(tool_name: Str, agent_name: Str, task_id: Str): i64 {
 # runs as unclassified. The port reproduced the omission until ADR 023, which
 # reverses it: the spec makes the operation name Required on this span.
 fn agnosai_genai_workflow_span(crew_id: Str, workflow_name: Str, task_count): i64 {
-    var s = _agnosai_genai_span_new(AGNOSAI_GENAI_OP_INVOKE_WORKFLOW,
+    return agnosai_genai_workflow_span_a(default_alloc(), crew_id, workflow_name, task_count);
+}
+
+# `agnosai_genai_workflow_span` in `a`.
+fn agnosai_genai_workflow_span_a(a, crew_id: Str, workflow_name: Str, task_count): i64 {
+    var s = _agnosai_genai_span_new_a(a, AGNOSAI_GENAI_OP_INVOKE_WORKFLOW,
       _AGNOSAI_GENAI_OP_INVOKE_WORKFLOW_S);
+    if (s == 0) { return 0; }
     store64(s + AGN_GAS_CREW_ID, crew_id);
     store64(s + AGN_GAS_WORKFLOW_NAME, workflow_name);
     store64(s + AGN_GAS_CREW_TASK_COUNT, task_count);
@@ -403,12 +356,50 @@ fn agnosai_genai_record_usage(span, input_tokens, output_tokens, model: Str): i6
     return 0;
 }
 
+# Set the tokens an `invoke_agent` span's calls used between them (2.6.2), which names no one
+# responding model, as they may have had several.
+fn agnosai_genai_span_set_usage(span, input_tokens, output_tokens): i64 {
+    if (span == 0) { return 0; }
+    store64(span + AGN_GAS_INPUT_TOKENS, input_tokens);
+    store64(span + AGN_GAS_OUTPUT_TOKENS, output_tokens);
+    return 0;
+}
+
 # Set `gen_ai.request.model` — on an `invoke_agent` span, the model the agent
 # was configured with, once the runner has chosen it.
 fn agnosai_genai_span_set_request_model(span, model: Str): i64 {
     if (span == 0) { return 0; }
     store64(span + AGN_GAS_REQUEST_MODEL, model);
     return 0;
+}
+
+# Set what a `chat` asked for (2.6.2): `gen_ai.request.max_tokens` and `gen_ai.request.temperature`,
+# the second in thousandths. A negative value leaves its attribute out.
+fn agnosai_genai_span_set_request(span, max_tokens, temperature_milli): i64 {
+    if (span == 0) { return 0; }
+    store64(span + AGN_GAS_MAX_TOKENS, max_tokens);
+    store64(span + AGN_GAS_TEMPERATURE_MILLI, temperature_milli);
+    return 0;
+}
+
+# Set why the model stopped (2.6.2), one choice's `finish_reason`, or 0 for none.
+fn agnosai_genai_span_set_finish_reason(span, reason: Str): i64 {
+    if (span == 0) { return 0; }
+    store64(span + AGN_GAS_FINISH_REASON, reason);
+    return 0;
+}
+
+# Set the process a crew ran under (2.6.2), on its `invoke_workflow` span.
+fn agnosai_genai_span_set_crew_process(span, process: Str): i64 {
+    if (span == 0) { return 0; }
+    store64(span + AGN_GAS_CREW_PROCESS, process);
+    return 0;
+}
+
+# The temperature a `chat` asked for, in thousandths, or -1. Apart from the other two accessors, as
+# it goes out as a double and neither a Str nor an integer holds it.
+fn agnosai_genai_span_temperature_milli(span): i64 {
+    return load64(span + AGN_GAS_TEMPERATURE_MILLI);
 }
 
 # Set `error.type`, the low-cardinality class of the failure. ADR 023 lists
@@ -526,6 +517,11 @@ fn agnosai_genai_span_attr_str(span, key): i64 {
     if (streq(key, AGNOSAI_GENAI_CREW_ID) == 1) { return load64(span + AGN_GAS_CREW_ID); }
     if (streq(key, AGNOSAI_GENAI_TASK_ID) == 1) { return load64(span + AGN_GAS_TASK_ID); }
     if (streq(key, AGNOSAI_GENAI_AGENT_KEY) == 1) { return load64(span + AGN_GAS_AGENT_KEY); }
+    if (streq(key, AGNOSAI_GENAI_CREW_PROCESS) == 1) { return load64(span + AGN_GAS_CREW_PROCESS); }
+    # Its one entry: the attribute is a `string[]` on the wire.
+    if (streq(key, AGNOSAI_GENAI_RESPONSE_FINISH_REASONS) == 1) {
+        return load64(span + AGN_GAS_FINISH_REASON);
+    }
     return 0;
 }
 
@@ -540,5 +536,6 @@ fn agnosai_genai_span_attr_int(span, key): i64 {
     if (streq(key, AGNOSAI_GENAI_CREW_TASK_COUNT) == 1) {
         return load64(span + AGN_GAS_CREW_TASK_COUNT);
     }
+    if (streq(key, AGNOSAI_GENAI_REQUEST_MAX_TOKENS) == 1) { return load64(span + AGN_GAS_MAX_TOKENS); }
     return 0 - 1;
 }

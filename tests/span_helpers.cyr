@@ -1,0 +1,99 @@
+# =========================================================================
+# span_helpers — reading an exported OTLP batch in agnosai's .tcyr suites.
+#
+# NOT a test file itself. Include it after `src/telemetry/mod.cyr` and
+# `tests/test_helpers.cyr`. What a suite checks is the exported bytes, never a
+# record's fields: one trace id across a request, and each child's
+# `parentSpanId` equal to its parent's `spanId`.
+#
+# Every symbol is `_t_`-prefixed, as `test_helpers` explains.
+# =========================================================================
+
+# Drain the ring into a batch this suite may keep. `agnosai_otlp_ring_drain`'s own is valid only until
+# the next drain, and a suite that read one later read whatever the next batch left there.
+fn _t_drain(ring): i64 {
+    var doc = agnosai_otlp_ring_drain(ring, str_from("agnosai"));
+    if (doc == 0) { return 0; }
+    return str_clone(doc);
+}
+
+# Every span object in an exported batch, in order — each starts at
+# `{"traceId":`, and runs to the next one. A span's link starts the same way, and is part of its span.
+fn _t_frags(doc): i64 {
+    var v = vec_new();
+    var mark = "{\"traceId\":";
+    var off = 0;
+    var start = 0 - 1;
+    var n = str_len(doc);
+    while (off < n) {
+        var rest = str_sub(doc, off, n - off);
+        var i = str_index_of_cstr(rest, mark);
+        if (i < 0) { break; }
+        var at = off + i;
+        off = at + 1;
+        if (at >= 9 && memeq(str_data(doc) + at - 9, "\"links\":[", 9) == 1) { continue; }
+        if (start >= 0) { vec_push(v, str_sub(doc, start, at - start)); }
+        start = at;
+    }
+    if (start >= 0) { vec_push(v, str_sub(doc, start, n - start)); }
+    return v;
+}
+
+# The fragments whose name is exactly `name`.
+fn _t_named(frags, name): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "\"name\":\"");
+    str_builder_add_cstr(sb, name);
+    str_builder_add_cstr(sb, "\"");
+    var needle = str_builder_build(sb);
+    var v = vec_new();
+    for (var i = 0; i < vec_len(frags); i = i + 1) {
+        if (str_contains(vec_get(frags, i), needle) == 1) { vec_push(v, vec_get(frags, i)); }
+    }
+    return v;
+}
+
+# The string value of `"key":"<value>"` in a fragment, or the empty Str.
+fn _t_val(frag, key): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "\"");
+    str_builder_add_cstr(sb, key);
+    str_builder_add_cstr(sb, "\":\"");
+    var k = str_builder_build(sb);
+    var i = str_index_of_cstr(frag, str_cstr(k));
+    if (i < 0) { return str_from(""); }
+    var from = i + str_len(k);
+    var rest = str_sub(frag, from, str_len(frag) - from);
+    var q = str_index_of(rest, 34);
+    return str_sub(rest, 0, q);
+}
+
+# How many times `needle` occurs in `s`.
+fn _t_count(s, needle): i64 {
+    var n = 0;
+    var off = 0;
+    var len = str_len(s);
+    var nl = strlen(needle);
+    while (off < len) {
+        var i = str_index_of_cstr(str_sub(s, off, len - off), needle);
+        if (i < 0) { break; }
+        n = n + 1;
+        off = off + i + nl;
+    }
+    return n;
+}
+
+# The one span named `name`, or the empty Str, so a missing one fails what is asked of it rather than
+# faulting.
+fn _t_one(frags, name): i64 {
+    var v = _t_named(frags, name);
+    if (vec_len(v) != 1) { return str_from(""); }
+    return vec_get(v, 0);
+}
+
+# 1 when the span `child` is directly under the span `parent`, in its trace.
+fn _t_under(child: Str, parent: Str): i64 {
+    if (str_len(child) == 0 || str_len(parent) == 0) { return 0; }
+    if (str_eq(_t_val(child, "traceId"), _t_val(parent, "traceId")) == 0) { return 0; }
+    return str_eq(_t_val(child, "parentSpanId"), _t_val(parent, "spanId"));
+}

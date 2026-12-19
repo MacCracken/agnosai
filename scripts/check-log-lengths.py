@@ -17,6 +17,9 @@ agnostic (its `scripts/check-log-lengths.py`) at 2.1.7, roadmap B28, which found
 17 such literals in this tree; `scripts/check-clean.sh` runs it. Its byte count
 double-counted every non-ASCII byte until 2.1.8; see `byte_len`.
 
+Since 2.6.2 it also holds every log call in src/ to its module's `target` and to
+`src/log.cyr`, which puts the target and the span's ids on the line (ADR 042).
+
 Exits non-zero on any mismatch. Run from the repo root.
 """
 import codecs
@@ -27,6 +30,22 @@ import sys
 # sakshi_info("msg", N) and its level siblings.
 BARE = re.compile(
     r'\b(sakshi_(?:info|warn|error|debug|trace))\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*(\d+)\s*\)')
+
+# agnosai_log("target", sc, LEVEL, "msg", N) and agnosai_log_kv("target", sc, LEVEL, "msg", N, "key", K, ...),
+# which every log line in src/ goes out through since 2.6.2 (src/log.cyr, ADR 042). The span context
+# is any expression, one level of calls deep or two.
+_SC = r'(?:[^,()]|\((?:[^()]|\([^()]*\))*\))+'
+AGN = re.compile(
+    r'\bagnosai_log(?:_kv)?\(\s*"([^"]*)"\s*,\s*' + _SC + r'\s*,\s*[A-Za-z_]+\s*,\s*'
+    r'"((?:[^"\\]|\\.)*)"\s*,\s*(\d+)\s*[,)]')
+AGN_KEY = re.compile(
+    r'\bagnosai_log_kv\(\s*"[^"]*"\s*,\s*' + _SC + r'\s*,\s*[A-Za-z_]+\s*,\s*' + _SC + r'\s*,\s*' + _SC
+    + r'\s*,\s*"((?:[^"\\]|\\.)*)"\s*,\s*(\d+)\s*,')
+
+# Every call, whatever its message is, for its target.
+AGN_ANY = re.compile(r'\bagnosai_log(?:_kv)?\(\s*("[^"]*"|[^,\s]+)')
+# A log call that goes round src/log.cyr, so its line has no target and no span.
+BYPASS = re.compile(r'\bsakshi_(?:log_kv|info|warn|error|debug|trace|fatal)\(')
 
 # agnostic_log_kv_str/int(LEVEL, "msg", N, "key", K, ...)
 KV = re.compile(
@@ -88,8 +107,54 @@ def describe(declared, actual):
     return "truncates by %d" % (actual - declared)
 
 
+def target_of(path):
+    """The module path a file's log lines carry, as `tracing` made one from a Rust module's."""
+    name = path[len("src/"):-len(".cyr")]
+    if name == "main":
+        return "agnosai"
+    if name.endswith("/mod"):
+        name = name[:-len("/mod")]
+    return "agnosai::" + name.replace("/", "::")
+
+
+def code_only(text):
+    """The text with every comment blanked, its length and its lines kept."""
+    out = []
+    for line in text.split("\n"):
+        i, quoted = 0, False
+        while i < len(line):
+            c = line[i]
+            if quoted and c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                quoted = not quoted
+            elif c == "#" and not quoted:
+                break
+            i += 1
+        out.append(line[:i] + " " * (len(line) - i))
+    return "\n".join(out)
+
+
+def check_source(path, text, bad):
+    """What a log call in src/ must be, beyond its lengths: this module's, and through src/log.cyr."""
+    if path == "src/log.cyr":
+        return
+    want = target_of(path)
+    code = code_only(text)
+    for m in AGN_ANY.finditer(code):
+        if m.group(1) != '"%s"' % want:
+            bad.append('    %s:%d  target %s, this module is "%s"'
+                       % (path, line_of(text, m.start()), m.group(1), want))
+    for m in BYPASS.finditer(code):
+        bad.append("    %s:%d  %s bypasses agnosai_log: its line would carry no target and no span"
+                   % (path, line_of(text, m.start()), m.group(0)[:-1]))
+
+
 def check(path, bad):
-    text = open(path, errors="ignore").read()
+    text = open(path, encoding="utf-8", errors="ignore").read()
+    if path.startswith("src/"):
+        check_source(path, text, bad)
 
     def note(pos, what, literal, declared):
         actual = byte_len(literal)
@@ -103,6 +168,10 @@ def check(path, bad):
 
     for m in BARE.finditer(text):
         note(m.start(), m.group(1) + " message", m.group(2), m.group(3))
+    for m in AGN.finditer(text):
+        note(m.start(), "agnosai_log message", m.group(2), m.group(3))
+    for m in AGN_KEY.finditer(text):
+        note(m.start(), "agnosai_log_kv key", m.group(1), m.group(2))
     for m in KV.finditer(text):
         note(m.start(), m.group(1) + " message", m.group(2), m.group(3))
         note(m.start(), m.group(1) + " key", m.group(4), m.group(5))
@@ -124,9 +193,10 @@ def main():
     if bad:
         print("\n".join(bad))
         print("")
-        print("error: a log literal's declared length does not match the literal.")
-        print("       One too many hands sakshi the NUL terminator; one too few")
-        print("       truncates the message. Both fail silently at runtime.")
+        print("error: a log call is wrong. A declared length that does not match its literal hands")
+        print("       sakshi the NUL terminator (one too many) or truncates the message (one too few),")
+        print("       and both fail silently at runtime. A call in src/ also names its own module and")
+        print("       goes out through src/log.cyr (2.6.2).")
         return 1
     print("log lengths OK — every declared length matches its literal across %d files"
           % len(paths))

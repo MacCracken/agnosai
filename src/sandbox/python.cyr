@@ -39,6 +39,9 @@
 # PythonResult — rust-old/src/sandbox/python.rs:16-21
 # ---------------------------------------------------------------------------
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 enum AgnosaiPyResultOff {
     AGN_PYR_STDOUT = 0;
     AGN_PYR_STDERR = 8;
@@ -177,6 +180,22 @@ fn agnosai_python_execute_script(s, script: Str, input: Str, out_err): i64 {
 # the captured streams and the result are this call's, so a per-call arena keeps nothing on
 # the global heap but an error. `str_clone_a` ends its copy with a NUL, which `execve` needs.
 fn agnosai_python_execute_script_a(a, s, script: Str, input: Str, out_err): i64 {
+    return agnosai_python_execute_script_in_a(a, s, script, input, out_err, 0);
+}
+
+# `agnosai_python_execute_script_a` as a `sandbox python` span under `sc`, or with none for 0 (2.6.2).
+fn agnosai_python_execute_script_in_a(a, s, script: Str, input: Str, out_err, sc): i64 {
+    var o = _agnosai_sandbox_span_open_a(a, _AGNOSAI_SANDBOX_PYTHON_S, sc);
+    var r = _agnosai_python_execute_script_a(a, s, script, input, out_err, agnosai_span_open_ctx(o, sc));
+    if (r == 0) { _agnosai_sandbox_span_close(o, 0, 0, 0); }
+    else {
+        _agnosai_sandbox_span_close(o, 1, agnosai_python_result_exit_code(r),
+          agnosai_python_result_timed_out(r));
+    }
+    return r;
+}
+
+fn _agnosai_python_execute_script_a(a, s, script: Str, input: Str, out_err, sc): i64 {
     var exe = load64(s + AGN_PYS_PATH);
 
     var argv = alloc_via(a, 4 * 8);
@@ -198,7 +217,7 @@ fn agnosai_python_execute_script_a(a, s, script: Str, input: Str, out_err): i64 
     # on all operations", silence here was the wrong default.
     if (sakshi_get_level() >= SK_DEBUG) {
         var dm = str_cat_a(a, str_from_a(a, "spawning python interpreter: "), exe);
-        sakshi_debug(str_data(dm), str_len(dm));
+        agnosai_log("agnosai::sandbox::python", sc, SK_DEBUG, str_data(dm), str_len(dm));
     }
 
     var ok: i64[1];
@@ -247,7 +266,7 @@ fn agnosai_python_execute_script_a(a, s, script: Str, input: Str, out_err): i64 
 
     if (agnosai_spawn_timed_out(sp) == 1) {
         var wm = str_cat_a(a, str_from_a(a, "python interpreter timed out, killing: "), exe);
-        sakshi_warn(str_data(wm), str_len(wm));
+        agnosai_log("agnosai::sandbox::python", sc, SK_WARN, str_data(wm), str_len(wm));
         # Blanked exactly as `process` and `oci` blank it — `python.rs:114-121`.
         return agnosai_python_result_new_a(a, str_from_a(a, ""), str_from_a(a, ""), 0 - 1, 1);
     }
@@ -332,6 +351,12 @@ fn agnosai_python_execute_tool(s, tool_source: Str, tool_name: Str, parameters, 
 
 # `agnosai_python_execute_tool`, with the run and its result in `a`.
 fn agnosai_python_execute_tool_a(a, s, tool_source: Str, tool_name: Str, parameters, out_err): i64 {
-    return agnosai_python_execute_script_a(a, s, agnosai_python_bridge_script(),
-      agnosai_python_bridge_input_a(a, tool_source, tool_name, parameters), out_err);
+    return agnosai_python_execute_tool_in_a(a, s, tool_source, tool_name, parameters, out_err, 0);
+}
+
+# `agnosai_python_execute_tool_a` as a `sandbox python` span under `sc`, or with none for 0 (2.6.2).
+fn agnosai_python_execute_tool_in_a(a, s, tool_source: Str, tool_name: Str, parameters, out_err,
+  sc): i64 {
+    return agnosai_python_execute_script_in_a(a, s, agnosai_python_bridge_script(),
+      agnosai_python_bridge_input_a(a, tool_source, tool_name, parameters), out_err, sc);
 }

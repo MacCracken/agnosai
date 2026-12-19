@@ -492,11 +492,16 @@ fn main(): i64 {
     assert_eq(agnosai_telemetry_record_span(quiet, 1, 2, AGNOSAI_OTLP_STATUS_OK), 0,
       "recording a span with telemetry off queues nothing");
 
-    # ⚠ The oracle's OTLP branch uses the TEXT formatter, so init_tracing with
-    # an endpoint takes the JSON hook OFF — the half init_export must not do.
-    sakshi_set_emit_hook(&_agnosai_telemetry_json_hook);
+    # ⚠ JSON with OTLP on as well as off (2.6.2, ADR 042). The oracle's OTLP branch used the TEXT
+    # formatter, and the port took the JSON hook off with it: turning the collector on broke
+    # whatever parsed the lines, and left no line a trace id could go on.
+    agnosai_telemetry_clear_json_logging();
+    assert_eq(_sk_emit_hook, 0, "clear_json_logging takes the hook off");
+    assert_eq(agnosai_log_sink(), 0, "and the sink");
     var g3 = agnosai_telemetry_init_tracing(str_from("http://localhost:4318"));
-    assert_eq(_sk_emit_hook, 0, "init_tracing with OTLP clears the JSON hook — text stderr");
+    assert_eq(_sk_emit_hook, &_agnosai_telemetry_json_hook, "⭐ init_tracing with OTLP writes JSON");
+    assert_eq(agnosai_log_sink(), &_agnosai_telemetry_json_sink, "⭐ for agnosai's own events too");
+    agnosai_telemetry_clear_json_logging();
     assert(agnosai_telemetry_exporter() != 0, "init_tracing installs the global");
     assert_eq(agnosai_telemetry_exporter(), agnosai_tracing_guard_exporter(g3),
       "and it is the same exporter the guard owns");

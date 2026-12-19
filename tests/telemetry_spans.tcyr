@@ -1,0 +1,483 @@
+# =========================================================================
+# telemetry_spans.tcyr — the span record of everything but the GenAI operations,
+# an open span, what a caller's trace context is made of, and the log line that
+# names its span (2.6.2, ADR 042).
+#
+# No oracle: the Rust line's `#[tracing::instrument]` sites had these from the
+# `tracing` crate and an OpenTelemetry SDK. What is pinned here is the OTLP and
+# W3C wire, byte for byte where a byte is the contract.
+#
+# Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
+# =========================================================================
+
+include "src/units.cyr"
+include "src/id.cyr"
+include "src/telemetry/mod.cyr"
+include "src/http_headers.cyr"
+include "tests/test_helpers.cyr"
+include "tests/span_helpers.cyr"
+
+var _T_TP = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+var _T_TP_OFF = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
+
+fn _t_has(s, needle): i64 { return str_contains_cstr(s, needle); }
+
+# Three pieces of a C string as one, for an expected line longer than a source line.
+fn _t_j3(x, y, z): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, x);
+    str_builder_add_cstr(sb, y);
+    str_builder_add_cstr(sb, z);
+    return str_cstr(str_builder_build(sb));
+}
+
+# Drain the exporter's ring into a batch this suite may keep, or 0.
+fn _t_drained(): i64 { return _t_drain(agnosai_otlp_exporter_ring(agnosai_telemetry_exporter())); }
+
+# ── the record ───────────────────────────────────────────────────────────
+
+fn _t_record(): i64 {
+    test_group("a plain span");
+    var a = arena_allocator(65536);
+    var before = alloc_used();
+    var s = agnosai_span_new_a(a, AGNOSAI_OTLP_KIND_INTERNAL, str_from_a(a, "sandbox"), str_from_a(a, "oci"));
+    assert(s != 0, "a span is built");
+    assert_eq(agnosai_span_is_plain(s), 1, "and is a plain one");
+    assert_eq(agnosai_span_is_plain(0), 0, "no span is not");
+    assert_eq(agnosai_span_is_plain(agnosai_genai_tool_span(0, 0, 0)), 0, "nor is a GenAI one");
+    assert_eq(agnosai_span_new_a(a, AGNOSAI_OTLP_KIND_INTERNAL, 0, 0), 0, "no name, no span");
+    assert_eq(agnosai_span_set_str(s, "k.str", str_from_a(a, "v\"1")), 1, "a string attribute");
+    assert_eq(agnosai_span_set_int(s, "k.int", 0 - 7), 1, "an integer one");
+    assert_eq(agnosai_span_set_f64(s, "k.f64", f64_div(f64_from(925), f64_from(1000))), 1, "a double one");
+    assert_eq(str_eq_cstr(agnosai_span_attr_str(s, "k.str"), "v\"1"), 1, "the string reads back");
+    assert_eq(agnosai_span_attr_int(s, "k.int"), 0 - 7, "the integer does");
+    assert_eq(agnosai_span_attr_str(s, "k.int"), 0, "an integer is no string");
+    assert_eq(agnosai_span_attr_int(s, "k.str"), 0 - 1, "a string is no integer");
+    assert_eq(agnosai_span_attr_str(s, "k.none"), 0, "an attribute it has not is 0");
+    assert_eq(agnosai_span_set_str(s, "k.zero", 0), 0, "a value of 0 sets nothing");
+    assert_eq(agnosai_span_set_str(s, "k.empty", str_from_a(a, "")), 0, "nor does an empty one");
+    assert_eq(agnosai_span_set_str(0, "k", str_from_a(a, "v")), 0, "no span takes nothing");
+
+    var ctx[80];
+    _agnosai_otlp_ctx_fill(&ctx, 1, 2, 3, 0, 1000, 2000, AGNOSAI_OTLP_STATUS_UNSET);
+    var j = agnosai_otlp_span_json(s, &ctx);
+    var want = "{\"traceId\":\"00000000000000010000000000000002\",\"spanId\":\"0000000000000003\",";
+    assert_eq(str_starts_with(j, str_from(want)), 1, "its identity opens the object");
+    assert_eq(_t_has(j, "\"name\":\"sandbox oci\",\"kind\":1,\"startTimeUnixNano\":\"1000\","), 1,
+      "then its name, kind and times");
+    assert_eq(_t_has(j, "\"attributes\":[{\"key\":\"k.str\",\"value\":{\"stringValue\":\"v\\\"1\"}},"), 1,
+      "⭐ its attributes in the order they were set, escaped");
+    assert_eq(_t_has(j, "{\"key\":\"k.int\",\"value\":{\"intValue\":\"-7\"}},"), 1, "an integer is a quoted one");
+    assert_eq(_t_has(j, "{\"key\":\"k.f64\",\"value\":{\"doubleValue\":0.925}}]"), 1, "⭐ a double is a bare number");
+    assert_eq(str_ends_with(j, str_from("],\"status\":{\"code\":0},\"flags\":257}")), 1,
+      "⭐ and its status and flags close it: no links, as it has none");
+
+    # Replaced, not repeated.
+    agnosai_span_set_int(s, "k.int", 8);
+    assert_eq(agnosai_span_attr_int(s, "k.int"), 8, "setting a key again replaces it");
+    assert_eq(_t_count(agnosai_otlp_span_json(s, &ctx), "\"k.int\""), 1, "⭐ and leaves one of it");
+    # Full.
+    var keys = vec_new();
+    for (var i = 0; i < 9; i = i + 1) { vec_push(keys, str_cstr(str_cat(str_from("f"), str_from_int(i)))); }
+    var full = agnosai_span_new_a(a, AGNOSAI_OTLP_KIND_INTERNAL, str_from_a(a, "full"), 0);
+    for (var k = 0; k < 8; k = k + 1) { assert_eq(agnosai_span_set_int(full, vec_get(keys, k), k), 1, "it holds 8"); }
+    assert_eq(agnosai_span_set_int(full, vec_get(keys, 8), 9), 0, "⭐ and drops the ninth, touching nothing past it");
+    assert_eq(agnosai_span_set_int(full, vec_get(keys, 7), 70), 1, "a full one still replaces");
+    assert_eq(agnosai_span_attr_int(full, "f7"), 70, "its last");
+    assert_eq(_t_has(agnosai_otlp_span_json(full, &ctx), "\"name\":\"full\","), 1, "no subject, the name alone");
+
+    # The two records are told apart by a setter too: a GenAI span's slots must not be written over.
+    var chat = agnosai_genai_chat_span(str_from("m"), str_from("hoosh"));
+    assert_eq(agnosai_span_set_str(chat, "x", str_from("y")), 0, "a GenAI span takes no plain attribute");
+    assert_eq(str_eq_cstr(agnosai_genai_span_attr_str(chat, AGNOSAI_GENAI_REQUEST_MODEL), "m"), 1, "and is as it was");
+    assert(before <= alloc_used(), "the heap only grows");
+    return 0;
+}
+
+# ── a chat span's request, and the flags ──────────────────────────────────
+
+fn _t_chat_fields(): i64 {
+    test_group("what a chat span says of its request (2.6.2)");
+    var ctx[80];
+    _agnosai_otlp_ctx_fill(&ctx, 1, 2, 3, 4, 1, 2, AGNOSAI_OTLP_STATUS_OK);
+    var c = agnosai_genai_chat_span(str_from("gpt-4o"), str_from("hoosh"));
+    var bare = agnosai_otlp_span_json(c, &ctx);
+    assert_eq(_t_has(bare, "gen_ai.request.max_tokens") + _t_has(bare, "gen_ai.request.temperature")
+      + _t_has(bare, "finish_reasons"), 0, "unset, none of the three is there");
+    agnosai_genai_span_set_request(c, 4096, 700);
+    agnosai_genai_span_set_finish_reason(c, str_from("stop"));
+    var j = agnosai_otlp_span_json(c, &ctx);
+    assert_eq(_t_has(j, "{\"key\":\"gen_ai.request.max_tokens\",\"value\":{\"intValue\":\"4096\"}}"), 1,
+      "⭐ max_tokens");
+    assert_eq(_t_has(j, "{\"key\":\"gen_ai.request.temperature\",\"value\":{\"doubleValue\":0.7}}"), 1,
+      "⭐ the temperature, as a double and not in thousandths");
+    assert_eq(_t_has(j, "{\"key\":\"gen_ai.response.finish_reasons\",\"value\":{\"arrayValue\":{\"values\":"), 1,
+      "⭐ the finish reason is a string[]");
+    assert_eq(_t_has(j, "[{\"stringValue\":\"stop\"}]}}}"), 1, "of one");
+    assert_eq(agnosai_genai_span_attr_int(c, AGNOSAI_GENAI_REQUEST_MAX_TOKENS), 4096, "max_tokens reads back");
+    assert_eq(agnosai_genai_span_temperature_milli(c), 700, "and the temperature, in thousandths");
+    agnosai_genai_span_set_request(c, 0 - 1, 0);
+    var z = agnosai_otlp_span_json(c, &ctx);
+    assert_eq(_t_has(z, "max_tokens"), 0, "no limit is left out");
+    assert_eq(_t_has(z, "\"gen_ai.request.temperature\",\"value\":{\"doubleValue\":0"), 1,
+      "⭐ and a temperature of 0 is not");
+    assert_eq(agnosai_genai_span_set_request(0, 1, 1) + agnosai_genai_span_set_finish_reason(0, 0)
+      + agnosai_genai_span_set_usage(0, 1, 2) + agnosai_genai_span_set_crew_process(0, 0), 0, "no span is no error");
+
+    var ag = agnosai_genai_agent_span(str_from("A"), str_from("a"), str_from("t"));
+    agnosai_genai_span_set_usage(ag, 30, 12);
+    var aj = agnosai_otlp_span_json(ag, &ctx);
+    assert_eq(_t_has(aj, "{\"key\":\"gen_ai.usage.input_tokens\",\"value\":{\"intValue\":\"30\"}}"), 1,
+      "an agent's input tokens");
+    assert_eq(_t_has(aj, "{\"key\":\"gen_ai.usage.output_tokens\",\"value\":{\"intValue\":\"12\"}}"), 1, "and output");
+    assert_eq(_t_has(aj, "gen_ai.response.model"), 0, "⭐ and no responding model, as its calls may have had several");
+    var wf = agnosai_genai_workflow_span(str_from("c"), str_from("crew"), 2);
+    agnosai_genai_span_set_crew_process(wf, str_from("dag"));
+    assert_eq(_t_has(agnosai_otlp_span_json(wf, &ctx),
+        "{\"key\":\"agnosai.crew.process\",\"value\":{\"stringValue\":\"dag\"}}"), 1, "a crew's process");
+
+    # Every constructor in an arena leaves the global heap alone.
+    var a = arena_allocator(65536);
+    var s = str_from("s");
+    var before = alloc_used();
+    var n = 0;
+    if (agnosai_genai_chat_span_a(a, s, s) != 0) { n = n + 1; }
+    if (agnosai_genai_agent_span_a(a, s, s, s) != 0) { n = n + 1; }
+    if (agnosai_genai_tool_span_a(a, s, s, s) != 0) { n = n + 1; }
+    if (agnosai_genai_workflow_span_a(a, s, s, 1) != 0) { n = n + 1; }
+    assert_eq(n, 4, "all four build in an arena");
+    assert_eq(alloc_used() - before, 0, "⭐ and cost the global heap nothing");
+    return 0;
+}
+
+# ── tracestate ────────────────────────────────────────────────────────────
+
+fn _t_state_of(state): i64 {
+    var sc = agnosai_otlp_span_context_parse(str_from(_T_TP));
+    agnosai_otlp_span_context_with_state_a(default_alloc(), sc, str_from(state));
+    return agnosai_otlp_span_context_state(sc);
+}
+
+fn _t_tracestate(): i64 {
+    test_group("tracestate is carried, not read");
+    assert_eq(str_eq_cstr(_t_state_of("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"),
+        "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"), 1, "as it came");
+    assert_eq(str_eq_cstr(_t_state_of("a=1, \t"), "a=1"), 1, "less what trails it");
+    assert_eq(_t_state_of(""), 0, "an empty one is none");
+    assert_eq(_t_state_of(" ,"), 0, "nor is one with no member");
+    assert_eq(_t_state_of("a=1\r\nX-Evil: 1"), 0,
+      "⭐ one with a line break is dropped whole, as it goes into an outbound request's headers");
+    assert_eq(_t_state_of("a=\x01"), 0, "any control byte is");
+    assert_eq(_t_state_of("a=é"), 0, "and any byte past ASCII");
+
+    # 64 members of 10 bytes and a comma: 703 bytes.
+    var sb = str_builder_new();
+    for (var i = 0; i < 64; i = i + 1) {
+        if (i > 0) { str_builder_add_cstr(sb, ","); }
+        str_builder_add_cstr(sb, "vend");
+        str_builder_add_int(sb, 100 + i);
+        str_builder_add_cstr(sb, "=12");
+    }
+    var long = str_builder_build(sb);
+    assert_eq(str_len(long), 703, "a long one");
+    var cut = _t_state_of(str_cstr(long));
+    assert(str_len(cut) <= 512, "⭐ is cut to what the spec asks us to carry");
+    assert_eq(str_len(cut), 505, "at 46 whole members, not 512 bytes");
+    assert_eq(str_starts_with(long, cut), 1, "from its left, the newest");
+    assert_eq(str_ends_with(cut, str_from("=12")), 1, "and never through a member");
+    var one = str_builder_new();
+    str_builder_add_cstr(one, "k=");
+    for (var j = 0; j < 600; j = j + 1) { str_builder_add_cstr(one, "v"); }
+    assert_eq(_t_state_of(str_cstr(str_builder_build(one))), 0, "one member too long for it is none");
+
+    # To a child, and on to the wire.
+    var p = agnosai_otlp_span_context_parse(str_from(_T_TP));
+    agnosai_otlp_span_context_with_state_a(default_alloc(), p, str_from("a=1"));
+    var c = agnosai_otlp_span_context_child(p);
+    assert_eq(str_eq_cstr(agnosai_otlp_span_context_state(c), "a=1"), 1, "⭐ a child carries its trace's");
+    assert_eq(agnosai_otlp_span_context_state(agnosai_otlp_span_context_child(0)), 0, "a root has none");
+    assert_eq(agnosai_otlp_span_context_state(0), 0, "nor has no context");
+    assert_eq(agnosai_otlp_span_context_with_state_a(default_alloc(), 0, str_from("a=1")), 0, "which takes none");
+
+    # Several header lines are one list (RFC 9110 5.3).
+    var h = agnosai_http_headers_of_a(default_alloc(), str_from(
+        "POST / HTTP/1.1\r\nTraceState: a=1\r\nHost: x\r\ntracestate:  b=2 \r\n\r\ntracestate: c=3"));
+    assert_eq(str_eq_cstr(agnosai_http_header_joined_a(default_alloc(), h, "tracestate"), "a=1,b=2"), 1,
+      "⭐ a header on two lines is joined in order, and the body is not read");
+    assert_eq(str_eq_cstr(agnosai_http_header_joined_a(default_alloc(), h, "host"), "x"), 1, "one line is itself");
+    assert_eq(agnosai_http_header_joined_a(default_alloc(), h, "absent"), 0, "none is 0");
+    assert_eq(agnosai_http_header_joined_a(default_alloc(), 0, "host"), 0, "and so is no request");
+    return 0;
+}
+
+# ── a caller's context, under each setting ─────────────────────────────────
+
+fn _t_inbound(): i64 {
+    test_group("AGNOSAI_OTEL_INBOUND (2.6.2)");
+    var a = default_alloc();
+    var link: i64[1];
+    assert_eq(agnosai_telemetry_inbound_parse("honour"), AGNOSAI_INBOUND_HONOUR, "honour");
+    assert_eq(agnosai_telemetry_inbound_parse("honor"), AGNOSAI_INBOUND_HONOUR, "in either spelling");
+    assert_eq(agnosai_telemetry_inbound_parse("Restart"), AGNOSAI_INBOUND_RESTART, "restart, in any case");
+    assert_eq(agnosai_telemetry_inbound_parse("RECORD"), AGNOSAI_INBOUND_RECORD, "record");
+    assert_eq(agnosai_telemetry_inbound_parse("restrat"), 0 - 1, "a misspelling is none of them");
+    assert_eq(agnosai_telemetry_inbound_parse(""), 0 - 1, "nor is nothing");
+
+    assert_eq(agnosai_telemetry_inbound(), AGNOSAI_INBOUND_HONOUR, "honour is the default");
+    var sc = agnosai_telemetry_inbound_a(a, str_from(_T_TP_OFF), str_from("a=1"), &link);
+    assert(sc != 0, "honoured, a context is taken");
+    assert_eq(agnosai_otlp_span_context_sampled(sc), 0, "with its sampling decision");
+    assert_eq(agnosai_otlp_span_context_remote(sc), 1, "as another process's");
+    assert_eq(str_eq_cstr(agnosai_otlp_span_context_state(sc), "a=1"), 1, "and its tracestate");
+    assert_eq(load64(&link), 0, "and nothing to link to");
+    assert_eq(agnosai_telemetry_inbound_a(a, str_from("junk"), str_from("a=1"), &link), 0,
+      "⭐ a tracestate beside a traceparent that does not parse is nothing");
+    assert_eq(agnosai_telemetry_inbound_a(a, 0, str_from("a=1"), 0), 0, "and beside none");
+
+    agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_RESTART);
+    assert_eq(agnosai_telemetry_inbound_a(a, str_from(_T_TP), str_from("a=1"), &link), 0,
+      "⭐ restarted, no request brings a context");
+    assert(load64(&link) != 0, "⭐ but the caller's is there to link to");
+    assert_eq(agnosai_otlp_span_context_span_id(load64(&link)), 0x00f067aa0ba902b7, "with its span's id");
+    assert_eq(agnosai_telemetry_inbound_a(a, str_from(_T_TP), 0, 0), 0, "and a caller that wants no link gets none");
+
+    agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_RECORD);
+    var rc = agnosai_telemetry_inbound_a(a, str_from(_T_TP_OFF), 0, &link);
+    assert_eq(agnosai_otlp_span_context_trace_lo(rc), 0xa3ce929d0e0e4736, "recorded, the trace is the caller's");
+    assert_eq(agnosai_otlp_span_context_sampled(rc), 1, "⭐ and its unsampled flag does not turn the spans off");
+    agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_HONOUR);
+    return 0;
+}
+
+# ── an open span ──────────────────────────────────────────────────────────
+
+fn _t_open(): i64 {
+    test_group("an open span");
+    var a = arena_allocator(65536);
+    var parent = agnosai_otlp_span_context_parse(str_from(_T_TP));
+    var quiet = agnosai_otlp_span_context_parse(str_from(_T_TP_OFF));
+    var name = str_from("step");
+
+    # Telemetry off.
+    var before = alloc_used();
+    var none = agnosai_span_open_internal_a(a, name, 0, parent);
+    assert_eq(none, 0, "with telemetry off nothing opens");
+    assert_eq(agnosai_span_open_ctx(none, parent), parent, "⭐ and the parent's context passes through");
+    assert_eq(agnosai_span_open_record(none), 0, "with no record");
+    assert_eq(agnosai_span_close(none, AGNOSAI_OTLP_STATUS_OK) + agnosai_span_close_error(none, "x"), 0,
+      "and closing it does nothing");
+    assert_eq(alloc_used() - before, 0, "⭐ for no byte of the global heap");
+
+    sakshi_set_level(SK_ERROR);
+    var g = agnosai_telemetry_init_export(str_from("http://127.0.0.1:9"), str_from("x"));
+    _t_drained();
+    assert_eq(agnosai_span_open_internal_a(a, name, 0, 0), 0, "⭐ on, a step with no trace to be in opens nothing");
+    assert_eq(agnosai_span_open_internal_a(a, name, 0, quiet), 0, "nor in one nobody is sampling");
+
+    # A warm ring and arena, so what follows is the span's own cost.
+    before = alloc_used();
+    var o = agnosai_span_open_internal_a(a, name, str_from_a(a, "two"), parent);
+    var self = agnosai_span_open_ctx(o, parent);
+    assert(o != 0, "in a sampled trace it opens");
+    assert(self != parent, "and its work runs under a context of its own");
+    assert_eq(agnosai_otlp_span_context_remote(self), 0, "in this process, where its parent's is not");
+    assert_eq(agnosai_otlp_span_context_span(self), agnosai_span_open_record(o), "⭐ which leads back to its record");
+    agnosai_span_set_int(agnosai_otlp_span_context_span(self), "late", 5);
+    var inner = agnosai_span_open_internal_a(a, name, 0, self);
+    assert_eq(agnosai_span_close_error(inner, "broke"), 1, "a step inside it ends first, as failed");
+    assert_eq(agnosai_span_close(o, AGNOSAI_OTLP_STATUS_OK), 1, "then it does");
+    assert_eq(alloc_used() - before, 0, "⭐ the two cost the global heap nothing");
+    assert_eq(agnosai_otlp_span_context_span(self), 0, "⭐ a context outlives its span, and no longer leads to it");
+    var doc = _t_drained();
+    assert_eq(_t_count(doc, "\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\""), 2, "both are in the caller's trace");
+    assert_eq(_t_has(doc, "\"parentSpanId\":\"00f067aa0ba902b7\",\"name\":\"step two\",\"kind\":1"), 1,
+      "the outer under it");
+    assert_eq(_t_has(doc, "{\"key\":\"late\",\"value\":{\"intValue\":\"5\"}}"), 1,
+      "with what was added through its context");
+    assert_eq(_t_has(doc, "{\"key\":\"error.type\",\"value\":{\"stringValue\":\"broke\"}}],\"status\":{\"code\":2}"), 1,
+      "the inner one says why it failed");
+    assert_eq(_t_count(doc, "\"flags\":769}"), 1, "⭐ 769: sampled, and its parent is known to be in another process");
+    assert_eq(_t_count(doc, "\"flags\":257}"), 1, "⭐ 257: sampled, and its parent is known to be in this one");
+
+    # A root, linked.
+    var srv = agnosai_http_server_span_a(a, str_from("GET"), str_from("/x"), str_from("/x"), str_from("http"), 0 - 1);
+    assert_eq(agnosai_http_span_status(srv), 0 - 1, "a server span can begin with no status");
+    assert_eq(_t_has(agnosai_otlp_span_json(srv, agnosai_otlp_ctx_new(1, 2, 3, 1, 2, 0)), "status_code"), 0,
+      "and says none");
+    assert_eq(agnosai_http_span_set_status(srv, 204), 1, "until it is answered");
+    assert_eq(agnosai_http_span_set_status(agnosai_span_new_a(a, AGNOSAI_OTLP_KIND_INTERNAL, name, 0), 200), 0,
+      "which is an HTTP server span's alone");
+    agnosai_otlp_span_context_with_state_a(a, parent, str_from("v=1"));
+    var lo = agnosai_span_open_a(a, srv, 0, parent);
+    agnosai_span_close(lo, AGNOSAI_OTLP_STATUS_UNSET);
+    var ldoc = _t_drained();
+    assert_eq(_t_has(ldoc,
+        ",\"links\":[{\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\"}],"), 1,
+      "⭐ a linked span names the other");
+    assert_eq(_t_count(ldoc, "4bf92f3577b34da6a3ce929d0e0e4736"), 1, "and is in a trace of its own");
+    assert_eq(_t_has(ldoc, "parentSpanId") + _t_has(ldoc, "traceState"), 0, "with no parent and none of its state");
+    assert_eq(_t_has(ldoc, "\"flags\":257}"), 1, "and a root's flags say it has no remote parent");
+    var so = agnosai_span_open_internal_a(a, name, 0, parent);
+    agnosai_span_close(so, AGNOSAI_OTLP_STATUS_OK);
+    assert_eq(_t_has(_t_drained(), "\"parentSpanId\":\"00f067aa0ba902b7\",\"traceState\":\"v=1\",\"name\":"), 1,
+      "⭐ a trace's tracestate is exported on its spans");
+    # The pieces, each in an arena.
+    before = alloc_used();
+    var cc = agnosai_telemetry_span_ctx_a(a, parent);
+    assert_eq(agnosai_otlp_span_context_trace_hi(cc), agnosai_otlp_span_context_trace_hi(parent),
+      "a context in an arena");
+    assert_eq(agnosai_otlp_span_context_trace_hi(agnosai_otlp_span_context_child_a(a, cc)),
+      agnosai_otlp_span_context_trace_hi(parent), "and a child of it");
+    var rec = agnosai_span_new_a(a, AGNOSAI_OTLP_KIND_INTERNAL, name, 0);
+    assert_eq(agnosai_otlp_span_context_span(agnosai_otlp_span_context_of(cc, rec)), rec, "which can lead to its span");
+    assert_eq(agnosai_otlp_span_context_of(0, rec), 0, "as none cannot");
+    assert_eq(agnosai_telemetry_record_span_linked(rec, cc, parent, 1, 2, AGNOSAI_OTLP_STATUS_OK, parent), 1,
+      "recorded with a link");
+    assert_eq(alloc_used() - before, 0, "⭐ for nothing on the global heap");
+    assert_eq(_t_count(_t_drained(), "\"links\":["), 1, "which is there");
+    agnosai_telemetry_shutdown(g);
+    assert_eq(agnosai_telemetry_span_ctx_a(a, parent), 0, "off, there is no context to make");
+    sakshi_set_level(SK_INFO);
+    return 0;
+}
+
+# ── the log line ──────────────────────────────────────────────────────────
+
+# What the last event handed the sink, and how many there were.
+var _t_sink_n = 0;
+var _t_sink_target = 0;
+var _t_sink_sc = 0;
+var _t_sink_level = 0;
+var _t_sink_fields = 0;
+var _t_sink_msg: u8[256];
+var _t_sink_len = 0;
+
+fn _t_sink(target, sc, level, msg, msg_len, fields): i64 {
+    _t_sink_n = _t_sink_n + 1;
+    _t_sink_target = target;
+    _t_sink_sc = sc;
+    _t_sink_level = level;
+    _t_sink_len = msg_len;
+    memcpy(&_t_sink_msg, msg, msg_len);
+    _t_sink_fields = 0;
+    if (fields != 0) { _t_sink_fields = load64(fields); }
+    return 0;
+}
+
+var _t_hook_n = 0;
+var _t_hook_level = 0;
+fn _t_hook(ts, level, category, msg, msg_len, sixth): i64 {
+    _t_hook_n = _t_hook_n + 1;
+    _t_hook_level = level;
+    return 0;
+}
+
+fn _t_line(target, sc, msg, fields, cap): i64 {
+    var buf = alloc(8192);
+    var n = agnosai_telemetry_format_json_in(buf, cap, 0, SK_WARN, msg, strlen(msg), fields, target, sc);
+    if (n == 0) { return 0; }
+    return str_from_buf(buf, n);
+}
+
+fn _t_log(): i64 {
+    test_group("a log line names its module and its span (2.6.2)");
+    _agnosai_telemetry_init_mdays();
+    var sc = agnosai_otlp_span_context_parse(str_from(_T_TP));
+    var l = _t_line("agnosai::server::serve", sc, "hi", 0, 4096);
+    assert_eq(str_eq_cstr(l,
+        _t_j3("{\"timestamp\":\"1970-01-01T00:00:00.000000Z\",\"level\":\"WARN\",\"fields\":{\"message\":\"hi\"},",
+          "\"target\":\"agnosai::server::serve\",\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\",",
+          "\"span_id\":\"00f067aa0ba902b7\",\"trace_flags\":\"01\"}\n")), 1,
+      "⭐ the line, byte for byte");
+    var bare = _t_line("agnosai", 0, "hi", 0, 4096);
+    assert_eq(str_ends_with(bare, str_from("\"target\":\"agnosai\"}\n")), 1,
+      "⭐ a line in no span has no ids, not zeros");
+    var ob = alloc(4096);
+    var on = agnosai_telemetry_format_json(ob, 4096, 0, SK_WARN, "hi", 2);
+    assert_eq(str_eq(str_from_buf(ob, on), bare), 1, "and is what the hook's form writes");
+
+    # A message longer than the line loses its end, and the line keeps its tail.
+    var long = alloc(6001);
+    memset(long, 120, 6000);
+    store8(long + 6000, 0);
+    var cut = _t_line("agnosai::orchestrator::crew_runner", sc, long, 0, 4096);
+    assert(str_len(cut) <= 4096, "⭐ a long message does not push the line past a pipe's atomic write");
+    assert(str_len(cut) > 4000, "though it fills it");
+    assert_eq(str_ends_with(cut, str_from("\"trace_flags\":\"01\"}\n")), 1, "⭐ nor lose the span's ids");
+    # A field that does not fit is left out whole.
+    var f[40];
+    store64(&f, 1);
+    store64(&f + 8, "k");
+    store64(&f + 16, 1);
+    store64(&f + 24, long);
+    store64(&f + 32, 900);
+    var fl = _t_line("agnosai::x", sc, "hi", &f, 4096);
+    assert_eq(str_ends_with(fl,
+        str_from(_t_j3("\"fields\":{\"message\":\"hi\"},\"target\":\"agnosai::x\",\"trace_id\":",
+            "\"4bf92f3577b34da6a3ce929d0e0e4736\",\"span_id\":\"00f067aa0ba902b7\",\"trace_flags\":\"01\"}\n",
+            ""))), 1,
+      "⭐ a field too long for the room left is left out whole");
+    store64(&f + 32, 5);
+    assert_eq(_t_has(_t_line("agnosai::x", sc, "hi", &f, 4096), "{\"message\":\"hi\",\"k\":\"xxxxx\"}"), 1,
+      "one that fits is there");
+    # A buffer too small for the fixed part.
+    assert_eq(_t_line("agnosai", 0, "", 0, 127), 0, "a buffer too small for any line is refused");
+    assert(_t_line("agnosai", 0, "", 0, 128) != 0, "and one of the least size is not");
+    assert_eq(_t_line("agnosai", sc, "", 0, 128), 0, "⭐ the ids need their own room");
+    assert(_t_line("agnosai", sc, "", 0, 128 + 94) != 0, "94 bytes of it");
+    assert_eq(_t_line("agnosai::a", sc, "", 0, 128 + 94), 0, "and a longer target its own");
+
+    test_group("where an event goes");
+    agnosai_log_set_sink(&_t_sink);
+    assert_eq(agnosai_log_sink(), &_t_sink, "the sink is set");
+    sakshi_set_emit_hook(&_t_hook);
+    sakshi_set_level(SK_INFO);
+    agnosai_log("agnosai::m", sc, SK_WARN, "plain", 5);
+    assert_eq(_t_sink_n, 1, "an event goes to the sink");
+    assert_eq(_t_hook_n, 0, "⭐ and not to sakshi as well");
+    assert_eq(streq(_t_sink_target, "agnosai::m"), 1, "with its target");
+    assert_eq(_t_sink_sc, sc, "and its span");
+    assert_eq(_t_sink_level, SK_WARN, "its level");
+    assert_eq(_t_sink_fields, 0, "and no fields");
+    agnosai_log_kv("agnosai::m", 0, SK_ERROR, "one", 3, "key", 3, "val", 3);
+    assert_eq(_t_sink_n, 2, "one with a field too");
+    assert_eq(_t_sink_fields, 1, "with its field");
+    assert_eq(_t_sink_len, 3, "and its message whole");
+    agnosai_log("agnosai::m", 0, SK_DEBUG, "quiet", 5);
+    agnosai_log_kv("agnosai::m", 0, SK_DEBUG, "quiet", 5, "k", 1, "v", 1);
+    assert_eq(_t_sink_n, 2, "⭐ one past sakshi's level goes nowhere");
+
+    agnosai_log_set_sink(0);
+    var levels = vec_new();
+    sakshi_set_level(SK_TRACE);
+    for (var lv = SK_FATAL; lv <= SK_TRACE; lv = lv + 1) {
+        agnosai_log("agnosai::m", sc, lv, "m", 1);
+        assert_eq(_t_hook_level, lv, "with no sink, sakshi gets it at its level");
+    }
+    assert_eq(_t_hook_n, 6, "all six");
+    agnosai_log_kv("agnosai::m", sc, SK_WARN, "m", 1, "k", 1, "v", 1);
+    assert_eq(_t_hook_n, 7, "and one with a field");
+    assert_eq(_t_sink_n, 2, "and the sink nothing more");
+
+    agnosai_telemetry_init_json_logging();
+    assert_eq(agnosai_log_sink(), &_agnosai_telemetry_json_sink, "JSON logging is the sink");
+    agnosai_telemetry_clear_json_logging();
+    assert_eq(agnosai_log_sink(), 0, "and clearing it gives logging back");
+    sakshi_set_level(SK_INFO);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    _t_record();
+    _t_chat_fields();
+    _t_tracestate();
+    _t_inbound();
+    _t_open();
+    _t_log();
+    return assert_summary();
+}
+
+var f = main();
+if (f > 0) { f = 1; }
+sys_exit_group(f);

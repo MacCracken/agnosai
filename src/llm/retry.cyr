@@ -28,6 +28,9 @@
 #     oracle's `checked_shl` / `saturating_mul` guards have no work to do.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 include "src/core/json.cyr"
 
 # RetryConfig heap layout — 32 bytes.
@@ -165,7 +168,7 @@ fn agnosai_is_retryable(error_msg: Str): i64 {
 
 # Emit the retry trace the oracle's `warn!`/`debug!` calls carry. Guarded on
 # the live level so formatting is only paid when it would be emitted.
-fn _agnosai_retry_log_a(a, level, msg, msg_len, task_id: Str, attempt, err): i64 {
+fn _agnosai_retry_log_a(a, level, msg, msg_len, task_id: Str, attempt, err, sc): i64 {
     if (sakshi_get_level() < level) { return 0; }
     var sb = str_builder_new_a(a);
     str_builder_add_a(a, sb, task_id);
@@ -176,7 +179,7 @@ fn _agnosai_retry_log_a(a, level, msg, msg_len, task_id: Str, attempt, err): i64
         str_builder_add_a(a, sb, err);
     }
     var line = str_builder_build_a(a, sb);
-    sakshi_log_kv(level, msg, msg_len, "task", 4, str_data(line), str_len(line));
+    agnosai_log_kv("agnosai::llm::retry", sc, level, msg, msg_len, "task", 4, str_data(line), str_len(line));
     return 0;
 }
 
@@ -196,6 +199,11 @@ fn agnosai_with_retry(config, task_id: Str, fp, ctx, out_value): i64 {
 
 # `agnosai_with_retry`, building its log lines in allocator `a`.
 fn agnosai_with_retry_a(a, config, task_id: Str, fp, ctx, out_value): i64 {
+    return agnosai_with_retry_in_a(a, config, task_id, fp, ctx, out_value, 0);
+}
+
+# `agnosai_with_retry_a`, its log lines in the span whose context is `sc`, or in none for 0 (2.6.2).
+fn agnosai_with_retry_in_a(a, config, task_id: Str, fp, ctx, out_value, sc): i64 {
     var max_retries = load64(config + AGN_RETRY_MAX_RETRIES);
     var last_err = 0;
 
@@ -204,7 +212,7 @@ fn agnosai_with_retry_a(a, config, task_id: Str, fp, ctx, out_value): i64 {
         if (err == 0) {
             if (attempt > 0) {
                 _agnosai_retry_log_a(a, SK_DEBUG, "inference succeeded after retry", 31, task_id,
-                  attempt, 0);
+                  attempt, 0, sc);
             }
             return 0;
         }
@@ -212,16 +220,16 @@ fn agnosai_with_retry_a(a, config, task_id: Str, fp, ctx, out_value): i64 {
 
         if (attempt >= max_retries) {
             _agnosai_retry_log_a(a, SK_WARN, "inference failed, retries exhausted", 35, task_id,
-              attempt, err);
+              attempt, err, sc);
             return err;
         }
         if (agnosai_is_retryable(err) == 0) {
             _agnosai_retry_log_a(a, SK_WARN, "inference failed with non-retryable error", 41,
-              task_id, attempt, err);
+              task_id, attempt, err, sc);
             return err;
         }
 
-        _agnosai_retry_log_a(a, SK_WARN, "inference failed, retrying", 26, task_id, attempt, err);
+        _agnosai_retry_log_a(a, SK_WARN, "inference failed, retrying", 26, task_id, attempt, err, sc);
         sleep_ms(agnosai_compute_delay(config, attempt) / AGNOSAI_NS_PER_MS);
     }
 

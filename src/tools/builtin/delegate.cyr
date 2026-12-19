@@ -86,11 +86,12 @@ fn _agnosai_delegate_spec_in(ca, def, agent_name: Str, task: Str): i64 {
 # when it delegated**, a ceiling and not a share: the crew runs past this call and its task, and a
 # tracker under the task's would outlive it, so what the crew spends is not recorded above it.
 fn _agnosai_delegate_bounded_spec_a(a, def, agent_name: Str, task: Str, caller, budget, out_held): i64 {
-    return _agnosai_delegate_bounded_spec_in_a(a, 0, def, agent_name, task, caller, budget, out_held);
+    return _agnosai_delegate_bounded_spec_in_a(a, 0, def, agent_name, task, caller, budget, out_held, 0);
 }
 
 # `_agnosai_delegate_bounded_spec_a`, the crew in crew arena `ca`, or on the global heap for 0.
-fn _agnosai_delegate_bounded_spec_in_a(a, ca, def, agent_name: Str, task: Str, caller, budget, out_held): i64 {
+fn _agnosai_delegate_bounded_spec_in_a(a, ca, def, agent_name: Str, task: Str, caller, budget, out_held,
+  sc): i64 {
     store64(out_held, 0);
     var tokens = AGNOSAI_NO_LIMIT;
     var cost = AGNOSAI_NO_LIMIT;
@@ -103,7 +104,7 @@ fn _agnosai_delegate_bounded_spec_in_a(a, ca, def, agent_name: Str, task: Str, c
     if (caller != 0) {
         var held = agnosai_tools_withheld_a(a, def, caller);
         store64(out_held, held);
-        if (vec_len(held) > 0) { agnosai_log_withheld(caller, def, held); }
+        if (vec_len(held) > 0) { agnosai_log_withheld_in(caller, def, held, sc); }
         var wa = ca;
         if (wa == 0) { wa = default_alloc(); }
         worker = agnosai_worker_within_a(wa, def, caller);
@@ -144,18 +145,19 @@ fn _agnosai_delegate_execute(ctx, input): i64 {
     var orch = agnosai_app_state_orchestrator(ctx);
     var ca = agnosai_orchestrator_crew_arena(orch);
     var held = 0;
+    var sc = agnosai_tool_input_span_ctx(input);
     var spec = _agnosai_delegate_bounded_spec_in_a(a, ca, def, agent_name, bayan_json_v_str(task_v),
-      agnosai_tool_input_agent(input), agnosai_tool_input_budget(input), &held);
+      agnosai_tool_input_agent(input), agnosai_tool_input_budget(input), &held, sc);
     if (spec == 0) {
         agnosai_crew_arena_give_back(ca);
         return agnosai_tool_output_err_a(a, str_from_a(a, "the delegating task has no budget left to hand on"));
     }
 
     # The crew stays in the trace of the call that started it. It runs past this call's return,
-    # which a span may do: only the id is handed on. 0 with telemetry off (ADR 029).
-    var sc = agnosai_tool_input_span_ctx(input);
+    # which a span may do: only the ids are handed on (ADR 029). With telemetry off it is the trace of
+    # whoever called, or none (2.6.2).
     if (sc != 0) {
-        agnosai_crew_with_trace_parent(spec, agnosai_otlp_span_context_format_a(ca, sc));
+        agnosai_crew_with_span_context(spec, sc);
         agnosai_crew_with_delegated(spec, 1);
     }
 

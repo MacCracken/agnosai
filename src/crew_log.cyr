@@ -62,6 +62,9 @@
 # refuses its call, as a consumer's journal would.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 include "src/log_fields.cyr"
 include "src/orchestrator/durable_state.cyr"
 
@@ -120,8 +123,8 @@ fn _agnosai_crew_log_failed(log, err): i64 {
     var f[AGNOSAI_LOG_FIELDS_BYTES];
     var n = agnosai_log_fields_start(&f, load64(log + AGN_CLOG_CREW_ID));
     n = agnosai_log_field_str(&f, n, "error", agnosai_error_message(err));
-    sakshi_log_kv(SK_ERROR, "crew log write failed; a resume re-runs what it cannot see", 58, "crew_id", 7,
-      &f, n);
+    agnosai_log_kv("agnosai::crew_log", 0, SK_ERROR, "crew log write failed; a resume re-runs what it cannot see", 58,
+      "crew_id", 7, &f, n);
     return 0;
 }
 
@@ -249,7 +252,8 @@ fn _agnosai_crew_log_put_a(ra, log, v, sync): i64 {
 # ── the spec ───────────────────────────────────────────────────────────────
 
 # The spec as a log keeps it: its JSON (`agnosai_crew_to_value_a`), and what that leaves out and a
-# run needs, `tenant`, `tool_limits`, `delegated` and `trace_parent`.
+# run needs, `tenant`, `tool_limits`, `delegated`, `trace_parent` and `trace_state`. Whether its parent
+# span was this process's is not kept: whoever resumes it is another.
 fn agnosai_crew_log_spec_value_a(a, spec): i64 {
     var v = agnosai_crew_to_value_a(a, spec);
     var tenant = agnosai_crew_tenant(spec);
@@ -267,6 +271,8 @@ fn agnosai_crew_log_spec_value_a(a, spec): i64 {
     }
     var tp = agnosai_crew_trace_parent(spec);
     if (tp != 0) { bayan_json_v_obj_set_a(a, v, str_from_a(a, "trace_parent"), bayan_json_v_str_new_a(a, tp)); }
+    var ts = agnosai_crew_trace_state(spec);
+    if (ts != 0) { bayan_json_v_obj_set_a(a, v, str_from_a(a, "trace_state"), bayan_json_v_str_new_a(a, ts)); }
     return v;
 }
 
@@ -295,6 +301,10 @@ fn agnosai_crew_log_spec_from_value(v): i64 {
     var pv = bayan_json_v_obj_get_by_cstr(v, "trace_parent");
     if (pv != 0 && bayan_json_v_is_str(pv) == 1) {
         agnosai_crew_with_trace_parent(spec, str_clone(bayan_json_v_str(pv)));
+    }
+    var sv = bayan_json_v_obj_get_by_cstr(v, "trace_state");
+    if (sv != 0 && bayan_json_v_is_str(sv) == 1) {
+        agnosai_crew_with_trace_state(spec, str_clone(bayan_json_v_str(sv)));
     }
     return spec;
 }

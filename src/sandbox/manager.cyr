@@ -33,6 +33,9 @@
 # SandboxResult — rust-old/src/sandbox/manager.rs:21-27
 # ---------------------------------------------------------------------------
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 enum AgnosaiSandboxResultOff {
     AGN_SBR_STDOUT = 0;
     AGN_SBR_STDERR = 8;
@@ -151,7 +154,7 @@ fn agnosai_sandbox_manager_config_set_oci_memory_limit(c, limit: Str): i64 {
 fn agnosai_sandbox_manager_new(config): i64 {
     var m = str_cat(str_from("sandbox manager initialized, oci_runtime="),
       load64(config + AGN_SMC_OCI_RUNTIME));
-    sakshi_info(str_data(m), str_len(m));
+    agnosai_log("agnosai::sandbox::manager", 0, SK_INFO, str_data(m), str_len(m));
     return config;
 }
 
@@ -207,6 +210,12 @@ fn _agnosai_sandbox_manager_timeout_ms(m, policy): i64 {
 #
 # Returns 0 with `out_err` set on failure.
 fn agnosai_sandbox_manager_execute_argv(m, policy, argv, input: Str, out_err): i64 {
+    return agnosai_sandbox_manager_execute_argv_in(m, policy, argv, input, out_err, 0);
+}
+
+# `agnosai_sandbox_manager_execute_argv` in the span whose context is `sc`, or in none for 0 (2.6.2).
+# The backend it picks records the run's span, so a run is one span and not two.
+fn agnosai_sandbox_manager_execute_argv_in(m, policy, argv, input: Str, out_err, sc): i64 {
     var level = agnosai_sandbox_policy_effective_isolation(policy);
     var ms = _agnosai_sandbox_manager_timeout_ms(m, policy);
 
@@ -218,7 +227,7 @@ fn agnosai_sandbox_manager_execute_argv(m, policy, argv, input: Str, out_err): i
     var dm = str_cat(str_cat(str_from("sandbox manager dispatching (argv): "),
         agnosai_isolation_level_wire(level)), str_from(" "));
     if (vec_len(argv) > 0) { dm = str_cat(dm, vec_get(argv, 0)); }
-    sakshi_debug(str_data(dm), str_len(dm));
+    agnosai_log("agnosai::sandbox::manager", sc, SK_DEBUG, str_data(dm), str_len(dm));
 
     if (level == AGNOSAI_ISOLATION_NONE) {
         # A native tool is already in-process; there is nothing to spawn. The
@@ -239,7 +248,7 @@ fn agnosai_sandbox_manager_execute_argv(m, policy, argv, input: Str, out_err): i
         # network resolves to `Oci`, so this arm sees 0 from every policy the oracle's
         # constructors make, and its child loses the network it kept through 2.3.7.
         agnosai_process_config_set_network(pc, agnosai_sandbox_policy_needs_network(policy));
-        var pr = agnosai_process_execute_argv(pc, argv, input, out_err);
+        var pr = agnosai_process_execute_argv_in_a(default_alloc(), pc, argv, input, out_err, sc);
         if (pr == 0) { return 0; }
         return agnosai_sandbox_result_new(agnosai_process_result_stdout(pr),
           agnosai_process_result_stderr(pr), agnosai_process_result_exit_code(pr),
@@ -274,7 +283,7 @@ fn agnosai_sandbox_manager_execute_argv(m, policy, argv, input: Str, out_err): i
         return 0;
     }
 
-    var orr = agnosai_oci_execute(oc, argv, input, out_err);
+    var orr = agnosai_oci_execute_in(oc, argv, input, out_err, sc);
     if (orr == 0) { return 0; }
     return agnosai_sandbox_result_new(agnosai_oci_result_stdout(orr),
       agnosai_oci_result_stderr(orr), agnosai_oci_result_exit_code(orr),

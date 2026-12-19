@@ -57,6 +57,11 @@ protocols: `a2a_v1` (the A2A 1.0 Agent Card and JSON-RPC endpoint, whose tasks a
 flight a stop drains, and the wait a stream makes between polls, which ends it when its client hangs up or the server
 stops (ADR 041).
 
+2.6.2 added `log`: the one way a log line leaves agnosai, with the module it came from and the span it was in. Its
+`telemetry/` gained `opspan`, the span that is a name, a kind and a few attributes: a request, a sandbox run, the pick of
+an agent. The four GenAI operations keep their own record in `telemetry/genai`, and `telemetry/otlp` encodes both
+(ADR 042).
+
 ⚠ The `[feature: …]` markers describe **`rust-old/`'s `Cargo.toml`**, which is
 useful when reading the oracle. They are **not** the Cyrius port's scope: the
 port builds every module unconditionally, because a cargo feature gate is not a

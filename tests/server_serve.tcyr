@@ -57,6 +57,7 @@ include "src/server/rate_limit.cyr"
 include "src/server/router.cyr"
 include "src/server/serve.cyr"
 include "tests/test_helpers.cyr"
+include "tests/span_helpers.cyr"
 
 fn _t_state(): i64 {
     var reg = agnosai_tool_registry_new();
@@ -947,11 +948,11 @@ fn _t_traceparent_header(): i64 {
     var mdoc = agnosai_otlp_ring_drain(ring, str_from("x"));
     assert_eq(str_contains_cstr(mdoc, "4BF92F3577B34DA6A3CE929D0E0E4736"), 0,
       "its trace id is not the malformed one");
-    var wf_at = str_index_of_cstr(mdoc, "\"name\":\"invoke_workflow traced\"");
-    var wf_head = str_sub(mdoc, 0, wf_at);
-    var wf_start = str_last_index_of(wf_head, "{\"traceId\":");
-    assert_eq(str_contains_cstr(str_sub(mdoc, wf_start, wf_at - wf_start), "parentSpanId"), 0,
-      "and its workflow span is a new ROOT — no parentSpanId");
+    var mfr = _t_frags(mdoc);
+    var mroot = _t_one(mfr, "POST /api/v1/crews");
+    assert_eq(str_len(mroot) > 0 && str_contains_cstr(mroot, "parentSpanId") == 0, 1,
+      "and the request's span is a new ROOT — no parentSpanId");
+    assert_eq(_t_under(_t_one(mfr, "invoke_workflow traced"), mroot), 1, "with the crew under it");
 
     # ⚠ The trust boundary (threat model, surface 7): an unsampled header from
     # the wire switches the crew's span export off, and the client still gets
@@ -1014,6 +1015,274 @@ fn _t_traceparent_header(): i64 {
         "\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\""), 1, "in that trace");
 
     agnosai_telemetry_shutdown(g);
+    return 0;
+}
+
+# A request through the real handler: `head` its request line and headers, each ending CRLF, and
+# `body`. Answers the response, and its spans through `out_frags`.
+fn _t_span_req(ring, head, body, out_frags): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, head);
+    str_builder_add_cstr(sb, "Host: x\r\nContent-Type: application/json\r\nContent-Length: ");
+    str_builder_add_int(sb, strlen(body));
+    str_builder_add_cstr(sb, "\r\n\r\n");
+    str_builder_add_cstr(sb, body);
+    var out[8192];
+    _t_drain(ring);
+    var n = _t_serve_over_pipe(str_builder_build(sb), &out);
+    var doc = _t_drain(ring);
+    store64(out_frags, vec_new());
+    if (doc != 0) { store64(out_frags, _t_frags(doc)); }
+    return str_clone(str_new(&out, n));
+}
+
+# 2.6.2 — what a traced request leaves on the global heap, as `orch_crew_arena` measures an untraced
+# one. A request, its crew, each task, each pick and each chat is a span, and through 2.6.1 each
+# span's record and its context stayed on the global heap for good.
+#
+# The exporter has no thread and no collector here: the ring is drained after each request, as the
+# exporter's flush would.
+fn _t_traced_growth(): i64 {
+    test_group("a traced request leaves nothing either (2.6.2)");
+    var cap = AGNOSAI_MAX_RETAINED_CREWS;
+    var low = AGNOSAI_CREWS_LOW_WATER;
+    AGNOSAI_MAX_RETAINED_CREWS = 8;
+    AGNOSAI_CREWS_LOW_WATER = 4;
+    var e = agnosai_otlp_exporter_new(0, str_from("traced"), 1000);
+    _agnosai_telemetry_exporter = e;
+    var ring = agnosai_otlp_exporter_ring(e);
+    var bus = agnosai_event_bus_new();
+    var o = agnosai_orchestrator_with_events(agnosai_orchestrator_new(0), bus);
+    # No audit chain: its ring of 10,000 is still filling, which is what `orch_crew_arena` measures.
+    agnosai_orchestrator_with_audit(o, 0);
+    var state = agnosai_app_state_new(o, agnosai_tool_registry_new(), agnosai_auth_config_new(), bus, 0,
+      agnosai_approval_gate_new());
+    var ra = arena_allocator_growable(65536);
+    var bsb = str_builder_new();
+    str_builder_add_cstr(bsb,
+      "{\"name\":\"traced\",\"agents\":[{\"agent_key\":\"t\",\"name\":\"T\",\"role\":\"t\",\"goal\":\"g\"}],");
+    str_builder_add_cstr(bsb,
+      "\"tasks\":[{\"description\":\"one\"},{\"description\":\"two\",\"dependencies\":[0]}],\"process\":\"dag\"}");
+    var body = str_builder_build(bsb);
+    # Enough to fill the registry and have eviction give crews back, as `orch_crew_arena` warms.
+    var warm = 1100;
+    var path = str_from("/api/v1/crews");
+    var none = str_from("");
+    var tp = str_from("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    var svc = str_from("traced");
+    var spans = 0;
+    var before = 0;
+    for (var i = 0; i < warm + 200; i = i + 1) {
+        if (i == warm) {
+            before = alloc_used();
+            spans = 0;
+        }
+        agnosai_route_dispatch_tp_a(ra, state, AGNOSAI_METHOD_POST, path, none, 0, body, 1, tp);
+        reset_via(ra);
+        spans = spans + agnosai_otlp_ring_count(ring);
+        agnosai_otlp_ring_drain(ring, svc);
+    }
+    assert_eq(spans, 200 * 6, "six spans a request: it, its crew, and a pick and an agent for each of two tasks");
+    assert_eq(alloc_used() - before, 0, "⭐ and not a byte of them on the global heap");
+    assert_eq(agnosai_otlp_ring_dropped(ring), 0, "with none dropped");
+    _agnosai_telemetry_exporter = 0;
+    AGNOSAI_MAX_RETAINED_CREWS = cap;
+    AGNOSAI_CREWS_LOW_WATER = low;
+    return 0;
+}
+
+# 2.6.2, ADR 042 — a request a route answers is a SERVER span, the caller's child and the parent of
+# whatever it starts; one turned away at the door, and one anybody may send, is none.
+fn _t_server_spans(): i64 {
+    test_group("a request is a span (2.6.2)");
+    var s = _t_state();
+    agnosai_serve_mount(s, 0);
+    var g = agnosai_telemetry_init_export(str_from("http://127.0.0.1:1"), str_from("serve-spans"));
+    var ring = agnosai_otlp_exporter_ring(agnosai_telemetry_exporter());
+    var f: i64[1];
+    var tp = "POST /api/v1/crews HTTP/1.1\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\ntracestate: a=1\r\nTraceState: b=2\r\n";  #skip-lint: one request head
+
+    _t_span_req(ring, tp, _t_crew_body(), &f);
+    var srv = _t_one(load64(&f), "POST /api/v1/crews");
+    assert_eq(str_contains_cstr(srv, "\"kind\":2"), 1, "⭐ a crew POST is a SERVER span, named for its route");
+    assert_eq(str_contains_cstr(srv, "\"parentSpanId\":\"00f067aa0ba902b7\""), 1, "⭐ the caller's child");
+    assert_eq(str_contains_cstr(srv, "\"traceState\":\"a=1,b=2\""), 1, "⭐ with its tracestate, off both its lines");
+    assert_eq(str_contains_cstr(srv, "\"flags\":769}"), 1, "⭐ and its parent known to be another process's");
+    assert_eq(str_contains_cstr(srv, "{\"key\":\"http.response.status_code\",\"value\":{\"intValue\":\"200\"}}"), 1,
+      "answered 200");
+    assert_eq(str_contains_cstr(srv, "\"status\":{\"code\":0}"), 1,
+      "⭐ its status unset, as the HTTP conventions have a 200");
+    assert_eq(str_contains_cstr(srv, "{\"key\":\"http.request.method\",\"value\":{\"stringValue\":\"POST\"}}"), 1,
+      "its method");
+    assert_eq(str_contains_cstr(srv, "{\"key\":\"url.scheme\",\"value\":{\"stringValue\":\"http\"}}"), 1, "and scheme");
+    var wf = _t_one(load64(&f), "invoke_workflow traced");
+    assert_eq(_t_under(wf, srv), 1, "⭐ the crew it ran is under it");
+    assert_eq(str_contains_cstr(wf, "\"flags\":257}"), 1, "⭐ which the crew knows is this process's span");
+    assert_eq(str_contains_cstr(wf, "\"traceState\":\"a=1,b=2\""), 1, "and carries the state on");
+    assert_eq(_t_under(_t_one(load64(&f), "select_agent"), wf), 1, "the pick of its agent is under the crew");
+    assert_eq(_t_under(_t_one(load64(&f), "invoke_agent Tester"), wf), 1, "and its task");
+
+    # The pattern and the path.
+    var got = _t_span_req(ring, "GET /api/v1/crews/6ba7b810-9dad-41d1-80b4-00c04fd430c8?x=1 HTTP/1.1\r\n", "", &f);
+    assert_eq(str_starts_with(got, str_from("HTTP/1.1 404")), 1, "a crew no one has is a 404");
+    var gs = _t_one(load64(&f), "GET /api/v1/crews/{id}");
+    assert_eq(str_contains_cstr(gs, "{\"key\":\"http.route\",\"value\":{\"stringValue\":\"/api/v1/crews/{id}\"}}"), 1,
+      "⭐ its span is named by the route's pattern, one name for every id");
+    assert_eq(str_contains_cstr(gs, "\"stringValue\":\"/api/v1/crews/6ba7b810-9dad-41d1-80b4-00c04fd430c8\""), 1,
+      "with the path it was sent, less its query");
+    assert_eq(str_contains_cstr(gs, "\"intValue\":\"404\""), 1, "and what it answered");
+    assert_eq(str_contains_cstr(gs, "error.type") + str_contains_cstr(gs, "\"code\":2"), 0,
+      "⭐ a 404 is an answer, not the server's error");
+    assert_eq(str_contains_cstr(gs, "parentSpanId"), 0, "a request with no traceparent is a root");
+
+    # A cancel is a span of its own under the request.
+    _t_span_req(ring, "POST /api/v1/crews/6ba7b810-9dad-41d1-80b4-00c04fd430c8/cancel HTTP/1.1\r\n", "", &f);
+    var cs = _t_one(load64(&f), "cancel_crew");
+    assert_eq(_t_under(cs, _t_one(load64(&f), "POST /api/v1/crews/{id}/cancel")), 1, "⭐ a cancel is under its request");
+    assert_eq(str_contains_cstr(cs, "\"stringValue\":\"6ba7b810-9dad-41d1-80b4-00c04fd430c8\""), 1, "naming the crew");
+    assert_eq(str_contains_cstr(cs, "\"stringValue\":\"crew_not_found\""), 1, "and why it stopped none");
+
+    # JSON-RPC: the method, when it is one of ours.
+    _t_span_req(ring, "POST /mcp HTTP/1.1\r\n",
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"message\":\"hi\"}}}", &f);  #skip-lint: one body
+    var ms = _t_one(load64(&f), "POST /mcp");
+    assert_eq(str_contains_cstr(ms, "{\"key\":\"mcp.method.name\",\"value\":{\"stringValue\":\"tools/call\"}}"), 1,
+      "⭐ an MCP request's span says its method");
+    assert_eq(_t_under(_t_one(load64(&f), "execute_tool echo"), ms), 1, "⭐ and the tool it called is under it");
+    _t_span_req(ring, "POST /mcp HTTP/1.1\r\n", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"evil/x\"}", &f);
+    assert_eq(str_contains_cstr(_t_one(load64(&f), "POST /mcp"), "evil"), 0,
+      "⭐ a method it has not is the client's text, and left out");
+    _t_span_req(ring, "POST /a2a HTTP/1.1\r\nA2A-Version: 1.0\r\n",
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ListTasks\",\"params\":{}}", &f);
+    assert_eq(str_contains_cstr(_t_one(load64(&f), "POST /a2a"),
+        "{\"key\":\"rpc.method\",\"value\":{\"stringValue\":\"ListTasks\"}}"), 1,
+      "an A2A one its own");
+    _t_span_req(ring, "POST /a2a HTTP/1.1\r\nA2A-Version: 1.0\r\n",
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"evil\"}", &f);
+    assert_eq(str_contains_cstr(_t_one(load64(&f), "POST /a2a"), "evil"), 0, "and not another's");
+
+    # An A2A stream: its span ends when it does, so it holds everything the crew did.
+    _t_span_req(ring, "POST /a2a HTTP/1.1\r\nA2A-Version: 1.0\r\n",
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"SendStreamingMessage\",\"params\":{\"message\":{\"messageId\":\"m\",\"role\":\"ROLE_USER\",\"parts\":[{\"text\":\"go\"}]}}}", &f);  #skip-lint: one body
+    var as = _t_one(load64(&f), "POST /a2a");
+    var aw = _t_one(load64(&f), "invoke_workflow a2a-task");
+    assert_eq(_t_under(aw, as), 1, "⭐ a streamed task's crew is under its request");
+    assert_eq(str_to_int(_t_val(as, "endTimeUnixNano")) >= str_to_int(_t_val(aw, "endTimeUnixNano")), 1,
+      "⭐ whose span outlasts it, as it ends with the stream");
+    assert_eq(str_contains_cstr(as, "\"intValue\":\"200\""), 1, "answered 200");
+    # And a crew's event stream.
+    _t_span_req(ring, "GET /api/v1/crews/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/stream HTTP/1.1\r\n", "", &f);
+    assert_eq(str_contains_cstr(_t_one(load64(&f), "GET /api/v1/crews/{id}/stream"), "\"intValue\":\"200\""), 1,
+      "⭐ a crew's event stream is a span too");
+
+    # What anybody may send, and what was turned away, is none.
+    _t_span_req(ring, "GET /health HTTP/1.1\r\n", "", &f);
+    assert_eq(vec_len(load64(&f)), 0, "⭐ a probe is no span");
+    _t_span_req(ring, "GET /metrics HTTP/1.1\r\n", "", &f);
+    assert_eq(vec_len(load64(&f)), 0, "nor a scrape");
+    _t_span_req(ring, "GET /.well-known/agent-card.json HTTP/1.1\r\n", "", &f);
+    assert_eq(vec_len(load64(&f)), 0, "nor the Agent Card");
+    _t_span_req(ring, "GET /wp-login.php HTTP/1.1\r\n", "", &f);
+    assert_eq(vec_len(load64(&f)), 0, "⭐ a path there is no route for is none");
+    _t_span_req(ring, "DELETE /api/v1/crews HTTP/1.1\r\n", "", &f);
+    assert_eq(vec_len(load64(&f)), 0, "nor a method its route has not");
+    agnosai_serve_mount(agnosai_app_state_new(agnosai_orchestrator_new(0), agnosai_tool_registry_new(),
+        agnosai_auth_config_with_secret(str_from("s3cret")), agnosai_event_bus_new(), agnosai_audit_chain_new(),
+        agnosai_approval_gate_new()), 0);
+    var un = _t_span_req(ring, "GET /api/v1/tools HTTP/1.1\r\n", "", &f);
+    assert_eq(str_starts_with(un, str_from("HTTP/1.1 401")), 1, "a request with no credential is a 401");
+    assert_eq(vec_len(load64(&f)), 0, "⭐ and no span, so a flood of them pushes no one's out of the ring");
+    _t_span_req(ring, "GET /api/v1/tools HTTP/1.1\r\nAuthorization: Bearer s3cret\r\n", "", &f);
+    assert_eq(vec_len(load64(&f)), 1, "with one it is a span");
+    agnosai_serve_mount(s, 0);
+
+    # A 5xx is the server's error.
+    var sp5 = agnosai_span_open_a(default_alloc(), agnosai_http_server_span_a(default_alloc(), str_from("GET"),
+        str_from("/x"), str_from("/x"), str_from("http"), 0 - 1), 0, 0);
+    _t_drain(ring);
+    agnosai_route_span_close(sp5, 503);
+    var e5 = _t_one(_t_frags(_t_drain(ring)), "GET /x");
+    assert_eq(str_contains_cstr(e5, "{\"key\":\"error.type\",\"value\":{\"stringValue\":\"503\"}}"), 1,
+      "⭐ a 5xx says so");
+    assert_eq(str_contains_cstr(e5, "\"status\":{\"code\":2}"), 1, "and is an ERROR");
+    assert_eq(agnosai_route_span_close(0, 500), 0, "no span, nothing to end");
+
+    # The routes themselves, as an embedding caller with a context of its own runs them.
+    var d = default_alloc();
+    var mine = agnosai_span_open_a(d, agnosai_http_server_span_a(d, str_from("POST"), str_from("/mine"),
+        str_from("/mine"), str_from("http"), 0 - 1), 0, 0);
+    var msc = agnosai_span_open_ctx(mine, 0);
+    _t_drain(ring);
+    assert_eq(agnosai_route_status(agnosai_route_create_crew_in_a(d, s, str_from(_t_crew_body()), msc)), HTTP_OK,
+      "a crew");
+    assert_eq(agnosai_route_status(agnosai_route_a2a_receive_in_a(d, s,
+          str_from("{\"task_id\":\"t9\",\"description\":\"d\"}"), msc)), HTTP_OK, "a delegation");
+    assert_eq(agnosai_route_status(agnosai_route_mcp_in_a(d, s, str_from(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"message\":\"x\"}}}"), msc, 0)), HTTP_OK, "a tool call");  #skip-lint: one body
+    assert_eq(str_eq_cstr(agnosai_span_attr_str(agnosai_span_open_record(mine), "mcp.method.name"), "tools/call"), 1,
+      "⭐ whose method lands on the span the context is of");
+    assert_eq(agnosai_route_status(agnosai_route_cancel_crew_in_a(d, s,
+          str_from("6ba7b810-9dad-41d1-80b4-00c04fd430c8"), msc)),
+      HTTP_NOT_FOUND, "a cancel");
+    var hv = agnosai_http_headers_of_a(d, str_from("POST /a2a HTTP/1.1\r\nA2A-Version: 1.0\r\n\r\n"));
+    agnosai_route_a2a_rpc_in_a(d, s,
+      str_from("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ListTasks\",\"params\":{}}"), msc, hv);
+    assert_eq(str_eq_cstr(agnosai_span_attr_str(agnosai_span_open_record(mine), "rpc.method"), "ListTasks"), 1,
+      "and an A2A one");
+    var sfd[8];
+    sys_pipe(&sfd);
+    agnosai_sse_crew_stream_in(s, load32(&sfd + 4), str_from("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"), msc);
+    sys_close(load32(&sfd + 4));
+    sys_close(load32(&sfd));
+    var sr = agnosai_route_json(HTTP_OK, 0);
+    assert_eq(agnosai_route_with_span(sr, mine), sr, "a response keeps the span that ends with it");
+    agnosai_route_span_close(mine, HTTP_OK);
+    var mf = _t_frags(_t_drain(ring));
+    var ms0 = _t_one(mf, "POST /mine");
+    assert_eq(_t_under(_t_one(mf, "invoke_workflow traced"), ms0), 1, "⭐ the crew is under the caller's span");
+    assert_eq(_t_under(_t_one(mf, "invoke_workflow a2a-general-t9"), ms0), 1, "the delegated one too");
+    assert_eq(_t_under(_t_one(mf, "execute_tool echo"), ms0), 1, "and the tool");
+    assert_eq(_t_under(_t_one(mf, "cancel_crew"), ms0), 1, "and the cancel");
+
+    # Every route has a pattern or is one anybody may ask.
+    for (var id = AGN_ROUTE_HEALTH; id <= AGN_ROUTE_A2A_RPC; id = id + 1) {
+        assert_eq(agnosai_route_pattern(id) != 0, agnosai_route_needs_auth(id) == 1,
+          "⭐ a route has a pattern exactly when it is guarded");
+    }
+    assert_eq(agnosai_route_pattern(AGN_ROUTE_NONE), 0, "no route has none");
+
+    # The operator's switch, through the real handler.
+    agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_RESTART);
+    _t_span_req(ring, tp, _t_crew_body(), &f);
+    var rs = _t_one(load64(&f), "POST /api/v1/crews");
+    assert_eq(str_len(rs) > 0 && str_contains_cstr(rs, "parentSpanId") == 0, 1, "⭐ restarted, the request is a root");
+    assert_eq(str_contains_cstr(rs,
+        "\"links\":[{\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\"}]"), 1,
+      "⭐ linked to its caller's span");
+    assert_eq(str_contains_cstr(rs, "traceState"), 0, "with none of its state");
+    var rw = _t_one(load64(&f), "invoke_workflow traced");
+    assert_eq(_t_under(rw, rs), 1, "and the crew is in the new trace");
+    assert_eq(str_contains_cstr(rw, "links"), 0, "whose link is the request's alone");
+    var off = "POST /api/v1/crews HTTP/1.1\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00\r\n";
+    _t_span_req(ring, off, _t_crew_body(), &f);
+    assert(vec_len(load64(&f)) > 0, "⭐ and a caller cannot turn its spans off");
+    agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_RECORD);
+    _t_span_req(ring, off, _t_crew_body(), &f);
+    var cr = _t_one(load64(&f), "POST /api/v1/crews");
+    assert_eq(str_contains_cstr(cr, "\"parentSpanId\":\"00f067aa0ba902b7\""), 1,
+      "⭐ recorded, it joins the caller's trace");
+    assert_eq(str_contains_cstr(cr, "\"flags\":769}"), 1, "⭐ sampled whatever the caller said");
+    agnosai_telemetry_set_inbound(AGNOSAI_INBOUND_HONOUR);
+    _t_span_req(ring, off, _t_crew_body(), &f);
+    assert_eq(vec_len(load64(&f)), 0, "honoured, an unsampled caller gets none");
+
+    agnosai_telemetry_shutdown(g);
+    # With telemetry off no request is a span, and its crew's calls still get the caller's trace.
+    var sc: i64[1];
+    assert_eq(agnosai_route_span_open_a(default_alloc(), AGN_ROUTE_CREATE_CREW, AGNOSAI_METHOD_POST, str_from("/x"),
+        str_from("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), 0, &sc), 0, "off, no span opens");
+    assert_eq(agnosai_otlp_span_context_span_id(load64(&sc)), 0x00f067aa0ba902b7,
+      "⭐ and the caller's context is the work's");
     return 0;
 }
 
@@ -1427,6 +1696,9 @@ fn _t_shutdown_flag_wired(): i64 {
 # anything after it inherits a changed signal mask. Ordering it last keeps that
 # contained rather than letting it leak into unrelated assertions.
 fn _t_shutdown_signal_sets_flag(): i64 {
+    # What `main` does before it makes any thread (2.6.2): each thread after it blocks both too.
+    assert_eq(agnosai_serve_block_signals(), 1, "SIGINT and SIGTERM are blocked first of all");
+    assert_eq(agnosai_serve_block_signals(), 1, "and blocking them twice is no different");
     assert(agnosai_serve_install_signals() == 1, "signal handlers install");
     assert(agnosai_serve_stop_requested() == 0, "installing does not itself request a stop");
 
@@ -2113,6 +2385,8 @@ fn main(): i64 {
     _t_rate_limit_handler_keys_per_client();
     _t_handler_end_to_end();
     _t_traceparent_header();
+    _t_server_spans();
+    _t_traced_growth();
     _t_mount();
     _t_parse_port();
     _t_shutdown_flag_wired();

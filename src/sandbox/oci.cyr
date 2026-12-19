@@ -64,6 +64,9 @@
 # "fix" it back out.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 # Field offsets for the OCI sandbox config.
 enum AgnosaiOciConfigOff {
     AGN_OCI_RUNTIME = 0;
@@ -379,6 +382,19 @@ fn agnosai_oci_result_timed_out(r): i64 { return load64(r + AGN_OCIR_TIMED_OUT);
 #
 # Returns 0 with `out_err` set when the runtime cannot be spawned.
 fn agnosai_oci_execute(config, entrypoint_args, input: Str, out_err): i64 {
+    return agnosai_oci_execute_in(config, entrypoint_args, input, out_err, 0);
+}
+
+# `agnosai_oci_execute` as a `sandbox oci` span under `sc`, or with none for 0 (2.6.2).
+fn agnosai_oci_execute_in(config, entrypoint_args, input: Str, out_err, sc): i64 {
+    var o = _agnosai_sandbox_span_open_a(default_alloc(), _AGNOSAI_SANDBOX_OCI_S, sc);
+    var r = _agnosai_oci_execute(config, entrypoint_args, input, out_err, agnosai_span_open_ctx(o, sc));
+    if (r == 0) { _agnosai_sandbox_span_close(o, 0, 0, 0); }
+    else { _agnosai_sandbox_span_close(o, 1, agnosai_oci_result_exit_code(r), agnosai_oci_result_timed_out(r)); }
+    return r;
+}
+
+fn _agnosai_oci_execute(config, entrypoint_args, input: Str, out_err, sc): i64 {
     var argv = agnosai_oci_build_argv(config, entrypoint_args);
     var runtime = load64(config + AGN_OCI_RUNTIME);
 
@@ -391,7 +407,7 @@ fn agnosai_oci_execute(config, entrypoint_args, input: Str, out_err): i64 {
     store64(raw + vec_len(argv) * 8, 0);
 
     var dm = str_cat(str_from("launching OCI container: "), load64(config + AGN_OCI_IMAGE));
-    sakshi_debug(str_data(dm), str_len(dm));
+    agnosai_log("agnosai::sandbox::oci", sc, SK_DEBUG, str_data(dm), str_len(dm));
 
     # `timeout_secs` is the oracle's unit; the primitive takes milliseconds.
     var sp = agnosai_spawn_capture_input(str_cstr(runtime), raw, _read_environ_envp(), input,
@@ -408,18 +424,18 @@ fn agnosai_oci_execute(config, entrypoint_args, input: Str, out_err): i64 {
     # escalates this to an error — see the note there.
     if (agnosai_spawn_stdin_write_failed(sp) == 1) {
         var im = str_from("failed to write to container stdin");
-        sakshi_warn(str_data(im), str_len(im));
+        agnosai_log("agnosai::sandbox::oci", sc, SK_WARN, str_data(im), str_len(im));
     }
 
     if (agnosai_spawn_timed_out(sp) == 1) {
         var wm = str_cat(str_from("OCI container timed out, killing: "),
           load64(config + AGN_OCI_IMAGE));
-        sakshi_warn(str_data(wm), str_len(wm));
+        agnosai_log("agnosai::sandbox::oci", sc, SK_WARN, str_data(wm), str_len(wm));
         # Blanked for the same reason `process` blanks it — `oci.rs:180-186`.
         return agnosai_oci_result_new(str_from(""), str_from(""), 0 - 1, 1);
     }
 
-    _agnosai_process_log_exit("OCI container finished", 22, agnosai_spawn_exit_code(sp));
+    _agnosai_process_log_exit("OCI container finished", 22, agnosai_spawn_exit_code(sp), sc);
     return agnosai_oci_result_new(agnosai_spawn_stdout(sp), agnosai_spawn_stderr(sp),
       agnosai_spawn_exit_code(sp), 0);
 }

@@ -72,6 +72,9 @@
 # answer goes through the serve layer's auth, limits, metrics and arena.
 # =========================================================================
 
+# One log event, with this module's target and its span (ADR 042).
+include "src/log.cyr"
+
 include "src/http_headers.cyr"
 
 # The MCP protocol revision the oracle advertises (`mcp.rs:69`). A literal
@@ -333,14 +336,12 @@ fn _agnosai_mcp_tools_list(a, id, state, m): i64 {
 # convention — a protocol-level fault versus a tool-level one — and it is the
 # thing most likely to be flattened by mistake.
 #
-# `tp` is the request's `traceparent`, or 0 (ADR 023). Parsed in the request
-# arena, and only with telemetry on: the tool span is its child, and this is
-# the only `execute_tool` producer until F1's tool loop.
+# `sc` is the context of the request's span, or 0 (2.6.2): the tool span is its child.
 #
 # **2026-07-28 makes the unknown tool a protocol error too** (`m` 1): `-32602`, as its tools page has
 # it, where the earlier revision's oracle answered a success with `isError`. A tool that ran and
 # failed is `isError` in both.
-fn _agnosai_mcp_tools_call(a, id, params, state, tp: Str, m): i64 {
+fn _agnosai_mcp_tools_call(a, id, params, state, sc, m): i64 {
     var name_v = 0;
     if (params != 0) { name_v = bayan_json_v_obj_get_by_cstr(params, "name"); }
     if (name_v == 0 || bayan_json_v_is_str(name_v) == 0) {
@@ -375,12 +376,8 @@ fn _agnosai_mcp_tools_call(a, id, params, state, tp: Str, m): i64 {
         }
     }
 
-    var parent = 0;
-    if (tp != 0 && agnosai_telemetry_exporter() != 0) {
-        parent = agnosai_otlp_span_context_parse_a(a, tp);
-    }
     var started_ns = clock_now_ns();
-    var out = agnosai_tool_execute_in(tool, input, parent);
+    var out = agnosai_tool_execute_in(tool, input, sc);
     var took_ms = (clock_now_ns() - started_ns) / AGNOSAI_NS_PER_MS;
     # ⚠ **A tool may answer no output at all** — the vtable contract allows 0, and
     # `agnosai_tool_execute_in` null-checks for it and records `error.type` `no_output`. Until
@@ -388,11 +385,11 @@ fn _agnosai_mcp_tools_call(a, id, params, state, tp: Str, m): i64 {
     # (roadmap B15). No builtin answers 0, so it was latent; a registered tool could. It is
     # a tool-level failure, `isError: true` with the oracle's fallback text.
     if (out == 0) {
-        _agnosai_mcp_log_call(name, 0, took_ms);
+        _agnosai_mcp_log_call(name, 0, took_ms, sc);
         return _agnosai_mcp_success(a, id,
           _agnosai_mcp_finish(a, m, _agnosai_mcp_content(a, str_from_a(a, "Unknown error"), 1), 0 - 1));
     }
-    _agnosai_mcp_log_call(name, agnosai_tool_output_success(out), took_ms);
+    _agnosai_mcp_log_call(name, agnosai_tool_output_success(out), took_ms, sc);
 
     if (agnosai_tool_output_success(out) == 1) {
         return _agnosai_mcp_success(a, id, _agnosai_mcp_finish(a, m,
@@ -633,13 +630,13 @@ fn _agnosai_mcp_result_text(a, result): Str {
     return bayan_json_v_build_a(a, result);
 }
 
-fn _agnosai_mcp_log_call(name: Str, success, duration_ms): i64 {
+fn _agnosai_mcp_log_call(name: Str, success, duration_ms, sc): i64 {
     if (sakshi_get_level() < SK_INFO) { return 0; }
     var f[AGNOSAI_LOG_FIELDS_BYTES];
     var n = agnosai_log_fields_start(&f, name);
     n = agnosai_log_field_bool(&f, n, "success", success);
     n = agnosai_log_field_int(&f, n, "duration_ms", duration_ms);
-    sakshi_log_kv(SK_INFO, "MCP tool call", 13, "tool", 4, &f, n);
+    agnosai_log_kv("agnosai::server::routes::mcp", sc, SK_INFO, "MCP tool call", 13, "tool", 4, &f, n);
     return 0;
 }
 
@@ -788,7 +785,8 @@ fn _agnosai_mcp_forbidden_a(a, origin): i64 {
     if (sakshi_get_level() >= SK_WARN) {
         var shown = origin;
         if (agnosai_http_header_value_ok(origin) == 0) { shown = "(not printable)"; }
-        sakshi_log_kv(SK_WARN, "MCP request refused: Origin not allowed", 39, "origin", 6, shown, strlen(shown));
+        agnosai_log_kv("agnosai::server::routes::mcp", 0, SK_WARN, "MCP request refused: Origin not allowed", 39,
+          "origin", 6, shown, strlen(shown));
     }
     var e = bayan_json_v_obj_new_a(a);
     bayan_json_v_obj_set_a(a, e, AGN_JK_CODE, bayan_json_v_int_new_a(a, AGNOSAI_MCP_FORBIDDEN));
@@ -809,6 +807,14 @@ fn _agnosai_mcp_forbidden_a(a, origin): i64 {
 #
 # **Its `Origin` is checked first, in either era (2.6.1)**: see the section above.
 fn agnosai_route_mcp_h_a(a, state, body: Str, tp: Str, hdrs): i64 {
+    return agnosai_route_mcp_in_a(a, state, body, agnosai_telemetry_inbound_a(a, tp,
+        agnosai_http_header_joined_a(a, hdrs, "tracestate"), 0), hdrs);
+}
+
+# `agnosai_route_mcp_h_a` in the span whose context is `sc`, or in none for 0 (2.6.2). That span gets
+# the method as `mcp.method.name`, the MCP conventions' key, for a method this endpoint has: the
+# Rust line's `mcp_handler` span carried it.
+fn agnosai_route_mcp_in_a(a, state, body: Str, sc, hdrs): i64 {
     # The request's `Origin`, before anything of it is read (2.6.1).
     var og_lines: i64[1];
     store64(&og_lines, 0);
@@ -832,7 +838,7 @@ fn agnosai_route_mcp_h_a(a, state, body: Str, tp: Str, hdrs): i64 {
             return _agnosai_mcp_refuse(a, HTTP_BAD_REQUEST, _agnosai_mcp_id_of(a, v), AGNOSAI_MCP_HEADER_MISMATCH,
               str_from_a(a, "missing required header: MCP-Protocol-Version"));
         }
-        return _agnosai_mcp_legacy(a, state, v, tp);
+        return _agnosai_mcp_legacy(a, state, v, sc);
     }
     if (streq(hv, AGNOSAI_MCP_MODERN_VERSION) == 0 && streq(hv, AGNOSAI_MCP_PROTOCOL_VERSION) == 0) {
         return _agnosai_mcp_unsupported(a, _agnosai_mcp_id_of(a, v), hv);
@@ -841,12 +847,12 @@ fn agnosai_route_mcp_h_a(a, state, body: Str, tp: Str, hdrs): i64 {
         return _agnosai_mcp_refuse(a, HTTP_BAD_REQUEST, _agnosai_mcp_id_of(a, v), AGNOSAI_MCP_HEADER_MISMATCH,
           _agnosai_mcp_mismatch_a(a, "MCP-Protocol-Version", hv, _agnosai_mcp_cstr_a(a, bv)));
     }
-    if (streq(hv, AGNOSAI_MCP_MODERN_VERSION) == 0) { return _agnosai_mcp_legacy(a, state, v, tp); }
-    return _agnosai_mcp_modern(a, state, v, bv, tp, hdrs, load64(&hv_lines));
+    if (streq(hv, AGNOSAI_MCP_MODERN_VERSION) == 0) { return _agnosai_mcp_legacy(a, state, v, sc); }
+    return _agnosai_mcp_modern(a, state, v, bv, sc, hdrs, load64(&hv_lines));
 }
 
 # The earlier revision's answer, the oracle's: every arm HTTP 200, and an absent `id` echoed as null.
-fn _agnosai_mcp_legacy(a, state, v, tp: Str): i64 {
+fn _agnosai_mcp_legacy(a, state, v, sc): i64 {
     if (v == 0 || bayan_json_v_is_obj(v) == 0) {
         return agnosai_route_error_a(a, HTTP_BAD_REQUEST, str_from_a(a, "malformed JSON body"));
     }
@@ -869,7 +875,8 @@ fn _agnosai_mcp_legacy(a, state, v, tp: Str): i64 {
     var id = bayan_json_v_obj_get_by_cstr(v, "id");
     if (id == 0) { id = bayan_json_v_null_a(a); }
 
-    var r = _agnosai_mcp_dispatch(a, state, v, method, id, tp, 0);
+    var r = _agnosai_mcp_dispatch(a, state, v, method, id, sc, 0);
+    if (r != 0) { agnosai_span_set_str(agnosai_otlp_span_context_span(sc), AGNOSAI_MCP_METHOD_NAME, method); }
     if (r == 0) {
         _agnosai_mcp_unknown(method);
         r = _agnosai_mcp_error(a, id, AGNOSAI_MCP_METHOD_NOT_FOUND, str_from_a(a, "Method not found"));
@@ -877,9 +884,13 @@ fn _agnosai_mcp_legacy(a, state, v, tp: Str): i64 {
     return agnosai_route_json_a(a, HTTP_OK, r);
 }
 
+# The attribute an MCP request's span carries its method in, for a method this endpoint has: the
+# method is the client's text, and an attribute a backend groups by must not be whatever was sent.
+var AGNOSAI_MCP_METHOD_NAME = "mcp.method.name";
+
 # The method's answer, in either era (`m` 1 for 2026-07-28), or 0 for a method this endpoint does
 # not have. `server/discover` is the newer revision's; `initialize` the earlier's.
-fn _agnosai_mcp_dispatch(a, state, v, method: Str, id, tp: Str, m): i64 {
+fn _agnosai_mcp_dispatch(a, state, v, method: Str, id, sc, m): i64 {
     var params = bayan_json_v_obj_get_by_cstr(v, "params");
     if (m == 0 && str_eq_cstr(method, "initialize") == 1) { return _agnosai_mcp_initialize(a, id); }
     if (m == 1 && str_eq_cstr(method, "server/discover") == 1) { return _agnosai_mcp_discover(a, id); }
@@ -887,7 +898,7 @@ fn _agnosai_mcp_dispatch(a, state, v, method: Str, id, tp: Str, m): i64 {
         if (m == 1 && _agnosai_mcp_cursor_bad(params) == 1) { return _agnosai_mcp_bad_cursor(a, id); }
         return _agnosai_mcp_tools_list(a, id, state, m);
     }
-    if (str_eq_cstr(method, "tools/call") == 1) { return _agnosai_mcp_tools_call(a, id, params, state, tp, m); }
+    if (str_eq_cstr(method, "tools/call") == 1) { return _agnosai_mcp_tools_call(a, id, params, state, sc, m); }
     # Beyond the oracle's three — see ADR 015 and ADR 016.
     if (str_eq_cstr(method, "prompts/list") == 1) {
         if (m == 1 && _agnosai_mcp_cursor_bad(params) == 1) { return _agnosai_mcp_bad_cursor(a, id); }
@@ -909,7 +920,7 @@ fn _agnosai_mcp_dispatch(a, state, v, method: Str, id, tp: Str, m): i64 {
 # A 2026-07-28 request admitted by its version, checked as that revision asks, then answered. The
 # order is bote's: what the body must carry, then each header against it. `hv_lines` is how many
 # lines named `MCP-Protocol-Version`, counted when its value was read.
-fn _agnosai_mcp_modern(a, state, v, bv: Str, tp: Str, hdrs, hv_lines): i64 {
+fn _agnosai_mcp_modern(a, state, v, bv: Str, sc, hdrs, hv_lines): i64 {
     var null_id = bayan_json_v_null_a(a);
     if (v == 0) {
         return _agnosai_mcp_refuse(a, HTTP_BAD_REQUEST, null_id, AGNOSAI_MCP_PARSE_ERROR, str_from_a(a, "Parse error"));
@@ -987,7 +998,8 @@ fn _agnosai_mcp_modern(a, state, v, bv: Str, tp: Str, hdrs, hv_lines): i64 {
         return _agnosai_mcp_refuse(a, HTTP_NOT_FOUND, rid, AGNOSAI_MCP_METHOD_NOT_FOUND,
           str_from_a(a, "method not found: initialize"));
     }
-    var r = _agnosai_mcp_dispatch(a, state, v, method, rid, tp, 1);
+    var r = _agnosai_mcp_dispatch(a, state, v, method, rid, sc, 1);
+    if (r != 0) { agnosai_span_set_str(agnosai_otlp_span_context_span(sc), AGNOSAI_MCP_METHOD_NAME, method); }
     if (r == 0) {
         _agnosai_mcp_unknown(method);
         return _agnosai_mcp_refuse(a, HTTP_NOT_FOUND, rid, AGNOSAI_MCP_METHOD_NOT_FOUND,
@@ -1161,7 +1173,7 @@ fn _agnosai_mcp_refused(code, message: Str): i64 {
     var f[AGNOSAI_LOG_FIELDS_BYTES];
     var n = agnosai_log_fields_start(&f, message);
     n = agnosai_log_field_int(&f, n, "code", code);
-    sakshi_log_kv(SK_DEBUG, "MCP request refused", 19, "reason", 6, &f, n);
+    agnosai_log_kv("agnosai::server::routes::mcp", 0, SK_DEBUG, "MCP request refused", 19, "reason", 6, &f, n);
     return 0;
 }
 
@@ -1181,7 +1193,7 @@ fn agnosai_route_mcp(state, body: Str): i64 {
 
 fn _agnosai_mcp_unknown(method: Str): i64 {
     if (sakshi_get_level() < SK_WARN) { return 0; }
-    sakshi_log_kv(SK_WARN, "MCP unknown method", 18, "method", 6,
-      str_data(method), str_len(method));
+    agnosai_log_kv("agnosai::server::routes::mcp", 0, SK_WARN, "MCP unknown method", 18, "method", 6, str_data(method),
+      str_len(method));
     return 0;
 }

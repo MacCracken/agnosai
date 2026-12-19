@@ -1,0 +1,214 @@
+# =========================================================================
+# telemetry/opspan — a span with a name, a kind and a short list of attributes.
+#
+# No oracle module. The Rust line's `#[tracing::instrument]` sites each made a
+# span from the function's name and its `fields(..)`, which is this shape.
+#
+# A GenAI span (`telemetry/genai.cyr`) has a fixed vocabulary, read and written
+# by key, as its attributes are filled in while the operation runs. Everything
+# else agnosai records is a name, a kind and a handful of attributes known at
+# one site: a request answered, a sandbox run, a pick of an agent. ADR 024 put
+# the first of those, the HTTP server span, in the GenAI record and said a
+# third kind would be the point to split it. This is that split (2.6.2, ADR 042).
+#
+# **The first word tells the records apart.** It is the operation in a GenAI
+# span and `AGNOSAI_SPAN_OP_PLAIN` here, so the encoder asks one question of a
+# span and both records go through the one exporter.
+#
+# **Nothing is copied.** The record keeps the pointers it is handed, so a span
+# lives where its strings do, in the request's or the crew's arena. The
+# exporter encodes a span as it is recorded and keeps none of it.
+# =========================================================================
+
+# OTel `SpanKind`. INTERNAL is 1 and CLIENT is 3 — the numbers are the wire
+# values, not an ordering.
+enum AgnosaiOtlpSpanKind {
+    AGNOSAI_OTLP_KIND_UNSPECIFIED = 0;
+    AGNOSAI_OTLP_KIND_INTERNAL = 1;
+    AGNOSAI_OTLP_KIND_SERVER = 2;
+    AGNOSAI_OTLP_KIND_CLIENT = 3;
+    AGNOSAI_OTLP_KIND_PRODUCER = 4;
+    AGNOSAI_OTLP_KIND_CONSUMER = 5;
+}
+
+# What an attribute's value is.
+enum AgnosaiSpanAttrType {
+    AGNOSAI_ATTR_STR = 1;
+    AGNOSAI_ATTR_INT = 2;
+    # An f64 bit pattern.
+    AGNOSAI_ATTR_F64 = 3;
+}
+
+# The first word of every span this module makes. Compared as a pointer, and never sent.
+var AGNOSAI_SPAN_OP_PLAIN = "agnosai.plain";
+
+# How many attributes a span holds. One past it is dropped, as no site sets that many.
+const AGNOSAI_OPSPAN_ATTRS_MAX = 8;
+
+# Span heap layout: a 40-byte head, then `AGNOSAI_OPSPAN_ATTRS_MAX` records of 24 bytes.
+enum AgnosaiOpSpanOff {
+    AGN_OPS_TAG = 0;
+    AGN_OPS_KIND = 8;
+    AGN_OPS_NAME = 16;
+    # What the name is followed by, or 0: `GET` and `/api/v1/crews/{id}`.
+    AGN_OPS_SUBJECT = 24;
+    AGN_OPS_COUNT = 32;
+    AGN_OPS_ATTRS = 40;
+    AGN_OPS_SIZE = 232;
+}
+
+# One attribute: its key (a cstr), its type and its value.
+enum AgnosaiOpSpanAttrOff {
+    AGN_OPA_KEY = 0;
+    AGN_OPA_TYPE = 8;
+    AGN_OPA_VALUE = 16;
+    AGN_OPA_SIZE = 24;
+}
+
+# A span of `kind` named `<name> <subject>`, or `<name>` alone when `subject` is 0 or empty, in `a`.
+# 0 when `a` is exhausted or `name` is 0.
+fn agnosai_span_new_a(a, kind, name: Str, subject: Str): i64 {
+    if (name == 0) { return 0; }
+    var s = alloc_via(a, AGN_OPS_SIZE);
+    if (s == 0) { return 0; }
+    store64(s + AGN_OPS_TAG, AGNOSAI_SPAN_OP_PLAIN);
+    store64(s + AGN_OPS_KIND, kind);
+    store64(s + AGN_OPS_NAME, name);
+    store64(s + AGN_OPS_SUBJECT, subject);
+    store64(s + AGN_OPS_COUNT, 0);
+    return s;
+}
+
+# 1 when `span` is one of this module's, 0 for a GenAI span and for none.
+fn agnosai_span_is_plain(span): i64 {
+    if (span == 0) { return 0; }
+    if (load64(span) == AGNOSAI_SPAN_OP_PLAIN) { return 1; }
+    return 0;
+}
+
+# The record of the attribute `key`, or 0.
+fn _agnosai_span_attr_at(span, key): i64 {
+    if (agnosai_span_is_plain(span) == 0) { return 0; }
+    for (var i = 0; i < load64(span + AGN_OPS_COUNT); i = i + 1) {
+        var r = span + AGN_OPS_ATTRS + i * AGN_OPA_SIZE;
+        if (streq(load64(r + AGN_OPA_KEY), key) == 1) { return r; }
+    }
+    return 0;
+}
+
+# Set attribute `key`, replacing a value it has. 1 when it is on the span.
+fn _agnosai_span_set(span, key, type, value): i64 {
+    if (agnosai_span_is_plain(span) == 0) { return 0; }
+    var r = _agnosai_span_attr_at(span, key);
+    if (r == 0) {
+        var n = load64(span + AGN_OPS_COUNT);
+        if (n >= AGNOSAI_OPSPAN_ATTRS_MAX) { return 0; }
+        r = span + AGN_OPS_ATTRS + n * AGN_OPA_SIZE;
+        store64(r + AGN_OPA_KEY, key);
+        store64(span + AGN_OPS_COUNT, n + 1);
+    }
+    store64(r + AGN_OPA_TYPE, type);
+    store64(r + AGN_OPA_VALUE, value);
+    return 1;
+}
+
+# Set a string attribute. Nothing for span 0 or a GenAI span, and nothing for a value that is 0 or
+# empty, as an absent attribute is left out rather than sent empty (ADR 023).
+fn agnosai_span_set_str(span, key, value: Str): i64 {
+    if (value == 0) { return 0; }
+    if (str_len(value) == 0) { return 0; }
+    return _agnosai_span_set(span, key, AGNOSAI_ATTR_STR, value);
+}
+
+# Set an integer attribute. Nothing for span 0 or a GenAI span.
+fn agnosai_span_set_int(span, key, value): i64 {
+    return _agnosai_span_set(span, key, AGNOSAI_ATTR_INT, value);
+}
+
+# Set an f64 attribute, `bits` its bit pattern. Nothing for span 0 or a GenAI span.
+fn agnosai_span_set_f64(span, key, bits): i64 {
+    return _agnosai_span_set(span, key, AGNOSAI_ATTR_F64, bits);
+}
+
+# The string attribute `key`, or 0 when the span has none of that name and type.
+fn agnosai_span_attr_str(span, key): i64 {
+    var r = _agnosai_span_attr_at(span, key);
+    if (r == 0) { return 0; }
+    if (load64(r + AGN_OPA_TYPE) != AGNOSAI_ATTR_STR) { return 0; }
+    return load64(r + AGN_OPA_VALUE);
+}
+
+# The integer attribute `key`, or -1 when the span has none of that name and type.
+fn agnosai_span_attr_int(span, key): i64 {
+    var r = _agnosai_span_attr_at(span, key);
+    if (r == 0) { return 0 - 1; }
+    if (load64(r + AGN_OPA_TYPE) != AGNOSAI_ATTR_INT) { return 0 - 1; }
+    return load64(r + AGN_OPA_VALUE);
+}
+
+# --- an HTTP server span (2.1.7, ADR 024) ---------------------------------
+
+# The HTTP semantic-convention attribute keys an HTTP server span carries.
+var AGNOSAI_HTTP_REQUEST_METHOD = "http.request.method";
+var AGNOSAI_HTTP_ROUTE = "http.route";
+var AGNOSAI_HTTP_RESPONSE_STATUS = "http.response.status_code";
+var AGNOSAI_URL_PATH = "url.path";
+var AGNOSAI_URL_SCHEME = "url.scheme";
+
+# An HTTP server span, in `a`: one request this process answered — SERVER, named
+# `<method> <route>` (`GET /api/v1/crews/{id}`) as the HTTP semantic conventions name one
+# (2.1.7, ADR 024). `route` is the matched route's PATTERN, low-cardinality; `path` is the
+# path as the request sent it, and `scheme` `http` or `https`. `status` is the status
+# answered, or -1 when it is not known yet: `agnosai_http_span_set_status` sets it then.
+#
+# agnosai's server records one for each request a route answers (2.6.2, ADR 042). A product tier
+# that embeds agnosai and mints a crew's parent span id records its own here, so the crew's
+# `invoke_workflow` span has a parent the backend can find.
+#
+# Answers 0 when `a` is exhausted or `method` is 0; `agnosai_telemetry_record_span_in` takes
+# 0 and records nothing.
+fn agnosai_http_server_span_a(a, method: Str, route: Str, path: Str, scheme: Str, status): i64 {
+    var s = agnosai_span_new_a(a, AGNOSAI_OTLP_KIND_SERVER, method, route);
+    if (s == 0) { return 0; }
+    agnosai_span_set_str(s, AGNOSAI_HTTP_REQUEST_METHOD, method);
+    agnosai_span_set_str(s, AGNOSAI_HTTP_ROUTE, route);
+    if (status >= 0) { agnosai_span_set_int(s, AGNOSAI_HTTP_RESPONSE_STATUS, status); }
+    agnosai_span_set_str(s, AGNOSAI_URL_PATH, path);
+    agnosai_span_set_str(s, AGNOSAI_URL_SCHEME, scheme);
+    return s;
+}
+
+# Set the status an HTTP server span's request was answered with. Nothing for any other span.
+fn agnosai_http_span_set_status(span, status): i64 {
+    if (agnosai_span_is_http_server(span) == 0) { return 0; }
+    return agnosai_span_set_int(span, AGNOSAI_HTTP_RESPONSE_STATUS, status);
+}
+
+# 1 when `span` is an HTTP server span (`agnosai_http_server_span_a`), 0 for any other and for none.
+fn agnosai_span_is_http_server(span): i64 {
+    if (agnosai_span_is_plain(span) == 0) { return 0; }
+    if (load64(span + AGN_OPS_KIND) == AGNOSAI_OTLP_KIND_SERVER) { return 1; }
+    return 0;
+}
+
+# An HTTP server span's request method, route, path and scheme (Strs, or 0), and status
+# (-1 when unset). 0 / -1 on any other span, and on no span at all.
+fn agnosai_http_span_method(span): i64 {
+    return agnosai_span_attr_str(span, AGNOSAI_HTTP_REQUEST_METHOD);
+}
+# The matched route's pattern.
+fn agnosai_http_span_route(span): i64 {
+    return agnosai_span_attr_str(span, AGNOSAI_HTTP_ROUTE);
+}
+# The path as the request sent it.
+fn agnosai_http_span_path(span): i64 {
+    return agnosai_span_attr_str(span, AGNOSAI_URL_PATH);
+}
+# The URL scheme, `http` or `https`.
+fn agnosai_http_span_scheme(span): i64 {
+    return agnosai_span_attr_str(span, AGNOSAI_URL_SCHEME);
+}
+# The status answered, or -1.
+fn agnosai_http_span_status(span): i64 {
+    return agnosai_span_attr_int(span, AGNOSAI_HTTP_RESPONSE_STATUS);
+}

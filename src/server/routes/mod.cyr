@@ -33,6 +33,9 @@
 # bound the way `server_auth.tcyr::_t_jwt_preauth_allocation_is_bounded` does.
 # =========================================================================
 
+# A stream's answer ends its request's span (2.6.2).
+include "src/telemetry/mod.cyr"
+
 # The agnosai version `/ready` reports — the oracle's `env!("CARGO_PKG_VERSION")`.
 #
 # **Must track the root `VERSION` file**, which is the source of truth and which
@@ -57,7 +60,7 @@
 # **Do not take this from `rust-old/Cargo.toml`**, which is 1.1.0 and frozen. The
 # oracle's `env!("CARGO_PKG_VERSION")` means "this package's version", and for the
 # port that is the root VERSION file.
-var AGNOSAI_VERSION = "2.6.1";
+var AGNOSAI_VERSION = "2.6.2";
 
 # --- Status codes sandhi does not define -----------------------------------
 #
@@ -148,7 +151,8 @@ enum AgnosaiRouteRespOff {
     AGN_RR_IS_TEXT = 16;
     AGN_RR_HEADERS = 24;   # extra header lines, CRLF-terminated, or 0 (2.1.7)
     AGN_RR_STREAM = 32;    # a stream the connection runs, `fn(job, cfd)`, the job its body, or 0 (2.6.0)
-    AGN_ROUTE_RESP_SIZE = 40;
+    AGN_RR_SPAN = 40;      # a stream's open span, which ends with it, or 0 (2.6.2)
+    AGN_ROUTE_RESP_SIZE = 48;
 }
 
 # A handler's answer: an HTTP status plus a JSON body.
@@ -162,6 +166,7 @@ fn agnosai_route_json_a(a, status, body): i64 {
     store64(r + AGN_RR_IS_TEXT, 0);
     store64(r + AGN_RR_HEADERS, 0);
     store64(r + AGN_RR_STREAM, 0);
+    store64(r + AGN_RR_SPAN, 0);
     return r;
 }
 
@@ -184,6 +189,7 @@ fn agnosai_route_text(status, body: Str): i64 {
     store64(r + AGN_RR_IS_TEXT, 1);
     store64(r + AGN_RR_HEADERS, 0);
     store64(r + AGN_RR_STREAM, 0);
+    store64(r + AGN_RR_SPAN, 0);
     return r;
 }
 
@@ -207,7 +213,27 @@ fn agnosai_route_is_stream(r): i64 {
 
 # Run the stream `r` is on `cfd`. Answers what the stream does.
 fn agnosai_route_stream_run(r, cfd): i64 {
-    return fncall2(load64(r + AGN_RR_STREAM), load64(r + AGN_RR_BODY), cfd);
+    var rc = fncall2(load64(r + AGN_RR_STREAM), load64(r + AGN_RR_BODY), cfd);
+    agnosai_route_span_close(load64(r + AGN_RR_SPAN), agnosai_route_status(r));
+    return rc;
+}
+
+# End a request's server span `o`, or nothing for 0, with the `status` it was answered (2.6.2). The
+# HTTP conventions say a 5xx is the server's error, its `error.type` the status, and leave every
+# other status unset: a 404 is an answer.
+fn agnosai_route_span_close(o, status): i64 {
+    if (o == 0) { return 0; }
+    agnosai_http_span_set_status(agnosai_span_open_record(o), status);
+    if (status < 500) { return agnosai_span_close(o, AGNOSAI_OTLP_STATUS_UNSET); }
+    var digits[24];
+    store8(&digits + _agnosai_log_digits(&digits, status), 0);
+    return agnosai_span_close_error(o, &digits);
+}
+
+# Give stream `r` the open span that ends with it. Answers `r`.
+fn agnosai_route_with_span(r, o): i64 {
+    store64(r + AGN_RR_SPAN, o);
+    return r;
 }
 
 # The HTTP status this response carries.
