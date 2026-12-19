@@ -50,15 +50,15 @@
 # `patra_init` calls `sakshi_set_level(SK_WARN)`, which will stomp the
 # application's log level.)
 #
-# ## Three places the stdlib does not reach, and what is built instead
+# ## Three places the stdlib does not reach far enough, and what is built instead
 #
-#   * **No recursive mkdir.** The whole stdlib offers `sys_mkdir` and
-#     `sys_mkdirat` and nothing else; `lib/io.cyr`'s portable `x*` set has no
-#     entry for it. `_agnosai_mkdir_p` reproduces std's algorithm, including its
-#     try-the-whole-path-first fast path — see the note there, the naive
-#     component walk cost more than the fsync it precedes. Measured behaviour it
-#     has to absorb: `sys_mkdir` on an existing directory returns **-17**
-#     (`-EEXIST`) and on a missing parent **-2** (`-ENOENT`).
+#   * **`xmkdir_p` does not say why.** `lib/io.cyr` has had it since cyrius 6.5.7, and it answers -1
+#     for every failure. A store that cannot be written says which path and what was wrong with it,
+#     and a component that is a plain file is `-ENOTDIR`, which the tests hold. It also refuses an
+#     empty path and one past 1,023 bytes. So `_agnosai_mkdir_p` walks the path itself, over the
+#     stdlib's `xmkdir`, which does carry the errno and knows each target's arguments. It reproduces
+#     std's algorithm, including its try-the-whole-path-first fast path: see the note there, the naive
+#     component walk cost more than the fsync it precedes.
 #   * **`file_read_all` cannot tell a directory from an empty file** — both
 #     return 0 — and it silently truncates at `maxlen` without saying so. The
 #     oracle distinguishes `Err(EISDIR)` from `Ok(vec![])`, so
@@ -69,8 +69,8 @@
 #     classified back to `-EISDIR` rather than passing through whichever
 #     syscall happened to fail first — the errno is what a caller matches on.
 #
-#     ⚠ **That classification happens BEFORE the open, and the placement is
-#     load-bearing.** This note used to read "Measured: opening a directory
+#     ⚠ **That classification happens BEFORE the size is asked for, and the placement
+#     is load-bearing.** This note used to read "Measured: opening a directory
 #     *succeeds*, the **seek** then fails `-EINVAL`" and the check sat after the
 #     seek on exactly that basis. The measurement was real but was taken on a
 #     **tmpfs** `/tmp`. It does not generalise: on **ext4, `lseek(SEEK_END)` on
@@ -203,27 +203,6 @@ fn _agnosai_io_detail(op, path: Str, errn): i64 {
     return str_builder_build(sb);
 }
 
-# One `mkdir`, portably.
-#
-# `sys_mkdir`'s second argument is the **mode** on Linux/macOS/Windows and the
-# **path length** on agnos, and the name is the same on both — so a bare
-# `sys_mkdir(path, 0x1FF)` compiles everywhere and silently means "pathlen 511"
-# on one target. `lib/io.cyr`'s `x*` set exists to absorb exactly this kind of
-# divergence (`xopen`, `xunlink`, `xstat`, `xlseek`, ...) and has no `xmkdir`, so
-# the branch is here. Filed upstream as
-# `2026-07-29-no-portable-xmkdir-in-io-cyr.md`; `lib/kavach.cyr` has the
-# unguarded form at eight sites.
-fn _agnosai_mkdir_one(cpath): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    var n = 0;
-    while (load8(cpath + n) != 0) { n = n + 1; }
-    return sys_mkdir(cpath, n);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return sys_mkdir(cpath, 0x1FF);
-    #endif
-}
-
 # Create a directory and every missing parent — the oracle's `create_dir_all`.
 #
 # Returns 0, or a negative errno. This follows std's algorithm rather than
@@ -245,7 +224,7 @@ fn _agnosai_mkdir_p(path: Str): i64 {
     var len = str_len(path);
     if (len == 0) { return 0; }
 
-    var rc = _agnosai_mkdir_one(str_data(path));
+    var rc = xmkdir(str_data(path), 0x1FF);
     if (rc == 0) { return 0; }
     if (rc == AGNOSAI_STATE_EEXIST) {
         if (is_dir(path) == 1) { return 0; }
@@ -274,7 +253,7 @@ fn _agnosai_mkdir_p(path: Str): i64 {
             if (at_end == 1 || load8(work + i - 1) != 47) {
                 var saved = load8(work + i);
                 store8(work + i, 0);
-                var prc = _agnosai_mkdir_one(work);
+                var prc = xmkdir(work, 0x1FF);
                 if (prc == AGNOSAI_STATE_EEXIST) {
                     prc = 0;
                     if (is_dir(str_from(work)) == 0) { prc = 0 - 20; }
@@ -299,11 +278,15 @@ fn _agnosai_mkdir_p(path: Str): i64 {
 # A zero-length file returns a valid non-zero pointer, so the caller can tell
 # "empty snapshot" from "no snapshot".
 fn _agnosai_read_file_exact(path: Str, out_len): i64 {
-    # ⚠ **The directory check is FIRST, before the open**, and the placement is
-    # the point rather than an ordering preference — `loader.cyr` says so, and
-    # names *this* function as the one that got it wrong.
+    # `str_cstr`, not `str_data` — a Str is not NUL-terminated at its length; see
+    # `_agnosai_read_file` in `src/read_file.cyr`.
+    var fd = file_open(str_cstr(path), 0, 0);
+    # Nothing there, which is every crew's first load: one call to the kernel and no more.
+    if (fd == AGNOSAI_STATE_ENOENT) { return fd; }
+
+    # ⚠ **A directory is turned away before anything asks its size**, and the placement is the point.
     #
-    # It used to sit after the seek, on the belief that a directory "opens fine
+    # The check used to sit after the seek, on the belief that a directory "opens fine
     # and then fails HERE, with -EINVAL from the seek". That is a **tmpfs**
     # behaviour, not a Linux one. On **ext4 `lseek(SEEK_END)` on a directory fd
     # SUCCEEDS and returns i64 MAX** (measured: 9223372036854775807), so `size`
@@ -313,13 +296,12 @@ fn _agnosai_read_file_exact(path: Str, out_len): i64 {
     #
     # It crashed **only on CI**, whose /tmp is ext4, while a dev box's /tmp is
     # tmpfs and takes the clean -EINVAL path. 300 local runs could not reproduce
-    # it. Hoisting the check makes EISDIR the answer on every filesystem, which
-    # is what std's `read` reports ("Is a directory (os error 21)").
-    if (is_dir(path) == 1) { return 0 - 21; }
-
-    # `str_cstr`, not `str_data` — a Str is not NUL-terminated at its length; see
-    # `_agnosai_read_file` in `src/read_file.cyr`.
-    var fd = file_open(str_cstr(path), 0, 0);
+    # it. EISDIR is the answer on every filesystem, which is what std's `read` reports
+    # ("Is a directory (os error 21)"), and on a target whose open refuses a directory too.
+    if (is_dir(path) == 1) {
+        if (fd >= 0) { file_close(fd); }
+        return 0 - 21;
+    }
     if (fd < 0) { return fd; }
 
     var size = xlseek(fd, 0, 2);

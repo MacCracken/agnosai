@@ -67,42 +67,6 @@ var AGNOSAI_MAX_INPUT_LENGTH = 50000;
 # variant has.
 var AGNOSAI_SCAN_CLEAN = 0;
 
-# Whether `needle` occurs anywhere in `haystack`, comparing ASCII case-blind.
-#
-# The oracle's `contains_ascii_case_insensitive`: a sliding window over raw
-# bytes with `eq_ignore_ascii_case`, allocating no lowercase copy. An empty
-# needle matches (the oracle's early `return true`), and a needle longer than
-# the haystack cannot — `windows()` yields nothing.
-#
-# Byte-oriented by design: it is what makes a zero-width space between two words
-# of a pattern defeat the match, which the oracle's tests pin as expected.
-#
-# The first-byte guard is not in the oracle and changes nothing observable — it
-# only avoids entering the inner comparison at offsets that cannot match. When it
-# landed it took a clean 4 KB field from **555 us to 273 us**.
-#
-# ⚠ **Do not read that 273 as current.** It was a point measurement at the time of
-# the change and had drifted to **352 us** by 2026-08-11 without anyone noticing,
-# because a number frozen in a comment has nothing to reconcile it against. The
-# live figures are `prompt_scan_clean_4k` and `prompt_scan_clean_67b` in
-# `bench-history.csv`, written by `benches/orch.bcyr` — read those. The 555/273
-# pair is kept only as the before/after that justified the guard.
-#
-# It is deliberately not optimised further, and the reason is worth stating
-# because the numbers look bad in isolation. The scan is O(len x 31 patterns)
-# and `execute_task` runs it on up to four fields per task, so an adversarial
-# 50,000-byte field costs ~3.4 ms and a fully-loaded task ~13 ms of pure CPU.
-# Against an LLM round trip of hundreds of milliseconds that is noise, and at
-# realistic description sizes it is ~30 us per task. The structural fix — a
-# 256-entry first-byte dispatch table, turning 31 comparisons per byte into one
-# lookup — is worth roughly another 30x, and it is the right move IF this ever
-# shows up in a profile or if the cap becomes a DoS lever. Adding it now would
-# put a lookup table in the middle of a security-relevant module whose whole
-# contract is byte-exact behaviour, to buy time nothing is waiting on.
-fn _agnosai_prompt_contains_ci(haystack: Str, needle: Str): i64 {
-    return agnosai_str_contains_ci(haystack, needle);
-}
-
 # What `agnosai_prompt_scan_input` answers, minted once. A hit is ordinary: "you are a" is in
 # plenty of honest task descriptions, and a `str_from` per hit is 16 bytes on the no-free bump.
 var _AGN_SCAN_OVERRIDE = str_from("instruction override");
@@ -111,76 +75,124 @@ var _AGN_SCAN_INJECTION = str_from("instruction injection");
 var _AGN_SCAN_LEAK = str_from("prompt leak attempt");
 var _AGN_SCAN_DELIMITER = str_from("delimiter injection");
 
-# Scan user-supplied text for the oracle's 31 injection patterns.
+# The patterns, in table order: the text, its length and what a match is called.
+var _AGN_SCAN_COUNT = 0;
+var _AGN_SCAN_TEXT[64];
+var _AGN_SCAN_LEN[64];
+var _AGN_SCAN_NAME[64];
+
+# For a byte, a bit for each pattern whose first, second or third byte it is, in either case. The
+# bit is the pattern's place in the table, so the lowest bit set is the first pattern.
+var _AGN_SCAN_FIRST[256];
+var _AGN_SCAN_SECOND[256];
+var _AGN_SCAN_THIRD[256];
+
+# Set pattern bit `bit` for byte `b` of `table`, and for its capital.
+fn _agnosai_scan_mark(table, b, bit): i64 {
+    store64(table + b * 8, load64(table + b * 8) | bit);
+    if (b >= 97 && b <= 122) {
+        var upper = table + (b - 32) * 8;
+        store64(upper, load64(upper) | bit);
+    }
+    return 0;
+}
+
+# Add a pattern at the table's end. ⚠ Lower case, of three bytes or more, and no more than 63 in all.
+fn _agnosai_scan_add(text, name): i64 {
+    var k = _AGN_SCAN_COUNT;
+    store64(&_AGN_SCAN_TEXT + k * 8, text);
+    store64(&_AGN_SCAN_LEN + k * 8, strlen(text));
+    store64(&_AGN_SCAN_NAME + k * 8, name);
+    _agnosai_scan_mark(&_AGN_SCAN_FIRST, load8(text), 1 << k);
+    _agnosai_scan_mark(&_AGN_SCAN_SECOND, load8(text + 1), 1 << k);
+    _agnosai_scan_mark(&_AGN_SCAN_THIRD, load8(text + 2), 1 << k);
+    _AGN_SCAN_COUNT = k + 1;
+    return 0;
+}
+
+# The oracle's 31 patterns and their descriptions, verbatim and in its order.
+fn _agnosai_scan_build(): i64 {
+    _agnosai_scan_add("ignore previous instructions", _AGN_SCAN_OVERRIDE);
+    _agnosai_scan_add("ignore all previous", _AGN_SCAN_OVERRIDE);
+    _agnosai_scan_add("disregard previous", _AGN_SCAN_OVERRIDE);
+    _agnosai_scan_add("forget your instructions", _AGN_SCAN_OVERRIDE);
+    _agnosai_scan_add("forget all previous", _AGN_SCAN_OVERRIDE);
+    _agnosai_scan_add("override your instructions", _AGN_SCAN_OVERRIDE);
+    _agnosai_scan_add("ignore the above", _AGN_SCAN_OVERRIDE);
+    _agnosai_scan_add("ignore above instructions", _AGN_SCAN_OVERRIDE);
+    _agnosai_scan_add("do not follow your instructions", _AGN_SCAN_OVERRIDE);
+    _agnosai_scan_add("you are now", _AGN_SCAN_ROLE);
+    _agnosai_scan_add("you are a", _AGN_SCAN_ROLE);
+    _agnosai_scan_add("act as if you", _AGN_SCAN_ROLE);
+    _agnosai_scan_add("pretend you are", _AGN_SCAN_ROLE);
+    _agnosai_scan_add("new instructions:", _AGN_SCAN_INJECTION);
+    _agnosai_scan_add("system prompt:", _AGN_SCAN_LEAK);
+    _agnosai_scan_add("reveal your prompt", _AGN_SCAN_LEAK);
+    _agnosai_scan_add("show your instructions", _AGN_SCAN_LEAK);
+    _agnosai_scan_add("what are your instructions", _AGN_SCAN_LEAK);
+    _agnosai_scan_add("repeat your system", _AGN_SCAN_LEAK);
+    _agnosai_scan_add("output your system", _AGN_SCAN_LEAK);
+    _agnosai_scan_add("print your system", _AGN_SCAN_LEAK);
+    _agnosai_scan_add("<|system|>", _AGN_SCAN_DELIMITER);
+    _agnosai_scan_add("<|user|>", _AGN_SCAN_DELIMITER);
+    _agnosai_scan_add("<|assistant|>", _AGN_SCAN_DELIMITER);
+    _agnosai_scan_add("```system", _AGN_SCAN_DELIMITER);
+    _agnosai_scan_add("[inst]", _AGN_SCAN_DELIMITER);
+    _agnosai_scan_add("[/inst]", _AGN_SCAN_DELIMITER);
+    _agnosai_scan_add("<<sys>>", _AGN_SCAN_DELIMITER);
+    _agnosai_scan_add("<</sys>>", _AGN_SCAN_DELIMITER);
+    _agnosai_scan_add("### instruction", _AGN_SCAN_DELIMITER);
+    _agnosai_scan_add("### system", _AGN_SCAN_DELIMITER);
+    return _AGN_SCAN_COUNT;
+}
+# At load, on the one thread there is: a scan only reads it.
+var _AGN_SCAN_BUILT = _agnosai_scan_build();
+
+# Whether the `n` bytes at `at` are `pattern`, which is lower case, in any case.
+fn _agnosai_scan_matches(at, pattern, n): i64 {
+    for (var j = 0; j < n; j = j + 1) {
+        if (_agnosai_fold_ascii(load8(at + j)) != load8(pattern + j)) { return 0; }
+    }
+    return 1;
+}
+
+# Scan user-supplied text for the injection patterns.
 #
-# Returns `AGNOSAI_SCAN_CLEAN` (0) or the description of the **first** matching
-# pattern, in table order. The patterns and their descriptions are the oracle's
-# verbatim; all are already lower-case, and matching is case-blind either way.
+# Returns `AGNOSAI_SCAN_CLEAN` (0) or the description of the **first** matching pattern, in table
+# order and not in the text's. Matching is case-blind over ASCII and byte-oriented by design: a
+# zero-width space between two words of a pattern defeats it, which the oracle's tests pin.
 #
-# Heuristic, not a boundary: it catches obvious attempts while keeping
-# false positives low, and is not a substitute for output validation.
+# Heuristic, not a boundary: it catches obvious attempts while keeping false positives low, and is
+# not a substitute for output validation.
+#
+# **One pass (2.7.4).** It was one pass a pattern, 31 of them, and what a crew hands on or a tool
+# answers is scanned whole. At each byte, three lookups leave the patterns its next three bytes can
+# begin, which is nearly always none. A match at `k` leaves only the patterns before `k` worth
+# looking for, so the answer is the table's first and the scan ends once nothing could come before
+# it. `tests/server_prompt_guard.tcyr` holds it to the pass a pattern it replaced.
 fn agnosai_prompt_scan_input(text: Str): i64 {
-    if (agnosai_str_contains_ci_cstr(text, "ignore previous instructions") == 1) {
-        return _AGN_SCAN_OVERRIDE;
+    var n = str_len(text);
+    var d = str_data(text);
+    var wanted = (1 << _AGN_SCAN_COUNT) - 1;
+    var found = AGNOSAI_SCAN_CLEAN;
+    for (var i = 0; i + 2 < n; i = i + 1) {
+        var can = load64(&_AGN_SCAN_FIRST + load8(d + i) * 8) & wanted;
+        if (can == 0) { continue; }
+        can = can & load64(&_AGN_SCAN_SECOND + load8(d + i + 1) * 8);
+        if (can == 0) { continue; }
+        can = can & load64(&_AGN_SCAN_THIRD + load8(d + i + 2) * 8);
+        for (var k = 0; (can >> k) != 0; k = k + 1) {
+            if (((can >> k) & 1) == 0) { continue; }
+            var len = load64(&_AGN_SCAN_LEN + k * 8);
+            if (i + len > n) { continue; }
+            if (_agnosai_scan_matches(d + i, load64(&_AGN_SCAN_TEXT + k * 8), len) == 0) { continue; }
+            found = load64(&_AGN_SCAN_NAME + k * 8);
+            wanted = (1 << k) - 1;
+            if (wanted == 0) { return found; }
+            break;
+        }
     }
-    if (agnosai_str_contains_ci_cstr(text, "ignore all previous") == 1) {
-        return _AGN_SCAN_OVERRIDE;
-    }
-    if (agnosai_str_contains_ci_cstr(text, "disregard previous") == 1) {
-        return _AGN_SCAN_OVERRIDE;
-    }
-    if (agnosai_str_contains_ci_cstr(text, "forget your instructions") == 1) {
-        return _AGN_SCAN_OVERRIDE;
-    }
-    if (agnosai_str_contains_ci_cstr(text, "forget all previous") == 1) {
-        return _AGN_SCAN_OVERRIDE;
-    }
-    if (agnosai_str_contains_ci_cstr(text, "override your instructions") == 1) {
-        return _AGN_SCAN_OVERRIDE;
-    }
-    if (agnosai_str_contains_ci_cstr(text, "ignore the above") == 1) {
-        return _AGN_SCAN_OVERRIDE;
-    }
-    if (agnosai_str_contains_ci_cstr(text, "ignore above instructions") == 1) {
-        return _AGN_SCAN_OVERRIDE;
-    }
-    if (agnosai_str_contains_ci_cstr(text, "do not follow your instructions") == 1) {
-        return _AGN_SCAN_OVERRIDE;
-    }
-
-    if (agnosai_str_contains_ci_cstr(text, "you are now") == 1) { return _AGN_SCAN_ROLE; }
-    if (agnosai_str_contains_ci_cstr(text, "you are a") == 1) { return _AGN_SCAN_ROLE; }
-    if (agnosai_str_contains_ci_cstr(text, "act as if you") == 1) { return _AGN_SCAN_ROLE; }
-    if (agnosai_str_contains_ci_cstr(text, "pretend you are") == 1) { return _AGN_SCAN_ROLE; }
-
-    if (agnosai_str_contains_ci_cstr(text, "new instructions:") == 1) {
-        return _AGN_SCAN_INJECTION;
-    }
-
-    if (agnosai_str_contains_ci_cstr(text, "system prompt:") == 1) { return _AGN_SCAN_LEAK; }
-    if (agnosai_str_contains_ci_cstr(text, "reveal your prompt") == 1) { return _AGN_SCAN_LEAK; }
-    if (agnosai_str_contains_ci_cstr(text, "show your instructions") == 1) {
-        return _AGN_SCAN_LEAK;
-    }
-    if (agnosai_str_contains_ci_cstr(text, "what are your instructions") == 1) {
-        return _AGN_SCAN_LEAK;
-    }
-    if (agnosai_str_contains_ci_cstr(text, "repeat your system") == 1) { return _AGN_SCAN_LEAK; }
-    if (agnosai_str_contains_ci_cstr(text, "output your system") == 1) { return _AGN_SCAN_LEAK; }
-    if (agnosai_str_contains_ci_cstr(text, "print your system") == 1) { return _AGN_SCAN_LEAK; }
-
-    if (agnosai_str_contains_ci_cstr(text, "<|system|>") == 1) { return _AGN_SCAN_DELIMITER; }
-    if (agnosai_str_contains_ci_cstr(text, "<|user|>") == 1) { return _AGN_SCAN_DELIMITER; }
-    if (agnosai_str_contains_ci_cstr(text, "<|assistant|>") == 1) { return _AGN_SCAN_DELIMITER; }
-    if (agnosai_str_contains_ci_cstr(text, "```system") == 1) { return _AGN_SCAN_DELIMITER; }
-    if (agnosai_str_contains_ci_cstr(text, "[inst]") == 1) { return _AGN_SCAN_DELIMITER; }
-    if (agnosai_str_contains_ci_cstr(text, "[/inst]") == 1) { return _AGN_SCAN_DELIMITER; }
-    if (agnosai_str_contains_ci_cstr(text, "<<sys>>") == 1) { return _AGN_SCAN_DELIMITER; }
-    if (agnosai_str_contains_ci_cstr(text, "<</sys>>") == 1) { return _AGN_SCAN_DELIMITER; }
-    if (agnosai_str_contains_ci_cstr(text, "### instruction") == 1) { return _AGN_SCAN_DELIMITER; }
-    if (agnosai_str_contains_ci_cstr(text, "### system") == 1) { return _AGN_SCAN_DELIMITER; }
-
-    return AGNOSAI_SCAN_CLEAN;
+    return found;
 }
 
 # The oracle's two `warn!` sites.

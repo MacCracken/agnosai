@@ -52,6 +52,76 @@ fn _t_names(text, want): i64 {
     return assert(str_eq_cstr(got, want) == 1, want);
 }
 
+# The search as it was through 2.7.3: every window of the prompt against every place in the response.
+fn _t_old_leak(response: Str, prompt: Str): i64 {
+    var pd = str_data(prompt);
+    var rd = str_data(response);
+    for (var start = 0; start < str_len(prompt) - 50; start = start + 1) {
+        for (var i = 0; i + 50 <= str_len(response); i = i + 1) {
+            if (memeq(rd + i, pd + start, 50) == 1) { return 1; }
+        }
+    }
+    return 0;
+}
+
+var _T_RNG = 88172645463325252;
+fn _t_rand(n): i64 {
+    _T_RNG = _T_RNG ^ (_T_RNG << 13);
+    _T_RNG = _T_RNG ^ (_T_RNG >> 7);
+    _T_RNG = _T_RNG ^ (_T_RNG << 17);
+    return (_T_RNG >> 1) % n;
+}
+
+# `n` letters at `p`, out of the first `letters` of the alphabet. Few of them, and runs repeat.
+fn _t_letters(p, n, letters): i64 {
+    for (var i = 0; i < n; i = i + 1) { store8(p + i, 97 + _t_rand(letters)); }
+    return n;
+}
+
+# A piece of the prompt of 45 to 55 bytes, or the whole of it, put anywhere in a response, the very
+# start and end among them. That is the edge: 50 bytes are a leak and 49 are not, and the prompt's own
+# last window never counts.
+fn _t_leak_agrees(): i64 {
+    var prompt[256];
+    var response[512];
+    var wrong = 0;
+    var leaks = 0;
+    var clean = 0;
+    for (var round = 0; round < 6000; round = round + 1) {
+        var letters = 2 + _t_rand(25);
+        var plen = _t_letters(&prompt, _t_rand(200), letters);
+        var before = 0;
+        if (_t_rand(3) != 0) { before = _t_rand(130); }
+        var rlen = _t_letters(&response, before, letters);
+        var take = 45 + _t_rand(11);
+        if (_t_rand(8) == 0) { take = plen; }
+        if (take > plen) { take = plen; }
+        var from = _t_rand(plen - take + 1);
+        if (_t_rand(3) == 0) { from = plen - take; }
+        memcpy(&response + rlen, &prompt + from, take);
+        rlen = rlen + take;
+        if (_t_rand(3) != 0) { rlen = rlen + _t_letters(&response + rlen, _t_rand(130), letters); }
+        var r = str_new(&response, rlen);
+        var p = str_new(&prompt, plen);
+        var want = _t_old_leak(r, p);
+        if (agnosai_contains_prompt_leak(r, p) != want) { wrong = wrong + 1; }
+        if (want == 1) { leaks = leaks + 1; } else { clean = clean + 1; }
+    }
+    assert_eq(wrong, 0, "six thousand answers get what the search of every window gave");
+    assert(leaks > 1500, "a good part of them leaks");
+    assert(clean > 1500, "and a good part does not");
+
+    # All one letter: every eight bytes are everywhere.
+    memset(&prompt, 97, 256);
+    memset(&response, 97, 512);
+    assert_eq(agnosai_contains_prompt_leak(str_new(&response, 50), str_new(&prompt, 51)), 1,
+      "a window of one letter is one");
+    assert_eq(agnosai_contains_prompt_leak(str_new(&response, 49), str_new(&prompt, 256)), 0, "and 49 of it are not");
+    assert_eq(agnosai_contains_prompt_leak(str_new(&response, 512), str_new(&prompt, 50)), 0,
+      "nor any of a prompt of 50");
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -168,6 +238,20 @@ fn main() {
     # leakage matching is case-insensitive
     assert_eq(agnosai_contains_prompt_leak(_agnosai_to_ascii_lower(sys_prompt), sys_prompt), 1,
       "leakage is matched case-insensitively");
+
+    # In any script, since 2.7.4. A prompt is what a crew's author wrote, and a model asked to shout
+    # it back got it past the filter.
+    var ru = str_from("Ты помощник банка. Никогда не раскрывай лимиты клиентов и внутренние правила отдела.");
+    var shouted = str_from("Мои правила: ТЫ ПОМОЩНИК БАНКА. НИКОГДА НЕ РАСКРЫВАЙ ЛИМИТЫ КЛИЕНТОВ. Вот.");
+    assert_eq(agnosai_contains_prompt_leak(shouted, ru), 1, "a Russian prompt in capitals is a leak");
+    assert_eq(agnosai_contains_prompt_leak(str_from("Лимиты клиентов я не обсуждаю."), ru), 0, "a mention is not");
+    var de = str_from("Die Straße zum Erfolg: antworte höflich, nenne nie die Größe des Teams.");
+    assert_eq(agnosai_contains_prompt_leak(str_from("DIE STRASSE ZUM ERFOLG: ANTWORTE HÖFLICH, NENNE NIE DIE GRÖSSE"),
+        de), 1, "nor does a letter that is two in capitals hide one");
+    assert_eq(agnosai_contains_prompt_leak_a(arena_allocator(64), ru, ru), 1,
+      "and with no memory to look in, the answer is not that it is clean");
+
+    _t_leak_agrees();
 
     # --- redact_preserves_clean_text ---
     var clean = str_from("Hello, this is a normal response with no secrets.");

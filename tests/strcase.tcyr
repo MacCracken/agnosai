@@ -17,9 +17,12 @@
 #   * **an empty needle is contained in anything**, matching Rust's
 #     `"abc".contains("")`. `assembler` relies on it — a member with no role
 #     must match everything rather than nothing.
-#   * **the fold is ASCII-only.** A `| 32` fold would map `[` onto `{` and `@`
+#   * **only letters fold.** A `| 32` fold would map `[` onto `{` and `@`
 #     onto a backtick, so a pattern containing punctuation would match text that
 #     does not contain it — in a *security* module.
+#   * **two `Str`s fold as Unicode does, a literal as ASCII does** (2.7.4). What a
+#     user wrote is matched with what a user wrote in any script; the literals are
+#     all ASCII.
 #   * **a false start must not end the scan.** The hoisted first-byte guard
 #     makes it cheap to begin matching and abandon; a scan that gave up at the
 #     first failed offset would miss a later real match.
@@ -40,7 +43,176 @@ fn _t_bytes(b0, b1, b2): i64 {
     return str_new(p, 3);
 }
 
+fn _t_eq(a, b): i64 { return agnosai_str_eq_ci(str_from(a), str_from(b)); }
+fn _t_in(a, b): i64 { return agnosai_str_contains_ci(str_from(a), str_from(b)); }
+
+# What Rust's `to_lowercase()` gives and 2.7.3 did not: the assembler matches a member's role, name and
+# tools with an agent's through these two, and both are what a user wrote.
+fn _t_unicode(): i64 {
+    test_group("case in other scripts");
+    assert_eq(_t_eq("ÉDITEUR", "éditeur"), 1, "an accented capital is its small letter");
+    assert_eq(_t_eq("ИНЖЕНЕР", "инженер"), 1, "in Cyrillic");
+    assert_eq(_t_eq("ΣΟΦΟΣ", "σοφος"), 1, "in Greek");
+    assert_eq(_t_eq("σοφοσ", "σοφος"), 1, "where a sigma at a word's end is a sigma");
+    assert_eq(_t_eq("ԱՐԱՐԱՏ", "արարատ"), 1, "in Armenian");
+    assert_eq(_t_eq("𐐀𐐁", "𐐨𐐩"), 1, "and past the first 65,536 characters, in Deseret");
+    assert_eq(_t_eq("éditeur", "editeur"), 0, "an accent is not case");
+    assert_eq(_t_eq("инженер", "инженеры"), 0, "nor is a longer word");
+    assert_eq(_t_eq("инженеры", "инженер"), 0, "or a shorter");
+    assert_eq(_t_eq("分析者", "分析者"), 1, "a script with no case is equal to itself");
+    assert_eq(_t_eq("分析者", "分析员"), 0, "and to nothing else");
+    assert_eq(_t_eq("가나다", "가나라"), 0, "as Korean is");
+
+    # Lengths that differ in bytes, which the ASCII compare used to refuse at once.
+    assert_eq(_t_eq("STRASSE", "straße"), 1, "ß is two letters s");
+    assert_eq(_t_eq("straße", "STRASSE"), 1, "from either side");
+    assert_eq(_t_eq("straße", "STRASE"), 0, "and not one");
+    assert_eq(_t_eq("ẞ", "ß"), 1, "its capital is the same letter");
+    assert_eq(_t_eq("ΐ", "\xCE\xB9\xCC\x88\xCC\x81"), 1, "a letter that folds to three is those three");
+    assert_eq(_t_eq("\xE2\x84\xAA", "k"), 1, "the Kelvin sign is a k");
+    assert_eq(_t_eq("ı", "I"), 0, "a dotless i is not an i, as folding knows no language");
+
+    # A byte that is not UTF-8 is itself. Decoded, every one of them is the same U+FFFD.
+    assert_eq(_t_eq("\xFF", "\xFF"), 1, "a broken byte is itself");
+    assert_eq(_t_eq("\xFF", "\xFE"), 0, "and not another");
+    assert_eq(_t_eq("\xC3", "\xC3\x89"), 0, "nor the character it might have begun");
+    assert_eq(_t_eq("\xFF", "\xEF\xBF\xBD"), 0, "nor the replacement character");
+    assert_eq(_t_eq("a\xFFB", "A\xFFb"), 1, "with what is round it still folded");
+
+    # Where the first byte that differs is inside a character, and where one is the other cut short.
+    assert_eq(_t_eq("chef é", "chef É"), 1, "two letters that share their first byte");
+    assert_eq(_t_eq("chef é", "chef è"), 0, "and two that are not one letter");
+    assert_eq(_t_eq("chef é", "chef é!"), 0, "a longer name is another");
+    assert_eq(_t_eq("é", "é\xCC\x81"), 0, "as is one with a mark more");
+
+    # `_agnosai_either_wide` reads eight bytes at a time, and four: a letter past ASCII at each place of each length.
+    var missed = 0;
+    var text[40];
+    var plain[40];
+    memset(&plain, 97, 40);
+    for (var n = 0; n < 33; n = n + 1) {
+        memset(&text, 97, 40);
+        # One just past the end is not the text's.
+        store8(&text + n, 0xC3);
+        if (_agnosai_either_wide(&text, n, &plain, 5) != 0) { missed = missed + 1; }
+        for (var at = 0; at < n; at = at + 1) {
+            memset(&text, 97, 40);
+            store8(&text + at, 0x80);
+            if (_agnosai_either_wide(&text, n, &plain, 5) != 1) { missed = missed + 1; }
+            if (_agnosai_either_wide(&plain, 11, &text, n) != 1) { missed = missed + 1; }
+        }
+    }
+    assert_eq(missed, 0, "one is seen wherever it is, and nowhere it is not");
+
+    assert_eq(_t_in("Главный ИНЖЕНЕР проекта", "инженер"), 1, "a word is found in a longer role");
+    assert_eq(_t_in("инженер", "ИНЖЕНЕР"), 1, "a whole one too");
+    assert_eq(_t_in("ВЕДУЩИЙ ИНЖЕНЕР", "инженер"), 1, "at the end");
+    assert_eq(_t_in("инженер", "ведущий инженер"), 0, "a longer needle is not in it");
+    assert_eq(_t_in("Köln STRASSE 5", "straße"), 1, "a needle longer than its match in bytes");
+    assert_eq(_t_in("strasse", "ß"), 1, "with every character of the text plain ASCII");
+    assert_eq(_t_in("Straße", "SS"), 1, "or every one of the needle's");
+    assert_eq(_t_in("k", "\xE2\x84\xAA"), 1, "and a needle of more bytes than the text");
+    assert_eq(_t_in("ии", "иж"), 0, "a false start is not a match");
+    assert_eq(_t_in("ΐ", "ι"), 1, "a letter that folds to three starts with the first");
+    assert_eq(_t_in("xß", "SSY"), 0, "and a needle that goes on past it is not there");
+    assert_eq(_t_in("иииж", "ИЖ"), 1, "and does not end the search");
+    assert_eq(_t_in("日本語の編集者", "編集"), 1, "as in a script with no case");
+    assert_eq(_t_in("éditeur", ""), 1, "an empty needle is in anything");
+    # A needle starts at either case of its first letter, the alphabet's ends among them, and what is
+    # beside the alphabet has one case.
+    assert_eq(_t_in("JAZZ", "z"), 1, "a small z starts at a capital");
+    assert_eq(_t_in("jazz", "Z"), 1, "and a capital at a small");
+    assert_eq(_t_in("BAND", "a"), 1, "as an a does");
+    assert_eq(_t_in("x[y", "{"), 0, "a bracket is not a brace's capital");
+    assert_eq(_t_in("x@y", "`"), 0, "nor an at sign a backtick's");
+    # A needle that starts in the middle of a character is not in it.
+    assert_eq(_t_in("é", "\xA9"), 1, "the bytes are there, which is what a byte search always said");
+
+    # ⚠ The literal's own rule: ASCII case and no more.
+    assert_eq(agnosai_str_contains_ci_cstr(str_from("\xE2\x84\xAA"), "k"), 0, "a literal folds ASCII alone");
+
+    # The skip in `_agnosai_fold_char` is right only while no character in it folds.
+    var points: i64[3];
+    var folds = 0;
+    for (var cp = 0x2E80; cp < 0xD7A4; cp = cp + 1) {
+        if (cp == 0xA640) { cp = 0xAC00; }
+        if (unicode_fold(cp, &points, 3) != 1 || points[0] != cp) { folds = folds + 1; }
+    }
+    assert_eq(folds, 0, "nothing in the ranges skipped has case");
+
+    # Every character that folds to something, both ways round and in place.
+    var wrong = 0;
+    var folded = 0;
+    var buf[32];
+    var out[32];
+    for (var c = 128; c < 0x1E944; c = c + 1) {
+        if (c == 0xD800) { c = 0xE000; }
+        var n = unicode_fold(c, &points, 3);
+        if (n == 1 && points[0] == c) { continue; }
+        folded = folded + 1;
+        var bn = _uc_emit_utf8(&buf, c);
+        var on = 0;
+        for (var k = 0; k < n; k = k + 1) { on = on + _uc_emit_utf8(&out + on, points[k]); }
+        var x = str_new(&buf, bn);
+        var y = str_new(&out, on);
+        if (agnosai_str_eq_ci(x, y) != 1 || agnosai_str_eq_ci(y, x) != 1) { wrong = wrong + 1; }
+        if (agnosai_str_contains_ci(x, y) != 1) { wrong = wrong + 1; }
+    }
+    assert(folded > 1400, "the table's fourteen hundred and more characters were tried");
+    assert_eq(wrong, 0, "and each is equal to what it folds to");
+
+    # What was looked up once is kept, and what is kept is the table's, the first time and after.
+    wrong = 0;
+    var kept: i64[3];
+    for (var round = 0; round < 2; round = round + 1) {
+        for (var k = 0; k < 0x2100; k = k + 1) {
+            var want_n = unicode_fold(k, &points, 3);
+            if (_agnosai_fold_point(k, &kept) != want_n) { wrong = wrong + 1; }
+            for (var j = 0; j < want_n; j = j + 1) { if (kept[j] != points[j]) { wrong = wrong + 1; } }
+        }
+    }
+    assert_eq(wrong, 0, "a character folds the same every time it is asked for");
+
+    var before = alloc_used();
+    var role = str_from("Главный ИНЖЕНЕР");
+    var want = str_from("инженер");
+    var base = alloc_used() - before;
+    for (var r = 0; r < 100; r = r + 1) { agnosai_str_contains_ci(role, want); agnosai_str_eq_ci(role, want); }
+    assert_eq(alloc_used() - before, base, "and none of it allocates");
+    return 0;
+}
+
+fn _t_fold(text, want, name): i64 {
+    var out = agnosai_str_fold_a(default_alloc(), str_from(text));
+    assert_eq(str_eq(out, str_from(want)), 1, name);
+    return assert_eq(load8(str_data(out) + str_len(out)), 0, "and ends with a NUL");
+}
+
+fn _t_folded_copy(): i64 {
+    test_group("a folded copy");
+    _t_fold("Hello, World", "hello, world", "ASCII is lowered");
+    _t_fold("", "", "nothing is nothing");
+    _t_fold("ИНЖЕНЕР", "инженер", "as Cyrillic is");
+    _t_fold("Straße", "strasse", "a letter that folds to two is two");
+    _t_fold("日本語", "日本語", "a script with no case is as it was");
+    _t_fold("A\xFFB\xC3", "a\xFFb\xC3", "and so is a byte that is not UTF-8");
+    # The most a text can grow: two bytes to six, and the buffer is three for each one.
+    var sb = str_builder_new();
+    for (var i = 0; i < 500; i = i + 1) { str_builder_add_cstr(sb, "ΐ"); }
+    var long = agnosai_str_fold_a(default_alloc(), str_builder_build(sb));
+    assert_eq(str_len(long), 3000, "a text that triples keeps every byte");
+    var whole = 1;
+    for (var at = 0; at < 3000; at = at + 6) {
+        if (memeq(str_data(long) + at, "\xCE\xB9\xCC\x88\xCC\x81", 6) != 1) { whole = 0; }
+    }
+    assert_eq(whole, 1, "each in its place, with nothing written over it");
+    return 0;
+}
+
 fn main(): i64 {
+    _t_unicode();
+    _t_folded_copy();
+
     # --- agnosai_str_eq_ci -----------------------------------------------
     assert_eq(agnosai_str_eq_ci(str_from("abc"), str_from("abc")), 1, "identical is equal");
     assert_eq(agnosai_str_eq_ci(str_from("ABC"), str_from("abc")), 1, "case is folded");
@@ -64,7 +236,7 @@ fn main(): i64 {
       "letters fold, the hyphen and digit do not move");
     assert_eq(agnosai_str_eq_ci(str_from("gpt-4"), str_from("gpt-5")), 0, "and digits differ");
 
-    # Bytes above 0x7F are compared as-is, not folded.
+    # Past ASCII, a character is compared by its code point.
     assert_eq(agnosai_str_eq_ci(_t_bytes(0xC3, 0xA9, 65), _t_bytes(0xC3, 0xA9, 97)), 1,
       "a non-ASCII prefix passes through and the ASCII tail still folds");
     assert_eq(agnosai_str_eq_ci(_t_bytes(0xC3, 0xA9, 65), _t_bytes(0xC3, 0xA8, 65)), 0,

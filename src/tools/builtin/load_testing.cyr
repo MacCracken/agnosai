@@ -48,6 +48,7 @@
 include "src/log.cyr"
 
 include "src/done_word.cyr"
+include "src/mapped_arena.cyr"
 include "src/tls_permit.cyr"
 
 # Maximum total requests across all users, preventing unbounded memory growth.
@@ -59,10 +60,9 @@ var AGNOSAI_LT_MAX_USERS = 500;
 var AGNOSAI_LT_MIN_DURATION_SECS = 1;
 var AGNOSAI_LT_MAX_DURATION_SECS = 300;
 
-# Per-worker scratch arena, reset after every request. One response body plus
-# sandhi's per-request bookkeeping fits comfortably in 1 MiB; sandhi's own
-# default request cap is 64 KiB.
-var AGNOSAI_LT_SCRATCH_BYTES = 1048576;
+# What each of a worker's arenas starts at. It grows: sandhi takes its receive buffer at the full
+# `AGNOSAI_LT_MAX_RESPONSE_BYTES` before a byte arrives, which gets a chunk of its own.
+var AGNOSAI_LT_ARENA_BYTES = 65536;
 
 # Every request gets a 30 s budget. ⚠ **As a total AND as a read and write limit.** sandhi checks
 # `total_ms` between reads, so on its own it cannot end a read that is already blocked, and through
@@ -75,32 +75,10 @@ var AGNOSAI_LT_REQUEST_TIMEOUT_MS = 30000;
 # growable and reset after every request, so a large body is transient.
 var AGNOSAI_LT_MAX_RESPONSE_BYTES = 16777216;
 
-# Pools for the worker's three arenas. See `src/arena_pool.cyr`.
-#
-# ⚠ **Was `arena_allocator(...)` twice PER USER**, in the spawn loop — the only
-# one of the five sites whose cost scaled with a caller-supplied number. Neither
-# was ever returned.
-#
-# **A pool each, because the arenas have different roles and sizes.** The
-# persistent one holds every latency for the run and is sized
-# `max_requests * 40 + slack`, which VARIES with the user count
-# (`max_requests = 100000 / users`): ~4 MiB at one user, ~73 KiB at 500. A pool
-# cannot pick one number for that — but it does not need to, because pooled
-# arenas are **growable** and converge on whatever each run actually needs. The
-# initial size below is the floor, not the ceiling.
-#
-# **16 slots each.** A worker on a real target holds all three for the whole run, so a 16-user run is
-# served entirely from the pools and anything larger falls back — which is
-# correct behaviour, not degradation. ⚠ Sizing them equally matters: pools
-# drawn in a fixed order by every worker cannot deadlock, because acquire never
-# blocks. That is the property that makes two-resource-per-holder safe here.
-var _AGNOSAI_LT_POOL_SLOTS = 16;
-var _AGNOSAI_LT_PERSISTENT_POOL = agnosai_arena_pool_new(_AGNOSAI_LT_POOL_SLOTS,
-  AGNOSAI_LT_SCRATCH_BYTES);
-var _AGNOSAI_LT_SCRATCH_POOL = agnosai_arena_pool_new(_AGNOSAI_LT_POOL_SLOTS,
-  AGNOSAI_LT_SCRATCH_BYTES);
-var _AGNOSAI_LT_CONN_POOL = agnosai_arena_pool_new(_AGNOSAI_LT_POOL_SLOTS,
-  AGNOSAI_LT_SCRATCH_BYTES);
+# ⚠ **A worker's three arenas are mapped for the run and given back after it** (2.7.4,
+# `src/mapped_arena.cyr`). They came from pools, which keep what they were ever given, and their
+# number is the caller's `concurrent_users`: one run of 500 users against a real target took a server
+# from 68 MB to 4.5 GB for good, on a host whose huge pages are always on.
 
 # How long a worker's idle connection stays usable, in milliseconds: for good, in effect (34
 # years). ⚠ **Not a tuning knob.** A connection this calls stale is closed inside sandhi and a new
@@ -108,15 +86,6 @@ var _AGNOSAI_LT_CONN_POOL = agnosai_arena_pool_new(_AGNOSAI_LT_POOL_SLOTS,
 # is not prepared for. A worker has nothing to do between one request and the next, so nothing
 # should be stale, and a paused process must not change that.
 var _AGNOSAI_LT_IDLE_FOR_GOOD_MS = 1 << 40;
-
-# Slack on the persistent arena, over and above the latency vector.
-var AGNOSAI_LT_PERSISTENT_SLACK = 65536;
-
-# Bytes of persistent arena per budgeted request. A vec grows by doubling and
-# an arena never reclaims the old buffer, so the total consumed across all
-# grows for n elements is about 4x the final size: 8 bytes a slot, so 40 gives
-# the vector its ~32 plus room for the status pairs.
-var AGNOSAI_LT_PERSISTENT_PER_REQUEST = 40;
 
 # Worker context heap layout. One per simulated user. `CONN` is the arena its connection lives in,
 # `POOL` is sandhi's pool holding that connection between requests, both taken on the first real
@@ -161,9 +130,9 @@ enum AgnosaiLtResultOff {
 
 # Give a worker's arenas back. Nothing a run reports points into one: `agnosai_lt_aggregate` copies.
 fn agnosai_lt_worker_release(w): i64 {
-    agnosai_arena_pool_release(_AGNOSAI_LT_PERSISTENT_POOL, load64(w + AGN_LT_ARENA));
-    agnosai_arena_pool_release(_AGNOSAI_LT_SCRATCH_POOL, load64(w + AGN_LT_SCRATCH));
-    agnosai_arena_pool_release(_AGNOSAI_LT_CONN_POOL, load64(w + AGN_LT_CONN));
+    agnosai_mapped_arena_free(load64(w + AGN_LT_ARENA));
+    agnosai_mapped_arena_free(load64(w + AGN_LT_SCRATCH));
+    agnosai_mapped_arena_free(load64(w + AGN_LT_CONN));
     return 0;
 }
 
@@ -172,21 +141,11 @@ fn agnosai_lt_worker_release(w): i64 {
 fn agnosai_lt_worker_new_a(a, url: Str, deadline_ns, max_requests, executor_fp, worker_id): i64 {
     var w = alloc_via(a, AGN_LT_SIZE);
 
-    # Both arenas come from pools now, so nothing here computes a size: a pooled
-    # arena is GROWABLE and converges on what the run actually needs. The old
-    # `max_requests * AGNOSAI_LT_PERSISTENT_PER_REQUEST + AGNOSAI_LT_PERSISTENT_SLACK`
-    # is what that convergence lands near, and the constants are kept for that
-    # reason — but computing it here would be dead arithmetic.
-    #
-    # (The prior note about `arena_allocator` vs `arena_new` still holds for
-    # anyone reaching for the raw form: the `_a` family takes an Allocator
-    # vtable, and `arena_new` returns the bare struct — passing that to
-    # `alloc_via` dereferences it as a vtable and segfaults.)
-    var arena = agnosai_arena_pool_acquire(_AGNOSAI_LT_PERSISTENT_POOL);
-    var scratch = agnosai_arena_pool_acquire(_AGNOSAI_LT_SCRATCH_POOL);
+    var arena = agnosai_mapped_arena_new(AGNOSAI_LT_ARENA_BYTES);
+    var scratch = agnosai_mapped_arena_new(AGNOSAI_LT_ARENA_BYTES);
     if (w == 0 || arena == 0 || scratch == 0) {
-        agnosai_arena_pool_release(_AGNOSAI_LT_PERSISTENT_POOL, arena);
-        agnosai_arena_pool_release(_AGNOSAI_LT_SCRATCH_POOL, scratch);
+        agnosai_mapped_arena_free(arena);
+        agnosai_mapped_arena_free(scratch);
         return 0;
     }
 
@@ -315,11 +274,10 @@ fn _agnosai_lt_status(r): i64 {
 }
 
 # A worker's connection arena and pool, on its first real request. Here and not in the constructor,
-# as a worker on a synthetic executor has no use for them, and past the pool's 16 slots each arena
-# is a new mapping. Returns the pool, or 0.
+# as a worker on a synthetic executor has no use for them. Returns the pool, or 0.
 fn _agnosai_lt_worker_connect(w): i64 {
     if (load64(w + AGN_LT_CONN) == 0) {
-        var conn = agnosai_arena_pool_acquire(_AGNOSAI_LT_CONN_POOL);
+        var conn = agnosai_mapped_arena_new(AGNOSAI_LT_ARENA_BYTES);
         if (conn == 0) { return 0; }
         store64(w + AGN_LT_CONN, conn);
     }
@@ -397,14 +355,9 @@ fn agnosai_lt_worker_run(w): i64 {
             _agnosai_lt_status_bump(arena, statuses, status, 1);
         }
 
-        # A bump arena cannot fail here with the sizing above — 40 bytes per
-        # request against the ~16 a doubling vec's abandoned buffers actually
-        # need — but the check is not optional. `vec_push_a` returns -1 and
-        # does NOT push when the arena is exhausted, and the loop's exit
-        # condition is `vec_len(latencies) >= budget`. Ignoring the failure
-        # would mean spinning until the deadline issuing real HTTP requests
-        # whose results are all discarded: maximum load generated, nothing
-        # measured. Stopping is the only honest response.
+        # ⚠ A push that fails did NOT push, and the loop ends on `vec_len(latencies) >= budget`. Ignored,
+        # with no memory left, the worker would spin to its deadline issuing real requests whose
+        # results are all discarded: maximum load generated, nothing measured. So it stops.
         if (vec_push_a(arena, latencies, elapsed) != 0) { break; }
 
         # Drop this request's response before starting the next one. Without

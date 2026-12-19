@@ -1,10 +1,9 @@
 # =========================================================================
-# strcase — ASCII case-insensitive string search and comparison.
+# strcase — case-insensitive string search and comparison.
 #
 # No oracle module. Rust gets these from `str::to_lowercase()` and
 # `eq_ignore_ascii_case`; the stdlib has `str_contains` and `str_eq` but nothing
-# case-folding (`lib/str.cyr` and `lib/string.cyr` both checked), so every
-# consumer grew its own.
+# case-folding in place, so every consumer grew its own.
 #
 # Extracted at the third instance, which is when CLAUDE.md says to:
 # `server/prompt_guard` had the Str/Str contains, `fleet/cost_planning` the
@@ -12,21 +11,31 @@
 # `telemetry/mod` carries a fourth shape (`data`/`len` against a literal) that
 # stays where it is — it compares a raw byte range, not a `Str`.
 #
-# ## Nothing here allocates
+# ## Nothing here allocates, but `agnosai_str_fold_a`
 #
 # That is the point, and it is why `str_lower_cstr` is not the answer: it
 # allocates per call, and every caller here is inside a per-candidate loop —
-# cost_planning scans model names per candidate, prompt_guard scans a prompt
-# against 31 patterns. Folding in place copies nothing.
+# cost_planning scans model names per candidate, the assembler scores every agent
+# for every member. Folding in place copies nothing.
 #
-# ## ASCII only, deliberately
+# ## Two `Str`s fold as Unicode does, a literal as ASCII does (2.7.4)
 #
-# The fold is `A-Z` → `a-z` and nothing else. Rust's `to_lowercase()` is full
-# Unicode, so a non-ASCII pattern behaves differently — but every caller here
-# matches against ASCII literals (tool names, model families, injection
-# patterns), and a Unicode fold would need a case-mapping table for no reachable
-# gain. Stated rather than implied.
+# `agnosai_str_eq_ci` and `agnosai_str_contains_ci` compare what a user wrote with
+# what a user wrote: a team member's role with an agent's. They fold by Unicode's
+# full case folding, so `ÉDITEUR` is `éditeur` and `STRASSE` is `straße`. They folded
+# ASCII only through 2.7.3, and a crew of agents named in any other script matched by
+# exact spelling alone. **Case and nothing else**: an accent written as a letter and a
+# combining mark is still not the one-character form, and Turkish dotless `ı` is not `i`.
+#
+# `agnosai_str_contains_ci_cstr` takes a literal, and every one of them is ASCII, so it
+# folds `A-Z` alone. ⚠ It is not the same question with a cheaper answer: `K` (the Kelvin
+# sign) folds to `k`, and here it does not match one.
 # =========================================================================
+
+# The fold tables and the UTF-8 codec. Named here as `server/output_filter` names the codec, so the
+# guard profile's sidecar asks its consumer for them.
+include "lib/unicode/_decode.cyr"
+include "lib/unicode/casefold.cyr"
 
 # Fold one byte from ASCII upper case to lower case, leaving everything else.
 #
@@ -37,43 +46,182 @@ fn _agnosai_fold_ascii(b): i64 {
     return b;
 }
 
-# Whether `a` and `b` are equal ignoring ASCII case.
-fn agnosai_str_eq_ci(a: Str, b: Str): i64 {
-    var n = str_len(a);
-    if (n != str_len(b)) { return 0; }
-    var ad = str_data(a);
-    var bd = str_data(b);
-    for (var i = 0; i < n; i = i + 1) {
-        if (_agnosai_fold_ascii(load8(ad + i)) != _agnosai_fold_ascii(load8(bd + i))) {
-            return 0;
-        }
-    }
-    return 1;
+# One end of a comparison: a text, where it has been read to, and the code points its last character
+# folded to that are still to be compared. On the stack, as i64 slots.
+enum AgnosaiFoldCursorOff {
+    AGN_FOLD_DATA = 0;
+    AGN_FOLD_LEN = 8;
+    AGN_FOLD_POS = 16;
+    # How many of `AGN_FOLD_POINTS` there are, and how many have been taken.
+    AGN_FOLD_COUNT = 24;
+    AGN_FOLD_TAKEN = 32;
+    AGN_FOLD_POINTS = 40;
+    AGN_FOLD_SIZE = 64;
 }
 
-# Whether `haystack` contains `needle`, ignoring ASCII case.
+# Point cursor `c` at byte `pos` of the `len` at `data`.
+fn _agnosai_fold_start(c, data, len, pos): i64 {
+    store64(c + AGN_FOLD_DATA, data);
+    store64(c + AGN_FOLD_LEN, len);
+    store64(c + AGN_FOLD_POS, pos);
+    store64(c + AGN_FOLD_COUNT, 0);
+    store64(c + AGN_FOLD_TAKEN, 0);
+    return 0;
+}
+
+# What a character folds to, found once each and kept: the table is a binary search of 1,585 records
+# spelled in hex, about a microsecond, and a search folds every character of a name. Two ranges, which
+# hold Latin, Greek, Cyrillic, Armenian and the Latin letters Vietnamese adds. 0 is not looked up yet,
+# and -1 a character that folds to more than one.
+#
+# No lock: an entry is one aligned word, and whoever finds it empty stores the same answer.
+var _AGN_FOLD_LOW[2048];
+var _AGN_FOLD_HIGH[512];
+
+# `unicode_fold(cp, out, 3)`, its number of code points, from the above where it can be.
+fn _agnosai_fold_point(cp, out): i64 {
+    var slot = 0;
+    if (cp < 0x800) { slot = &_AGN_FOLD_LOW + cp * 8; }
+    elif (cp >= 0x1E00 && cp < 0x2000) { slot = &_AGN_FOLD_HIGH + (cp - 0x1E00) * 8; }
+    else { return unicode_fold(cp, out, 3); }
+    var known = load64(slot);
+    if (known > 0) {
+        store64(out, known);
+        return 1;
+    }
+    var n = unicode_fold(cp, out, 3);
+    if (known == 0) {
+        if (n == 1) { store64(slot, load64(out)); } else { store64(slot, 0 - 1); }
+    }
+    return n;
+}
+
+# Fold the character at byte `at` of the `len` at `d`: up to three code points in the slots at `out`,
+# their number in `*count`, and how many bytes it was as the answer.
+#
+# ⚠ **A byte that is not UTF-8 is itself and nothing else.** The decoder answers U+FFFD for every one,
+# which would make any two broken bytes the same letter. They come out past the last code point,
+# 0x110000 and up.
+#
+# The ranges skipped are Chinese, Japanese and Korean, which have no case.
+# `tests/strcase.tcyr` holds the skip to the table, code point by code point.
+fn _agnosai_fold_char(d, len, at, out, count): i64 {
+    var b = load8(d + at);
+    store64(count, 1);
+    if (b < 128) {
+        store64(out, _agnosai_fold_ascii(b));
+        return 1;
+    }
+    var cp = 0;
+    var used = _uc_decode_utf8(d, at, len, &cp);
+    if (used == 1) {
+        store64(out, 0x110000 + b);
+        return 1;
+    }
+    if ((cp >= 0x2E80 && cp < 0xA640) || (cp >= 0xAC00 && cp < 0xD7A4)) {
+        store64(out, cp);
+        return used;
+    }
+    store64(count, _agnosai_fold_point(cp, out));
+    return used;
+}
+
+# The next folded code point at cursor `c`, or -1 at the end.
+fn _agnosai_fold_next(c): i64 {
+    var taken = load64(c + AGN_FOLD_TAKEN);
+    if (taken == load64(c + AGN_FOLD_COUNT)) {
+        var pos = load64(c + AGN_FOLD_POS);
+        var len = load64(c + AGN_FOLD_LEN);
+        if (pos >= len) { return 0 - 1; }
+        var used = _agnosai_fold_char(load64(c + AGN_FOLD_DATA), len, pos, c + AGN_FOLD_POINTS, c + AGN_FOLD_COUNT);
+        store64(c + AGN_FOLD_POS, pos + used);
+        taken = 0;
+    }
+    store64(c + AGN_FOLD_TAKEN, taken + 1);
+    return load64(c + AGN_FOLD_POINTS + taken * 8);
+}
+
+# Whether the folded text from byte `pos` of `hd` starts with the folded needle. With `whole`, whether
+# it is it and nothing more.
+fn _agnosai_fold_prefix(hd, hlen, pos, nd, nlen, whole): i64 {
+    var h[64];
+    var n[64];
+    _agnosai_fold_start(&h, hd, hlen, pos);
+    _agnosai_fold_start(&n, nd, nlen, 0);
+    while (1 == 1) {
+        var want = _agnosai_fold_next(&n);
+        if (want < 0 && whole == 0) { return 1; }
+        if (_agnosai_fold_next(&h) != want) { return 0; }
+        if (want < 0) { return 1; }
+    }
+    return 0;
+}
+
+# Whether any of the `n` bytes at `d` or the `m` at `e` is past ASCII, by their top bits.
+#
+# Eight at a time, with the last eight read as one word too, over some already read, and a text under
+# eight as two halves the same way. So a role costs two or three loads: the assembler asks this of each
+# member's and each agent's, and the answer is nearly always no.
+fn _agnosai_either_wide(d, n, e, m): i64 {
+    var seen = 0;
+    for (var side = 0; side < 2; side = side + 1) {
+        if (n >= 8) {
+            seen = seen | load64(d + n - 8);
+            for (var i = 0; i + 8 < n; i = i + 8) { seen = seen | load64(d + i); }
+        } elif (n >= 4) { seen = seen | load32(d) | load32(d + n - 4); }
+        else { for (var j = 0; j < n; j = j + 1) { seen = seen | load8(d + j); } }
+        d = e;
+        n = m;
+    }
+    return (seen & (0 - 0x7F7F7F7F7F7F7F80)) != 0;
+}
+
+# Whether `a` and `b` are equal ignoring case.
+#
+# Byte for byte, until two differ that are not both ASCII. Then both are compared by their code
+# points, from the start, as the two bytes may be inside a character. ⚠ Lengths that differ decide
+# nothing before that: `ß` is two bytes and folds to two letters, and the Kelvin sign is three and
+# folds to one.
+fn agnosai_str_eq_ci(a: Str, b: Str): i64 {
+    var an = str_len(a);
+    var bn = str_len(b);
+    var ad = str_data(a);
+    var bd = str_data(b);
+    for (var i = 0; i < an && i < bn; i = i + 1) {
+        var x = load8(ad + i);
+        var y = load8(bd + i);
+        if (x == y) { continue; }
+        if ((x | y) >= 128) { return _agnosai_fold_prefix(ad, an, 0, bd, bn, 1); }
+        if (_agnosai_fold_ascii(x) != _agnosai_fold_ascii(y)) { return 0; }
+    }
+    return an == bn;
+}
+
+# Whether `haystack` contains `needle`, ignoring case.
 #
 # ⚠ An EMPTY needle is contained in anything, matching Rust's
 # `"abc".contains("")`. Several callers rely on it: a `TeamMember` with no role
 # would otherwise match nothing rather than everything.
 #
-# The needle's folded first byte is hoisted out of the loop — the guard tests it
-# at every offset and only walks the rest on a hit. Carried over from
-# `prompt_guard`, where it is the difference between one comparison per byte and
-# `nlen` of them.
+# First as ASCII, where the needle's first byte is hoisted out of the loop in both its cases: the guard
+# tests them at every offset and only walks the rest on a hit. A match that way is a match. A miss is one
+# only if both are ASCII throughout, and otherwise each character of the haystack is tried as a
+# start: folded once, and followed only where it is the needle's first.
 fn agnosai_str_contains_ci(haystack: Str, needle: Str): i64 {
     var nlen = str_len(needle);
     if (nlen == 0) { return 1; }
     var hlen = str_len(haystack);
-    if (nlen > hlen) { return 0; }
-
     var hd = str_data(haystack);
     var nd = str_data(needle);
     var last = hlen - nlen;
-    var n0 = _agnosai_fold_ascii(load8(nd));
+    # The needle's first byte, small and capital.
+    var small = _agnosai_fold_ascii(load8(nd));
+    var capital = small;
+    if (small >= 97 && small <= 122) { capital = small - 32; }
 
     for (var i = 0; i <= last; i = i + 1) {
-        if (_agnosai_fold_ascii(load8(hd + i)) == n0) {
+        var h = load8(hd + i);
+        if (h == small || h == capital) {
             var matched = 1;
             for (var j = 1; j < nlen; j = j + 1) {
                 if (_agnosai_fold_ascii(load8(hd + i + j))
@@ -85,10 +233,61 @@ fn agnosai_str_contains_ci(haystack: Str, needle: Str): i64 {
             if (matched == 1) { return 1; }
         }
     }
+    if (_agnosai_either_wide(hd, hlen, nd, nlen) == 0) { return 0; }
+
+    var points: i64[3];
+    var count = 0;
+    _agnosai_fold_char(nd, nlen, 0, &points, &count);
+    var first = points[0];
+    var at = 0;
+    while (at < hlen) {
+        var used = _agnosai_fold_char(hd, hlen, at, &points, &count);
+        if (points[0] == first) {
+            if (_agnosai_fold_prefix(hd, hlen, at, nd, nlen, 0) == 1) { return 1; }
+        }
+        at = at + used;
+    }
     return 0;
 }
 
-# The same against a NUL-terminated literal needle.
+# `s` with its case folded, in allocator `a`: what two texts must share for one to be the other in
+# any case. A text to search in or for, and not to show: `ß` comes out `ss`.
+#
+# ⚠ Three bytes for each one, as two bytes can fold to six (U+0390). Text that is all ASCII takes
+# its own length. A byte that is not UTF-8 is copied as it is.
+fn agnosai_str_fold_a(a, s: Str): i64 {
+    var n = str_len(s);
+    var d = str_data(s);
+    var room = n;
+    if (_agnosai_either_wide(d, n, d, 0) == 1) { room = n * 3; }
+    var out = alloc_via(a, room + 1);
+    if (out == 0) { return 0; }
+    var points: i64[3];
+    var count = 0;
+    var w = 0;
+    var i = 0;
+    while (i < n) {
+        var b = load8(d + i);
+        if (b < 128) {
+            store8(out + w, _agnosai_fold_ascii(b));
+            w = w + 1;
+            i = i + 1;
+            continue;
+        }
+        i = i + _agnosai_fold_char(d, n, i, &points, &count);
+        for (var k = 0; k < count; k = k + 1) {
+            var cp = points[k];
+            if (cp >= 0x110000) {
+                store8(out + w, cp - 0x110000);
+                w = w + 1;
+            } else { w = w + _uc_emit_utf8(out + w, cp); }
+        }
+    }
+    store8(out + w, 0);
+    return str_new_a(a, out, w);
+}
+
+# Whether `haystack` contains a NUL-terminated ASCII literal, ignoring ASCII case.
 #
 # ⚠ Separate rather than `agnosai_str_contains_ci(hay, str_from(needle))`,
 # because `str_from` allocates a 16-byte header and every caller is inside a

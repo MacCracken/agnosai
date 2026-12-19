@@ -41,6 +41,7 @@ that boundary by their averages.
 | `benches/rest_crews.bcyr`, `traced.bcyr`, `protocols.bcyr` | crews, tracing, and MCP and A2A through the routes |
 | `benches/handoff.bcyr`, `manager.bcyr`, `crew_log.bcyr` | a hand-off, a hierarchical crew, the crew log |
 | `benches/sandbox.bcyr`, `load_test.bcyr` | a spawned tool, the load tester |
+| `benches/text_scan.bcyr` | injection and prompt-leak checks over a whole text, matching a role |
 | `benches/order.bcyr` | sorting and selection |
 | `benches/server.bcyr` | route handlers, rate limiting, request allocation |
 | `benches/telemetry.bcyr` | GenAI spans, OTLP encoding |

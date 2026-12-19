@@ -5,7 +5,7 @@
 #
 # Reads `AgentDefinition`s and `PresetSpec`s off disk or out of a string, with
 # the format chosen by file extension. The embedded example presets (ADR 027)
-# come from a generated source file, `presets_data.cyr`.
+# are in the binary, from `cyrius.cyml`'s `[embed]`.
 #
 # ## Errors come back through `out_err`, and the VARIANT is the contract
 #
@@ -445,19 +445,30 @@ fn agnosai_load_all_presets(dir: Str, out_err): i64 {
 
 # The built-in presets, embedded at build time.
 #
-# The documents come from `src/definitions/presets_data.cyr`, which
-# `./scripts/gen-presets.sh` generates from `src/presets/*.json`, standing in for
-# the oracle's `include_str!`s, which Cyrius has no equivalent for.
+# The documents are `src/presets/*.json`, which `cyrius.cyml`'s `[embed]` reads into every build,
+# as the oracle's `include_str!`s did. Through 2.7.3 a script wrote them into a source file.
 #
 # ⚠ A document that fails to parse is DROPPED and the list is simply shorter.
 # That is the oracle's `.filter_map(|j| load_preset_from_json(j).ok())`: not an
 # error, not a panic, no log. It is reproduced rather than tightened because
 # `GET /api/v1/presets` hands the result straight to a client, and answering
-# with one preset short is what the oracle does. The generated file is built
-# from documents a JSON parser already accepted, so the filter can only fire on
-# a divergence between that parser and bayan — which is exactly the case where a
-# silently short answer is worst, and why the count is asserted rather than
-# `is_empty()`.
+# with one preset short is what the oracle does. So what would be silent is
+# asserted: the count, and each document's place, in `tests/definitions_loader_presets.tcyr`.
+
+# How many documents `agnosai_preset_json` will answer for.
+var AGNOSAI_PRESET_JSON_COUNT = 3;
+
+# The `i`th embedded preset document as a NUL-terminated C string, or 0 when `i` is out of range.
+#
+# ⚠ Lean → standard → large, and not the directory's alphabetical order, which starts with the
+# largest. `agnosai_builtin_presets()` answers a vec, so position is observable.
+fn agnosai_preset_json(i): i64 {
+    if (i == 0) { return AGNOSAI_PRESET_SECURITY_LEAN(); }
+    if (i == 1) { return AGNOSAI_PRESET_SECURITY_STANDARD(); }
+    if (i == 2) { return AGNOSAI_PRESET_SECURITY_LARGE(); }
+    return 0;
+}
+
 # `filter_map(.ok())` over `count` documents fetched through `json_fp`, which is
 # `fn(i): cstring`.
 #

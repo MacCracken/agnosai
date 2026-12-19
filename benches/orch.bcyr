@@ -1304,7 +1304,7 @@ fn _b_sched_enqueue_prebuilt(): i64 {
 #
 # ⚠ **Measured at TWO depths on purpose, and the two are not supposed to
 # match.** `agnosai_scheduler_dequeue` pops with `vec_remove(q, 0)`, an O(n)
-# element shift (lib/vec.cyr:174), where the oracle has `VecDeque::pop_front` at
+# element shift (`lib/vec.cyr`), where the oracle has `VecDeque::pop_front` at
 # O(1). Draining 100 tasks costs 5 x sum(0..19) = 950 shifted slots and looks
 # fine; draining 1000 costs 5 x sum(0..199) = 99,500. The quadratic is the
 # port's, not the oracle's, and only the second depth makes it legible.
@@ -1619,7 +1619,7 @@ fn _b_pubsub_subscribe_at_cap(): i64 {
 # reached. One `chan_new(1)`, one map insert, one map delete.
 #
 # ⚠ **Run at TWO pending depths, and the second is the one worth having.**
-# `lib/hashmap.cyr:322` `map_delete` writes a TOMBSTONE and never reclaims it,
+# `lib/hashmap.cyr`'s `map_delete` writes a TOMBSTONE and never reclaims it,
 # and `map_set_a` grows on the LIVE count only — so a gate churning
 # request/cancel at a realistic depth fills its table with tombstones and every
 # later `_map_find` probes further before reusing one. `_agnosai_approval_forget`
@@ -1833,7 +1833,7 @@ fn _b_ipc_roundtrip(): i64 {
 # The oracle's `IPC throughput (100 msgs, same conn)` (ipc.rs:40) — the same
 # echo, 100 times on one connection, so establishment is amortised away.
 #
-# ⚠ **`bench_batch_stop` is passed the OUTER count, not n*100.** lib/bench.cyr:384
+# ⚠ **`bench_batch_stop` is passed the OUTER count, not n*100.** It
 # divides elapsed by the batch size, so passing n*100 would silently rename the
 # row's unit from per-iteration-of-100 to per-message and nobody reading the CSV
 # later could recover which it was. This row is per-iteration-of-100, i.e.
@@ -1899,7 +1899,7 @@ fn _b_ipc_bind_close(): i64 {
 # background connect load.
 #
 # ⚠ **Read the name literally — this is NOT the cost of a connect/accept PAIR.**
-# majra's `ipc_bind` listens with a backlog of 128 (lib/majra.cyr:2665) and
+# majra's `ipc_bind` listens with a backlog of 128 (`lib/majra.cyr`) and
 # connect costs about what accept does, so the client thread essentially never
 # parks and the timed loop nearly always finds a connection already queued. What
 # is measured is the server side alone, with the client kept off the critical
@@ -1940,7 +1940,7 @@ fn _b_ipc_accept_under_load(): i64 {
 # `_agnosai_ipc_read_all` exist for, which is the interesting part at this size.
 #
 # ⚠ **n is 50 and must not be raised.** `agnosai_ipc_read_frame` allocs the
-# 1 MiB payload and then `str_from_buf` COPIES it (lib/str.cyr:609), so ~2 MiB
+# 1 MiB payload and then `str_from_buf` COPIES it (`lib/str.cyr`), so ~2 MiB
 # per iteration is retained for the life of the process. The frame verbs have no
 # `_a` form to thread an arena through; adding one is the prerequisite for a
 # larger n, not a bigger number here.
@@ -1976,7 +1976,7 @@ fn _b_ipc_frame_1mib(): i64 {
 # the loop DRAINS, which is mandatory — see the header on the blocking fan-out.
 #
 # ⚠ **The 64 KiB row exists to PIN AN EQUALITY, not to show a cost.** majra's
-# `relay_msg_new` stores the payload POINTER (lib/majra.cyr:1971) rather than
+# `relay_msg_new` stores the payload POINTER (`lib/majra.cyr`) rather than
 # copying it, and tests/fleet_relay.tcyr:197 asserts exactly that. So a 64 KiB
 # payload sends in the same time as a null one and this row should land on top
 # of `relay_send_1_sub_drained`. The oracle's `payload.clone()` is a 64 KiB heap
@@ -2016,7 +2016,7 @@ fn _b_relay_send(name, nsubs, payload, n): i64 {
 # ⚠ **The one relay row with an agnosai-owned cost.** `agnosai_relay_broadcast`
 # (src/fleet/relay.cyr:113) calls `agnosai_relay_send(r, str_from(""), ...)` — a
 # fresh allocation on every broadcast — where majra's own `relay_broadcast`
-# (lib/majra.cyr:2058) passes a bare 0 and allocates nothing. Pairing this row
+# (`lib/majra.cyr`) passes a bare 0 and allocates nothing. Pairing this row
 # against `relay_send_1_sub_drained` is what makes that visible, and it is the
 # only thing in the whole wrapper that benchmarks on its own merits. Measured
 # 2.485/2.436 µs and 2.614/2.489 µs on two runs: the per-broadcast allocation is
@@ -2081,10 +2081,10 @@ fn _b_relay_receive_accept(): i64 {
 # duplicate-drop early return, before the eviction sweep and the fan-out).
 #
 # ⚠ **The oracle's `rand::random::<u64>() % 500 + 1` is NOT reproduced, on
-# purpose.** The only PRNG in reach is `random_bytes` (lib/random.cyr:34), a real
+# purpose.** The only PRNG in reach is `random_bytes` (`lib/random.cyr`), a real
 # `sys_getrandom` syscall that would swamp a sub-microsecond measurement. It is
 # also not load-bearing: majra's dedup is a single `seq <= last` compare against
-# ONE per-sender DedupEntry (lib/majra.cyr:2163-2170), not a set-membership test,
+# ONE per-sender DedupEntry (`relay_receive_ex` in `lib/majra.cyr`), not a set-membership test,
 # so every value in 1..500 takes the byte-identical path. A deterministic index
 # measures the same branch and is reproducible run to run.
 #
@@ -2132,7 +2132,7 @@ fn _b_relay_receive_dupes(): i64 {
 #
 # ⚠ **The port pays more here, and the extra is agnosai's.** majra's
 # `relay_stats` already `fl_alloc`s a 48-byte snapshot and runs FIVE
-# `counter_get` calls plus a `map_size` (lib/majra.cyr:2299-2308).
+# `counter_get` calls plus a `map_size` (`lib/majra.cyr`).
 # `agnosai_relay_stats` then allocates ANOTHER 24 bytes and copies three fields
 # out of it (src/fleet/relay.cyr:192-199). Two allocations per call against the
 # oracle's one lock. That wrapper tax is what this row exists to surface.

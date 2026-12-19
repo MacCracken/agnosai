@@ -42,7 +42,8 @@
 # One log event, with this module's target and its span (ADR 042).
 include "src/log.cyr"
 
-# ⚠ **The one `lib/` include in `src/`, and it is for the guard profile's consumers.**
+# ⚠ **With `strcase.cyr`'s two, the only `lib/` includes in `src/`, and they are for the guard
+# profile's consumers.**
 # `_agnosai_redact_prefix` decodes UTF-8 with the stdlib's `_uc_decode_utf8`
 # (`lib/unicode/_decode.cyr`). agnosai's own builds already have it: `unicode` is in its
 # `[deps] stdlib`, and since cyrius 6.7.18 bayan includes the family too. Includes are
@@ -283,44 +284,58 @@ fn agnosai_contains_ssn(text: Str): i64 {
 
 # Whether the response echoes a window of the system prompt.
 #
-# Case-insensitive, over 50-byte windows. See the module header for the two
-# window-loop quirks this reproduces: a prompt of 50 bytes or fewer is never
-# detected, and the final window is never checked.
+# Case-insensitive in any script that has case (2.7.4, ASCII alone before that: a prompt in Russian
+# or Greek got past in capitals), over 50-byte windows of the folded text. See the module header for
+# the two window-loop quirks this reproduces: a prompt of 50 bytes or fewer is never detected, and the
+# final window is never checked.
 fn agnosai_contains_prompt_leak(response: Str, system_prompt: Str): i64 {
     return agnosai_contains_prompt_leak_a(default_alloc(), response, system_prompt);
 }
 
-# Whether the `n` bytes at `needle` occur in the `hlen` bytes at `hay`.
-fn _agnosai_bytes_contain(hay, hlen, needle, n): i64 {
-    for (var i = 0; i + n <= hlen; i = i + 1) {
-        if (memeq(hay + i, needle, n) == 1) { return 1; }
+# Whether some `AGNOSAI_LEAK_WINDOW` bytes of the prompt at `pd` are in the response at `rd`, a window
+# that starts at `last` or after it aside.
+#
+# **Only every 43rd place in the response is looked at (2.7.4).** A window of 50 bytes covers one of
+# those and the seven bytes after it, wherever it starts, so a run shared by the two has eight bytes in
+# the prompt that begin at such a place. Each such eight is looked for in the prompt as one word, and
+# where it is found the run is measured outward from it, no further than a window reaches. It was every
+# window against every place: 1.0 million compares for a 300-byte prompt and a 4 KiB answer, on every
+# task a model answers. `tests/server_output_filter.tcyr` holds it to that search's answers.
+fn _agnosai_leak_shared(rd, rlen, pd, plen, last): i64 {
+    var reach = AGNOSAI_LEAK_WINDOW - 8;
+    for (var at = 0; at + 8 <= rlen; at = at + reach + 1) {
+        var word = load64(rd + at);
+        for (var s = 0; s + 8 <= plen; s = s + 1) {
+            if (load64(pd + s) != word) { continue; }
+            var back = 0;
+            while (back < reach && back < at && back < s
+              && load8(rd + at - back - 1) == load8(pd + s - back - 1)) { back = back + 1; }
+            # The run's earliest window here: if it starts too late to count, so does every other.
+            if (s - back >= last) { continue; }
+            var need = AGNOSAI_LEAK_WINDOW - back;
+            var on = 8;
+            while (on < need && at + on < rlen && s + on < plen
+              && load8(rd + at + on) == load8(pd + s + on)) { on = on + 1; }
+            if (on == need) { return 1; }
+        }
     }
     return 0;
 }
 
-# `agnosai_contains_prompt_leak`, with its two lowered copies in allocator `a`.
-#
-# ⚠ **A window is compared in place, and is not a `Str`.** This minted a 16-byte header
-# per window on the no-free bump, so a 300-byte prompt cost 4 KiB on every task a model
-# answered, for good, and it was the largest single thing that path left behind.
+# `agnosai_contains_prompt_leak`, with its two folded copies in allocator `a`.
 fn agnosai_contains_prompt_leak_a(a, response: Str, system_prompt: Str): i64 {
-    var plen = str_len(system_prompt);
-    if (plen == 0) { return 0; }
-    var threshold = AGNOSAI_LEAK_WINDOW;
-    if (plen < threshold) { threshold = plen; }
-    if (threshold == 0) { return 0; }
-
-    var lower_resp = _agnosai_to_ascii_lower_a(a, response);
-    var lower_prompt = _agnosai_to_ascii_lower_a(a, system_prompt);
-    var pd = str_data(lower_prompt);
-    var rd = str_data(lower_resp);
-    var rlen = str_len(lower_resp);
-
-    # The oracle's exclusive `0..len - threshold`.
-    for (var start = 0; start < plen - threshold; start = start + 1) {
-        if (_agnosai_bytes_contain(rd, rlen, pd + start, threshold) == 1) { return 1; }
-    }
-    return 0;
+    if (str_len(system_prompt) == 0) { return 0; }
+    var folded_resp = agnosai_str_fold_a(a, response);
+    var folded_prompt = agnosai_str_fold_a(a, system_prompt);
+    # ⚠ No memory to look with is not a clean answer.
+    if (folded_resp == 0 || folded_prompt == 0) { return 1; }
+    var pd = str_data(folded_prompt);
+    var rd = str_data(folded_resp);
+    var rlen = str_len(folded_resp);
+    var plen = str_len(folded_prompt);
+    # The oracle's exclusive `0..len - threshold`: a prompt no longer than a window has none.
+    if (plen <= AGNOSAI_LEAK_WINDOW) { return 0; }
+    return _agnosai_leak_shared(rd, rlen, pd, plen, plen - AGNOSAI_LEAK_WINDOW);
 }
 
 # The oracle's `warn!` when a scan finds anything.

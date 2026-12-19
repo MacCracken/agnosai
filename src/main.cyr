@@ -23,7 +23,7 @@
 #      divergence, and the claim that it was is retired.** This entry used to
 #      read "sakshi has no JSON output mode and no `EnvFilter`" and `roadmap.md`
 #      M9 planned an upstream filing for it; `sakshi_set_emit_hook`
-#      (`lib/sakshi.cyr:1038`) routes every event through a caller-supplied
+#      (`lib/sakshi.cyr`) routes every event through a caller-supplied
 #      formatter, which is what `src/telemetry/mod.cyr` now installs. Output is
 #      the oracle's JSON, byte for byte — **including per-event structured
 #      fields**, which sakshi 2.4.10 made reachable through the emit hook on
@@ -79,6 +79,7 @@ include "src/strcase.cyr"
 # high so every tool that wants a reusable arena can reach it.
 include "src/arena_pool.cyr"
 include "src/done_word.cyr"
+include "src/mapped_arena.cyr"
 include "src/semaphore.cyr"
 include "src/log.cyr"
 include "src/log_fields.cyr"
@@ -226,7 +227,7 @@ fn _agnosai_main_load_inbound_trace(): i64 {
 # (`rust-old/src/main.rs:16-55`), branch for branch.
 #
 # **Set-but-empty is not the same as unset, and `getenv` already distinguishes
-# them**: `FOO=` returns a non-zero pointer to `""` (`lib/io.cyr:621`) where
+# them**: `FOO=` returns a non-zero pointer to `""` (`lib/io.cyr`) where
 # unset returns 0, which is exactly Rust's `Ok("")` vs `Err(NotPresent)`. That
 # matters here because `AGNOSAI_JWT_PUBLIC_KEY=` must NOT build a JwtConfig —
 # the oracle's `.filter(|k| !k.is_empty())` (`main.rs:26`) drops it — while
@@ -273,8 +274,8 @@ fn _agnosai_main_load_auth_config(): i64 {
 # yields an empty URL, because `unwrap_or_else` fires on `Err` only
 # (`rust-old/src/main.rs:79`).
 #
-# `str_from` borrows rather than copies (`lib/str.cyr:35`), and `getenv`'s buffer
-# is heap-allocated and never freed (`lib/io.cyr:624`), so the borrow outlives
+# `str_from` borrows rather than copies (`lib/str.cyr`), and `getenv`'s buffer
+# is heap-allocated and never freed (`lib/io.cyr`), so the borrow outlives
 # every use.
 fn _agnosai_main_hoosh_url(): i64 {
     var v = getenv("HOOSH_URL");
@@ -473,18 +474,17 @@ fn _agnosai_main_log_int(level, msg, msg_len, key, key_len, n): i64 {
 #
 # **`SYS_EXIT` is `exit(2)`, which exits one thread.** That was harmless while
 # `main` did nothing, and stops being harmless the moment `agnosai_serve` runs:
-# `sandhi_server_run_pooled` returns 1 from three places — `lib/sandhi.cyr:14192`
-# (worker-arg allocation failed, before any thread), `:14203` (accept-state
-# allocation failed) and `:14213` (a fatal accept) — and the last two return
+# `sandhi_server_run_pooled` (`lib/sandhi.cyr`) returns 1 on a failure, and two of
+# those, an accept state it cannot allocate and a fatal accept, return
 # into a process that already has up to `AGNOSAI_SERVE_WORKERS` threads alive,
 # some parked in `chan_recv` and some mid-request. Exiting only the main thread
 # there leaves the process running with no acceptor: a hang, not a crash.
 #
 # `exit_group(2)` is the fix and exists on every Linux target — 231 on x86_64
-# (`lib/syscalls_x86_64_linux.cyr:83`), 94 on the aarch64 cross build named in
-# `cyrius.cyml [release].cross_bins` (`lib/syscalls_aarch64_linux.cyr:101`) —
+# (`SYS_EXIT_GROUP` in `lib/syscalls_x86_64_linux.cyr`), 94 on the aarch64 cross build named in
+# `cyrius.cyml [release].cross_bins` (`lib/syscalls_aarch64_linux.cyr`) —
 # but **not on agnos**, which defines `SYS_EXIT` alone
-# (`lib/syscalls_x86_64_agnos.cyr:23`). The guard is therefore load-bearing
+# (`lib/syscalls_x86_64_agnos.cyr`). The guard is therefore load-bearing
 # rather than decorative, and the trailing `SYS_EXIT` is both the agnos path and
 # the unreachable belt-and-braces on Linux, where `exit_group` does not return.
 fn _agnosai_exit_process(code): i64 {
@@ -501,7 +501,7 @@ fn _agnosai_exit_process(code): i64 {
 #
 # Order follows `rust-old/src/main.rs:74-135` so the startup log reads the same.
 # `alloc_init()` comes first because everything below allocates — `getenv`
-# itself does (`lib/io.cyr:624`).
+# itself does (`lib/io.cyr`).
 #
 # Two calls the oracle does not make, both justified at their site: the resource
 # budget is explicit rather than `0`, and the JWT key is decoded eagerly.

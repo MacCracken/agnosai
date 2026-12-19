@@ -15,15 +15,18 @@
 #   src/tools/builtin/load_testing     1 MiB + persistent, PER USER
 #   src/server/serve.cyr              64 KiB, per a2a callback
 #
-# `arena_allocator(n)` is `alloc(56)` + `alloc(n + 16)` (`lib/alloc.cyr:745,370`)
+# `load_testing` has left it (2.7.4): how many arenas it needs is its caller's to say, up to 1,500 at
+# once, and a pool keeps what it was ever given. Its arenas are `src/mapped_arena.cyr`'s.
+#
+# `arena_allocator(n)` is `alloc(56)` + `alloc(n + 16)` (`lib/alloc.cyr`'s `arena_new`)
 # plus `allocator_new`'s `alloc(40)` — all on the **global bump, which has no
-# free**. `reset_via` dispatches to `arena_reset` (`lib/alloc.cyr:493`), which
+# free**. `reset_via` dispatches to `arena_reset` (`lib/alloc.cyr`), which
 # only rewinds `base`/`ptr`/`end`; the chunk is never returned and the next call
 # builds a new one. Measured: **2,621,552 bytes** charged per
 # `arena_allocator(2.5 MiB) + reset_via`, every iteration.
 #
 # The cost is virtual address space — chunks are anonymous overcommitted mmaps
-# and only touched pages count against RSS (`lib/alloc.cyr:150`) — but it grows
+# and only touched pages count against RSS — but it grows
 # monotonically for process lifetime, and VMAs are a finite resource.
 #
 # ## Why a pool, and not the three obvious alternatives
@@ -40,7 +43,7 @@
 # * **sandhi's per-request arena is the wrong tool**, though it is reachable on a
 #   pool worker. It is 64 KiB with `ARENA_FULL_SPILL`, and sandhi allocates its
 #   receive buffer eagerly at the FULL `max_response_bytes` cap before a byte
-#   arrives (`lib/sandhi.cyr:4644`). Every spilled byte is a permanent global-bump
+#   arrives (`_sandhi_http_exchange_a`). Every spilled byte is a permanent global-bump
 #   `alloc`, so pointing agnos at it converts 5 MiB of untouched VA into ~4 MiB of
 #   RSS-charged permanent bump **per call** — strictly worse. It is also reset by
 #   sandhi between requests, which would rewind a caller's live state at the
@@ -52,15 +55,14 @@
 #
 # A `chan_new(slots)` channel prefilled with `slots` growable arenas. Acquire is
 # `chan_try_recv`; release is `reset_via` then `chan_try_send`. The channel is
-# already mutex-guarded (`lib/thread.cyr:694,617`), so the pool adds no
+# already mutex-guarded (`lib/thread.cyr`), so the pool adds no
 # synchronisation of its own — one uncontended futex mutex per operation, against
 # the millisecond-scale HTTP exchange it wraps.
 #
 # ⚠ **Acquire NEVER blocks.** `chan_recv` blocks and there is no `mutex_trylock`,
 # so a blocking acquire would turn pool pressure into a hung request on a sandhi
-# worker — and `load_testing` holds TWO arenas per worker, which is a textbook
-# two-resource deadlock. An empty pool mints a fallback arena instead: slower and
-# unpooled, but never stuck.
+# worker, and one that holds two arenas could wait on itself. An empty pool mints a
+# fallback arena instead: slower and unpooled, but never stuck.
 #
 # ⚠ **No "is this one mine" marker, deliberately.** Release just tries to send;
 # a full channel means the arena is surplus and it goes on the spare stack. Pooled
@@ -148,7 +150,7 @@ fn agnosai_arena_pool_acquire(p): i64 {
     if (a != 0) { return a; }
 
     # Empty. A spare if there is one, else mint: never block — see the header on
-    # why blocking here deadlocks `load_testing` and hangs a sandhi worker. This
+    # why blocking here hangs a sandhi worker. This
     # mutex is held for one pop, so it cannot be what a worker waits on for long.
     atomic_fetch_add(p + AGN_AP_FALLBACKS, 1);
     var mtx = load64(p + AGN_AP_MUTEX);

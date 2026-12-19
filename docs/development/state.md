@@ -2,9 +2,28 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-19 (the 2.7.3 release gate).
+> Last refreshed: 2026-12-19 (the 2.7.4 release gate).
 
-## Now — 2.7.3
+## Now — 2.7.4
+
+| | |
+|---|---|
+| **version** | **2.7.4** (cut 2026-12-19, `version-bump.sh`'s UTC date): what the 2.7.x line had left over. A load test gives its memory back; the injection scan and the prompt-leak check each read a text once; names and leaked prompts match in any script; one pub/sub subscriber can leave; the presets are embedded by the toolchain |
+| **cyrius pin** | **6.7.18**, unchanged |
+| **tests** | **124 suites, 14,749 assertions, 0 failed** under `CYRIUS_DCE=1`, with the 6.7.18 toolchain first on `PATH`: a full run of 14,744, and `strcase` run again with five more. 2.7.3's read 14,602. New: `mapped_arena`. The injection scan is held to the 31 passes it replaced on 30,000 generated texts, and the prompt-leak check to the search of every window on 6,000. **81 mutants**: 76 killed, six of those only once a test was added for them, and five that change no answer. ⚠ **`orch_lifecycle`'s cancel storm, written at 2.7.2, could fail on a busy machine, and did here**: it wanted `crew_completed` from a crew cancelled before its turn came, which never ran and has no events (ADR 032). The test was wrong and is corrected; it failed in 6 of 8 runs made eight at once, and then in none of 32 |
+| **coverage** | **100%**: 120/120 files, 2,215/2,215 fns named by a test (gate `--min 80`), from 2,210. The five are `agnosai_pubsub_unsubscribe`, `agnosai_str_fold_a` and the mapped arena's three, each run by its suite |
+| **dist** | `dist/agnosai.cyr` 56,265 lines + `dist/agnosai-guard.cyr` 1,340, both v2.7.4, by `wc -l` (2.7.3's read 56,013 and 1,115). 129 modules: `mapped_arena` in, `definitions/presets_data` out |
+| **binary** | `build/agnosai` **3,513,888 B** (2.7.3: 3,476,584): the Unicode fold tables are reached now. aarch64 **8,309,712 B** (8,280,624), not compacted, built and not started; `tests/mapped_arena.tcyr` was run for it under qemu. The native binary, against a stub gateway, passed 2.7.0's 13 live checks, a crew killed mid-call and resumed among them |
+| **deps** | Unchanged from 2.7.3. `dist/agnosai-guard.deps` gained `unicode/casefold`, and a project that vendors that bundle alone was built and run with it |
+| **lock** | `cyrius.lock` unchanged: 120 files, 9 commit pins |
+| **gates** | `check-symbols.sh`: 4,064 top-level definitions across 130 files, no duplicates, all prefixed. `check-clean.sh`: fmt and lint 277 files, doc 131, doctest, vet, deny, `deps --verify` 120, lib snapshot 113, log lengths 276, dist matches src, and two new checks: no comment cites `lib/` by line, and every file of `src/presets/` is embedded. Fuzz 4/4. CI replica (ubuntu:26.04, wasmtime 47.0.3, fresh user, all 9 pins from GitHub, `--network host`): **every `ci.yml` step passed**, 124 suites, 14,590 assertions, 0 failed, coverage 2,215/2,215, the example, fuzz 4/4 and `cyrius bench`, 22 files. The five assertions added to `tests/strcase.tcyr` came after it |
+| **benchmarks** | Against 2.7.3, the two run in turn, best of 15 to 23: `prompt_scan_clean_4k` 356 → 9.4 µs, `leak_check_4k` (new row) 6.07 ms → 69 µs, `handoff_render_3_answers_4k` 1,565 → 187 µs, `durable_load_miss` 4.70 → 2.85 µs, `assembler_match_score` 277 → 172 ns, and `assemble_team_5m_20a` 19.7 → 23.0 µs, slower. **`durable_load_*` is explained**: the 2026-08-14 crash fix asks whether a path is a directory, 1.85 µs, and a miss no longer pays it. Six new rows, in `benches/text_scan.bcyr` and `load_test.bcyr`. 311 rows in `bench-history.csv` for 2.7.4, median 3.8% under 2.7.3's. ⚠ Other projects kept the machine busy, so they were recorded a file at a time, each once the CPUs were under 22% busy, and kept only if the rows whose code had not changed read no slower than 2.7.3's. Two sets recorded whole were discarded. Both kept-bytes lines read 0 |
+| **memory** | One load test of 500 users, against a real local server answering 2 KB pages with huge pages `always`. At 2.7.3: 68 MB before, 4,503 MB after, none of it given back. The 1,070 MB this read before was with a stub for the request, so without sandhi's 16 MiB buffers. Now: 21 MB before, 49 after, 172 at the highest of three runs, and what stays is sandhi's 568 B a request (roadmap, *Waiting on another project*). ⚠ **A server at rest reads 243 MB there (2.7.3: 290), over the roadmap's 100 MB**, and 4 MB with huge pages off: it is its threads' stacks, which cyrius 6.7.23 is to fix |
+| **build warnings** | Unchanged from 2.7.3 |
+| **consumer** | Not re-run. agnostic pins 2.3.7. thoth vendors the guard bundle and already lists `unicode` in its `stdlib` |
+| **upstream filings** | Unchanged from 2.7.3: three not committed, bote (MCP client) and hoosh (`temperature`), both left until cyrius 6.7 closes, and cyrius (a thread's stack with no `MAP_STACK`), which the user is taking into 6.7.23 |
+
+### 2.7.3 — the release (2026-12-19)
 
 | | |
 |---|---|
@@ -2162,7 +2181,7 @@ Two things landed alongside the ports rather than inside them. **`src/strcase.cy
 is a port-local root module extracted at the third caller
 (`server/prompt_guard`, `fleet/cost_planning`, `definitions/assembler`) — no
 oracle counterpart, since Rust gets it from `eq_ignore_ascii_case`; 41
-assertions. **`src/definitions/presets_data.cyr` is GENERATED** by
+assertions. (Until 2.7.4, which embeds them.) **`src/definitions/presets_data.cyr` is GENERATED** by
 `./scripts/gen-presets.sh` from `src/presets/*.json` and committed;
 `scripts/check-clean.sh` runs the generator's `--check` so the two cannot drift.
 It stands in for the oracle's eighteen `include_str!`s, which Cyrius has no

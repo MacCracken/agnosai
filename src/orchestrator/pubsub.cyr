@@ -222,6 +222,31 @@ fn agnosai_pubsub_publish(ps, topic: Str, payload): i64 {
     return 0;
 }
 
+# Detach one subscriber: the channel `agnosai_pubsub_subscribe` answered for this pattern.
+#
+# It is closed, so a reader parked on it is released, and one that is not may still take what was
+# queued. The pattern goes with its last subscriber, as the cap counts patterns. Returns 1, or 0
+# when `ch` is not a subscriber of `pattern`, which leaves it open: it may be another pattern's.
+#
+# The oracle's receiver detaches by being dropped. Through 2.7.3 a subscriber here could only be
+# removed with every other of its pattern, so one that had stopped reading was published to for good.
+fn agnosai_pubsub_unsubscribe(ps, pattern: Str, ch): i64 {
+    var mtx = load64(ps + AGN_PS_MUTEX);
+    mutex_lock(mtx);
+    var subs = load64(ps + AGN_PS_SUBS);
+    var list = map_get(subs, pattern);
+    var at = 0 - 1;
+    if (list != 0) { at = vec_find(list, ch); }
+    if (at >= 0) {
+        vec_remove(list, at);
+        if (vec_len(list) == 0) { map_delete(subs, pattern); }
+        # Under the mutex, so a publish already walking the list has finished with it.
+        chan_close(ch);
+    }
+    mutex_unlock(mtx);
+    return at >= 0;
+}
+
 # Remove every subscriber channel for a pattern.
 #
 # The oracle drops the sender, after which existing receivers see

@@ -40,3 +40,11 @@ line's wire, which is why it is an ADR.
   once no name collides.
 - **Remove the presets altogether.** Leaves the format with no worked example, and the route with nothing
   to serve.
+
+## Note, 2.7.4 — the documents are embedded as they are written
+
+`cyrius.cyml`'s `[embed]` (cyrius 6.6.19) reads the three files into every build, `[lib] embed` carries them in the
+bundle, and `agnosai_preset_json` gives their order. The generator script and the source file it wrote are gone, and with
+them the check that the two agreed: an edited document is in the next build. They are no longer stripped of their
+indentation on the way, so `GET /api/v1/presets` parses 4.6 KB rather than 3.7. A document added to `src/presets/` and not
+to `[embed]` fails `scripts/check-clean.sh`.

@@ -168,6 +168,15 @@ fn _t_status(w, code): i64 {
 # and each put. Lower it when sandhi moves.
 var _T_SANDHI_BYTES_PER_KEPT_REQUEST = 568;
 
+# What the process has mapped, in KiB.
+fn _t_mapped_kb(): i64 {
+    var buf[256];
+    var n = file_read_all("/proc/self/statm", &buf, 255);
+    var pages = 0;
+    for (var i = 0; i < n && load8(&buf + i) != 32; i = i + 1) { pages = pages * 10 + load8(&buf + i) - 48; }
+    return pages * 4;
+}
+
 fn _t_http_cost(): i64 {
     _t_serve(_T_KEEP, 0);
     var w = agnosai_lt_worker_new(_t_url(), clock_now_ns() + 30000000000, 20, &agnosai_lt_http_executor, 0);
@@ -261,16 +270,20 @@ fn _t_http_suite(): i64 {
     agnosai_lt_worker_release(w);
 
     # Each new connection takes the place of the last in its arena. Without the reset that arena
-    # grows by a whole response buffer a request, which is 16 MiB.
+    # grows by a whole response buffer a request, which is 16 MiB. Scratch has had no request.
     w = agnosai_lt_worker_new(_t_url(), clock_now_ns() + 30000000000, 1, &agnosai_lt_http_executor, 0);
     agnosai_lt_http_executor(w);
     reset_via(agnosai_lt_worker_scratch(w));
-    var grown = alloc_used();
+    var held = agnosai_mapped_arena_capacity(load64(w + AGN_LT_CONN));
+    assert(held > AGNOSAI_LT_MAX_RESPONSE_BYTES, "a connection's arena holds a whole response buffer");
     for (var ar_i = 0; ar_i < 30; ar_i = ar_i + 1) {
         agnosai_lt_http_executor(w);
         reset_via(agnosai_lt_worker_scratch(w));
     }
-    assert(alloc_used() - grown < 1048576, "and thirty more connections take the first one's place");
+    assert_eq(agnosai_mapped_arena_capacity(load64(w + AGN_LT_CONN)), held,
+      "and thirty more connections take the first one's place");
+    assert_eq(agnosai_mapped_arena_capacity(agnosai_lt_worker_scratch(w)), AGNOSAI_LT_ARENA_BYTES,
+      "with the scratch arena, which none of them ran in, still at its start");
     agnosai_lt_worker_release(w);
 
     # The one that decides whether a run's numbers can be trusted against a real server.
@@ -310,12 +323,13 @@ fn _t_http_suite(): i64 {
     assert_eq(agnosai_lt_http_executor(w), 200, "a connection is opened");
     reset_via(agnosai_lt_worker_scratch(w));
     var conn_arena = load64(w + AGN_LT_CONN);
-    var holds = arena_used(load64(conn_arena + 32));
-    assert(holds > 0, "and lives in the worker's connection arena");
+    var holds = load64(conn_arena + AGN_MA_PTR);
+    assert(agnosai_mapped_arena_capacity(conn_arena) > AGNOSAI_LT_ARENA_BYTES,
+      "and lives in the worker's connection arena");
     var good_url = load64(w + AGN_LT_URL);
     store64(w + AGN_LT_URL, str_from("http://"));
     assert_eq(agnosai_lt_http_executor(w), 0, "a URL that does not parse is a transport error");
-    assert_eq(arena_used(load64(conn_arena + 32)), holds, "and the connection's arena is left alone");
+    assert_eq(load64(conn_arena + AGN_MA_PTR), holds, "and the connection's arena is left alone");
     assert_eq(sandhi_http_pool_idle_count(load64(w + AGN_LT_POOL)), 1, "with the connection still kept");
     store64(w + AGN_LT_URL, good_url);
     reset_via(agnosai_lt_worker_scratch(w));
@@ -388,23 +402,41 @@ fn _t_cost_suite(): i64 {
     assert_eq(load8(str_data(load64(w0 + AGN_LT_URL)) + str_len(url)), 0, "a worker's url is NUL-terminated");
     assert_neq(str_data(load64(w0 + AGN_LT_URL)), str_data(url), "and a copy, for the worker's life");
 
-    # Everything a run builds is in `a` or a pooled arena, and its threads are detached: this was
-    # 4,120 B a user, for good, through 2.3.5.
-    #
-    # ⚠ The pool hands arenas out first in, first out, so a first run warms only the slots it took,
-    # and a second of the same size takes fresh ones and reads 1 MiB a user. One worker per slot
-    # warms them all.
+    # Everything a run builds is in `a` or in its workers' mapped arenas, and its threads are detached:
+    # this was 4,120 B a user, for good, through 2.3.5, and 2 MiB a user from then to 2.7.3, in pools
+    # that kept every arena they were given.
     var tool = agnosai_load_testing_tool();
-    agnosai_load_test_run_a(ar, url, _AGNOSAI_LT_POOL_SLOTS, 1, &_t_exec_ok);
+    # The report's own memory first, so what is measured is the users'.
+    alloc_via(ar, 16777216);
     reset_via(ar);
     var run_before = alloc_used();
-    var r = agnosai_load_test_run_a(ar, url, _AGNOSAI_LT_POOL_SLOTS, 1, &_t_exec_ok);
-    var per_user = (alloc_used() - run_before) / _AGNOSAI_LT_POOL_SLOTS;
+    var mapped_before = _t_mapped_kb();
+    var r = agnosai_load_test_run_a(ar, url, 40, 1, &_t_exec_ok);
+    var per_user = (alloc_used() - run_before) / 40;
     assert_neq(r, 0, "a run on the call's allocator finishes");
     assert_eq(agnosai_lt_result_total_requests(r), AGNOSAI_LT_MAX_TOTAL_REQUESTS,
       "having made enough requests that a per-request cost could not hide");
-    assert_eq(per_user, 0, "and leaves nothing, whatever the requests or the users");
+    assert_eq(per_user, 0, "and leaves nothing, on the first run as on any");
+    # A thread's stack is unmapped a moment after its worker says it is done, so this waits for it.
+    var mapped_after = _t_mapped_kb();
+    for (var mi = 0; mi < 1000 && mapped_after > mapped_before + 1024; mi = mi + 1) {
+        sleep_ms(1);
+        mapped_after = _t_mapped_kb();
+    }
+    assert(mapped_before > 0, "the process's size was read");
+    assert(mapped_after <= mapped_before + 1024, "nor any mapping: 40 users' arenas went back to the system");
     reset_via(ar);
+
+    # A worker that connected has a third arena, which the stub above never asks for.
+    var before_conns = _t_mapped_kb();
+    for (var ci = 0; ci < 40; ci = ci + 1) {
+        var cw = agnosai_lt_worker_new_a(ar, url, 0, 1, &_t_exec_ok, ci);
+        _agnosai_lt_worker_connect(cw);
+        alloc_via(load64(cw + AGN_LT_CONN), AGNOSAI_LT_MAX_RESPONSE_BYTES + 1);
+        agnosai_lt_worker_release(cw);
+    }
+    reset_via(ar);
+    assert(_t_mapped_kb() <= before_conns + 1024, "40 workers' connection arenas go back too");
 
     var missing = agnosai_tool_input_with_alloc(agnosai_tool_input_new(), ar);
     agnosai_tool_execute(tool, missing);
@@ -687,8 +719,8 @@ fn main() {
       "a failed attempt still records a latency — that is why total counts errors");
 
     # --- an exhausted persistent arena stops the worker, it does not spin ---
-    # Unreachable through agnosai_lt_worker_new, which sizes the arena from the
-    # budget — so the guard is pinned white-box by swapping in a tiny arena.
+    # A worker's own arena grows until the system has no memory for it, so the guard is pinned
+    # white-box by swapping in a tiny fixed one.
     # Without the guard the loop would run to the deadline issuing requests
     # whose latencies are all discarded, so the failing shape is a 3s hang
     # rather than a wrong number.

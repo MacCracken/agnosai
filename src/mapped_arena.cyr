@@ -1,0 +1,141 @@
+# =========================================================================
+# mapped_arena — a growing arena whose memory goes back to the system.
+#
+# Port-local, with no counterpart in the Rust line: the standard library's growable arena takes
+# its chunks from `alloc`, which has no free, so what one ever grew to is the process's for good.
+# That suits an arena that is always in use. It does not suit one whose size and number a caller
+# picks: a load test of 500 users grew a process from 68 MB to 4.5 GB, and left it there.
+#
+# The chunks here are `lib/freelist.cyr`'s, which maps anything over 4 KiB on its own and unmaps it
+# when freed. `reset_via` keeps them, so a request loop settles at its high-water mark as it does
+# on any arena; `agnosai_mapped_arena_free` gives everything back, the allocator included.
+#
+# ⚠ **One thread at a time, as any arena.** Making and freeing one is safe from any thread.
+# =========================================================================
+
+# Layout, one block: the five words `lib/alloc.cyr` documents as an Allocator, then this arena's.
+# The state word points at the block itself.
+enum AgnosaiMappedArenaOff {
+    AGN_MA_ALLOC_FP = 0;
+    AGN_MA_REALLOC_FP = 8;
+    AGN_MA_FREE_FP = 16;
+    AGN_MA_RESET_FP = 24;
+    AGN_MA_STATE = 32;
+    # Where the next allocation goes, and where the current chunk ends.
+    AGN_MA_PTR = 40;
+    AGN_MA_END = 48;
+    AGN_MA_FIRST = 56;
+    AGN_MA_CURRENT = 64;
+    # The least a new chunk holds.
+    AGN_MA_CHUNK = 72;
+    AGN_MA_SIZE = 80;
+}
+
+# A chunk is `{ next, capacity }` and then its bytes.
+var _AGNOSAI_MA_CHUNK_HEADER = 16;
+
+# A chunk of `capacity` bytes, linked to nothing, or 0.
+fn _agnosai_ma_chunk(capacity): i64 {
+    var ch = fl_alloc(capacity + _AGNOSAI_MA_CHUNK_HEADER);
+    if (ch == 0) { return 0; }
+    store64(ch, 0);
+    store64(ch + 8, capacity);
+    return ch;
+}
+
+# Allocate from chunk `ch` from here on.
+fn _agnosai_ma_enter(m, ch): i64 {
+    store64(m + AGN_MA_CURRENT, ch);
+    store64(m + AGN_MA_PTR, ch + _AGNOSAI_MA_CHUNK_HEADER);
+    store64(m + AGN_MA_END, ch + _AGNOSAI_MA_CHUNK_HEADER + load64(ch + 8));
+    return 0;
+}
+
+# `size` bytes, aligned to 8, or 0 when the system has none to give.
+fn _agnosai_ma_alloc(m, size): i64 {
+    if (size <= 0 || size > ALLOC_MAX) { return 0; }
+    var want = (size + 7) & (0 - 8);
+    if (load64(m + AGN_MA_PTR) + want > load64(m + AGN_MA_END)) {
+        # The next chunk of the chain when a reset left one big enough, and else a new one before
+        # it, so a big allocation gets its own and the chain stays whole.
+        var cur = load64(m + AGN_MA_CURRENT);
+        var next = load64(cur);
+        if (next == 0 || load64(next + 8) < want) {
+            var capacity = load64(m + AGN_MA_CHUNK);
+            if (want > capacity) { capacity = want; }
+            var ch = _agnosai_ma_chunk(capacity);
+            if (ch == 0) { return 0; }
+            store64(ch, next);
+            store64(cur, ch);
+            next = ch;
+        }
+        _agnosai_ma_enter(m, next);
+    }
+    var p = load64(m + AGN_MA_PTR);
+    store64(m + AGN_MA_PTR, p + want);
+    return p;
+}
+
+# A new block with the old one's bytes; the old one is the arena's until a reset.
+fn _agnosai_ma_realloc(m, old_ptr, old_size, new_size): i64 {
+    var p = _agnosai_ma_alloc(m, new_size);
+    if (p == 0 || old_ptr == 0) { return p; }
+    var n = old_size;
+    if (new_size < n) { n = new_size; }
+    memcpy(p, old_ptr, n);
+    return p;
+}
+
+# One block is not given back on its own.
+fn _agnosai_ma_free_one(m, ptr): i64 {
+    return 0;
+}
+
+# Back to the first chunk, with the rest kept for the next round.
+fn _agnosai_ma_reset(m): i64 {
+    return _agnosai_ma_enter(m, load64(m + AGN_MA_FIRST));
+}
+
+# An Allocator over a mapped arena whose chunks hold `chunk_bytes` or more. 0 when there is no
+# memory for it. The caller ends it with `agnosai_mapped_arena_free`.
+fn agnosai_mapped_arena_new(chunk_bytes): i64 {
+    if (chunk_bytes <= 0) { return 0; }
+    var m = fl_alloc(AGN_MA_SIZE);
+    if (m == 0) { return 0; }
+    var first = _agnosai_ma_chunk((chunk_bytes + 7) & (0 - 8));
+    if (first == 0) {
+        fl_free(m);
+        return 0;
+    }
+    store64(m + AGN_MA_ALLOC_FP, &_agnosai_ma_alloc);
+    store64(m + AGN_MA_REALLOC_FP, &_agnosai_ma_realloc);
+    store64(m + AGN_MA_FREE_FP, &_agnosai_ma_free_one);
+    store64(m + AGN_MA_RESET_FP, &_agnosai_ma_reset);
+    store64(m + AGN_MA_STATE, m);
+    store64(m + AGN_MA_FIRST, first);
+    store64(m + AGN_MA_CHUNK, load64(first + 8));
+    _agnosai_ma_enter(m, first);
+    return m;
+}
+
+# Every chunk and the allocator itself, back to the system. Nothing allocated from it is readable
+# after this. Safe to call with 0.
+fn agnosai_mapped_arena_free(m): i64 {
+    if (m == 0) { return 0; }
+    var ch = load64(m + AGN_MA_FIRST);
+    while (ch != 0) {
+        var next = load64(ch);
+        fl_free(ch);
+        ch = next;
+    }
+    fl_free(m);
+    return 0;
+}
+
+# Bytes the arena's chunks can hold, all of them together.
+fn agnosai_mapped_arena_capacity(m): i64 {
+    if (m == 0) { return 0; }
+    var total = 0;
+    for (var ch = load64(m + AGN_MA_FIRST); ch != 0; ch = load64(ch)) { total = total + load64(ch + 8); }
+    return total;
+}

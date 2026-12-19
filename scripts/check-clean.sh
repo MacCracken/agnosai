@@ -189,16 +189,29 @@ else
     fail=1
 fi
 
-# --- generated sources match their inputs --------------------------------
-# `src/definitions/presets_data.cyr` is committed so a clone builds without
-# running the generator; this is what stops it drifting from `src/presets/*.json`
-# the first time someone edits a preset and forgets.
-if ./scripts/gen-presets.sh --check >/dev/null 2>&1; then
-    echo "generated: presets_data.cyr up to date"
-else
-    note "generated: src/definitions/presets_data.cyr is stale — run ./scripts/gen-presets.sh"
+# --- a library is cited by function, not by line ------------------------
+# `lib/` is re-vendored at every dependency move, so a line number in a comment is wrong from the
+# next one on: at 2.7.4, four of 102 still pointed at what they named. Name the function.
+_cites=$(grep -rnE 'lib/[A-Za-z0-9_/.-]+\.cyr:[0-9]' src tests benches fuzz scripts/*.py .github cyrius.cyml 2>/dev/null || true)
+if [ -n "$_cites" ]; then
+    note "citations: lib/<file>:<line> drifts with every fold — name the function instead:"
+    printf '%s\n' "$_cites" >&2
     fail=1
+else
+    echo "citations: no lib/ line numbers"
 fi
+
+# --- every preset document is embedded -----------------------------------
+# `[embed]` takes one file an entry and no directory, so a preset added under
+# `src/presets/` and not to `cyrius.cyml` would be in the tree and in no binary.
+n=0
+for _p in src/presets/*.json; do
+    n=$((n + 1))
+    grep -q "= \"$_p\"" cyrius.cyml && continue
+    note "presets: $_p is not in cyrius.cyml's [embed]"
+    fail=1
+done
+echo "presets: $n documents"
 
 # --- log literals: the declared length is the literal's (2.1.7, roadmap B28) ---
 # sakshi takes (pointer, length); a miscount truncates the message or hands sakshi its NUL,

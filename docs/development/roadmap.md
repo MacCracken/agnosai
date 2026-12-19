@@ -6,7 +6,7 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.7.3 (2026-12-19).** Nothing of the Rust line is left to port, and `rust-old/` is gone.
+**Status as of 2.7.4 (2026-12-19).** The 2.7.x line is done: nothing of the Rust line is left to port, and `rust-old/` is gone.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
 given a number: it is listed under [*Waiting on another project*](#waiting-on-another-project), with its filed issue,
@@ -49,7 +49,6 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 | Release | What it does |
 |---|---|
-| **2.7.4** | Housekeeping |
 | **2.8.0** | A task in a crew request says what it needs of an agent |
 
 ### 2.3.x — the tool-calling harness (agnostic's M6 waits on this line)
@@ -143,36 +142,9 @@ one.
 row timed its own fixture. "A second live thread" was the huge page a thread's stack lands on, which is cyrius's to fix
 (*Waiting on another project*).
 
-#### 2.7.4 — housekeeping
-
-- **A load test at its cap of 500 users leaves the server holding 1 GB.** Each user has two arenas that start at 1 MiB, and
-  the pools keep what they were ever given. Measured at 2.7.3 with a stub for the request: the process held 69 MB before,
-  1,070 MB after one run of 500 users, and no more after a second. Where huge pages are `always`, one touch of an arena is
-  2 MiB resident; where they are `madvise` it should be far less, which is not measured. An agent's tool call can start
-  one. **Direction:** start the arenas small, as they grow, and measure what a user of a real target then holds.
-- **`durable_load_hit` and `durable_load_miss` read 7.0 µs at 2.7.2, where they read 4.2 and 2.6 in 2026-08.** Part of the
-  "regression found at 2.0.6" that 2.7.3 closed for the other rows. Not looked into. Start with what the rows time, as
-  the others turned out to be their harness.
-- Output-filter leak detection folds ASCII case only. A pub/sub subscriber cannot detach alone, only
-  `unsubscribe_all(pattern)`. `strcase` is ASCII-only though the crew assembler matches user-supplied names.
-- **The injection scan reads a text once per pattern.** `agnosai_prompt_scan_input` makes 31 case-blind passes:
-  347 µs for 4 KiB (`prompt_scan_clean_4k`), so a 32 KiB tool result or dependency's answer costs about 2.8 ms of
-  scan, and a hand-off of three 4 KiB answers 1.05 of its 1.5 ms (measured at 2.4.2). One pass that tries only the
-  patterns a byte's lower case can start must still answer the **first pattern in table order** that matches anywhere,
-  not the first position, as the description it returns is the table's.
-- **`lib/<file>:<line>` citations in `src/` comments drift with every fold.** 63 of them. Convert each to the
-  `` `lib/x.cyr`'s `fn_name` `` form by hand, as an automated rewrite picked the wrong function for some, then gate new
-  ones.
-- **`[embed]` for the presets.** `scripts/gen-presets.sh` and the checked-in `src/definitions/presets_data.cyr` can
-  retire for cyrius's `[embed]` (6.6.19): `[embed] NAME = "path"` gives every compile `NAME()` and `NAME_len()`, read
-  at build time, explicit entries only. All embeds share cycc's 2 MiB string pool, and every binary of the project
-  carries every declared embed. One entry per preset, in order, so `_AGNOSAI_PRESET_JSON_NN` and
-  `agnosai_preset_json(i)` become those calls. **Stays ours:** compaction, as `[embed]` takes the bytes verbatim.
-- **`durable_state` hand-rolls a recursive mkdir the stdlib now has.** Its `_agnosai_mkdir_one` and `_agnosai_mkdir_p`
-  were written because `lib/io.cyr` had no portable `xmkdir` (filed upstream in 2026-07); it now has `xmkdir` and
-  `xmkdir_p`. Move to them, keeping the two behaviours its tests hold: an existing directory is success, and a
-  component that exists as a file is `-ENOTDIR`. The module header's "Three places the stdlib does not reach" goes with
-  them. Found at 2.5.0, which made `durable_state` the crew log's store.
+2.7.4 closed what the line had left over. A load test gives its memory back, where one run of 500 users had left a server
+holding 4.5 GB; the injection scan is one pass; names and leaked prompts are matched in any script; one pub/sub subscriber
+can leave; and the presets are embedded by the toolchain. The line is done.
 
 ### 2.8.x — what a crew request can ask for
 
@@ -219,8 +191,8 @@ waits on ships.
 ### Three reports still open
 
 **⚠ A filing is only visible upstream once it is committed and pushed in that project's repo**, and none of these is:
-that is the user's to do. A newer cyrius fixes neither of the first two. The third is for cyrius itself, which is still
-taking work for 6.7.
+that is the user's to do. A newer cyrius fixes neither of the first two. The third is for cyrius itself, and the user
+is taking it into 6.7.23 (2026-12-19), so it comes with the pin when 6.7 closes (below).
 
 | What agnosai would do | Waits on | Issue | agnosai's half, once it ships |
 |---|---|---|---|
@@ -239,7 +211,10 @@ then done once; done now, it would be done again two cyrius releases later. In o
 1. Sweep the dependencies onto the last 6.7 release. What that breaks is reviewed, and repaired in each project's next
    release.
 2. Move agnosai's pin from 6.7.18 to that cyrius, and take those dependency releases with it.
-3. Check each report again on the result. One that still holds is for the user to commit in its project; one that is
+3. Drop the `prctl` from `benches/helpers.cyr`'s `_b_level` if cyrius's thread stacks set `MAP_STACK` by then, and record what
+   crews that start threads cost: about a third less is expected. A server at rest should come under the 100 MB target
+   too: at 2.7.4 it holds 243 MB where huge pages are always on and 4 MB where they are off, all of it thread stacks.
+4. Check each report again on the result. One that still holds is for the user to commit in its project; one that is
    fixed leaves this file.
 
 **Six of the eight reports are fixed already**, found 2026-12-18 while writing this down: sigil, sandhi and bayan each
@@ -405,13 +380,13 @@ then, in the CHANGELOG, `state.md` and five benchmark headers, means 2.7.2 where
 | B8 | shipped in 2.6.1, server edges (ADR 041); RSA over 4096 bits is *Waiting on another project* |
 | B9, B32 | shipped in 2.3.5, WASM tools (ADR 019's 2.3.5 addendum) |
 | B10, B11 | 2.3.7, JSON forms and log fields |
-| B12, B14 | 2.7.2, tests and benchmarks |
+| B12, B14 | shipped in 2.7.2, tests and benchmarks |
 | B13, B36 | 2.3.6, network tools |
-| B15 | `StateStore` shipped in 2.5.0 (ADR 036); the rest at 2.7.4, housekeeping |
+| B15 | shipped: `StateStore` in 2.5.0 (ADR 036), the rest in 2.7.4 |
 | B16 | chunked request bodies (*Waiting on another project*) |
-| B18, B20, B27 | 2.7.3, benchmark levels |
+| B18, B20, B27 | shipped in 2.7.3, benchmark levels |
 | B25 | shipped in 2.6.1, server edges |
-| B34 | 2.7.4, housekeeping |
+| B34 | shipped in 2.7.4 |
 | B33 | 2.3.1, and its hoosh half in 2.3.3 |
 | B35, B40 | shipped: confinement in 2.3.4 (ADR 031), and B40's WASM half in 2.3.3 with kavach 3.14.7 |
 | B37 | shipped in 2.4.0, the crew lifecycle (ADR 032) |

@@ -8,7 +8,7 @@
 #
 # `src/main.cyr` carried it as stated divergence #3 and the M9 plan (CHANGELOG
 # [2.0.0]) meant to open a sakshi filing for it. Neither survives contact with the library:
-# **`sakshi_set_emit_hook` (`lib/sakshi.cyr:1038`) routes every event through a
+# **`sakshi_set_emit_hook` (`lib/sakshi.cyr`) routes every event through a
 # caller-supplied `fn(ts, level, category, msg, msg_len, elapsed_ns)`**, and its
 # own doc comment names this exact use — "downstream consumers (OTel, custom
 # aggregators, in-memory sinks) ... without sakshi knowing their format". The
@@ -40,7 +40,7 @@
 # It runs once per log line on every worker thread. The default allocator is a
 # no-free bump, so a single `alloc` here grows the process without bound over a
 # server's lifetime — which rules out `iso8601()` and `epoch_to_date()`
-# (`lib/chrono.cyr:263`, `:227`), both of which allocate. Everything below
+# (`lib/chrono.cyr`), both of which allocate. Everything below
 # formats into a stack buffer and exits through one `write(2)`, which is also
 # what sakshi's own stderr path does.
 #
@@ -49,7 +49,7 @@
 # The hook's `ts` argument is **monotonic** (`_sk_now_ns`), and the oracle's
 # JSON `timestamp` is wall clock. So `ts` is deliberately ignored and the
 # formatter reads `clock_epoch_ns()` itself. On agnos that has whole-second
-# granularity (`lib/chrono.cyr:85`), so the microsecond field reads `.000000`
+# granularity (`lib/chrono.cyr`), so the microsecond field reads `.000000`
 # there — stated rather than hidden.
 #
 # ## RUST_LOG means different things in the oracle's two paths
@@ -154,7 +154,7 @@ fn _agnosai_telemetry_level_of(data, len): i64 {
 #
 # ⚠ **A reduction, and a stated one.** `EnvFilter` supports per-target
 # directives, spans, and field predicates; sakshi has a single process-wide
-# level (`lib/sakshi.cyr:1284`). So only two forms are honoured — a bare level
+# level (`lib/sakshi.cyr`'s `sakshi_set_level`). So only two forms are honoured — a bare level
 # (`RUST_LOG=debug`) and a directive naming this crate (`RUST_LOG=agnosai=debug`)
 # — and anything else falls back to the default. A multi-target `RUST_LOG` is
 # **not** partially applied: applying one directive globally would silently
@@ -163,7 +163,7 @@ fn _agnosai_telemetry_level_of(data, len): i64 {
 #
 # Split from the environment read under the port's standing rule 8, and for the
 # same reason `fleet/environment` splits its cgroup parsers — `getenv` reads
-# `/proc/self/environ` (`lib/io.cyr:757`) and there is no `setenv`, so a test
+# `/proc/self/environ` (`lib/io.cyr`) and there is no `setenv`, so a test
 # that went through the variable could only observe whatever the CI runner
 # happened to export. The oracle's own test is vacuous for exactly this reason.
 fn agnosai_telemetry_parse_directive(data, len): i64 {
@@ -543,7 +543,7 @@ fn _agnosai_telemetry_json_sink(target, sc, level, msg, msg_len, fields): i64 {
 # ⚠ `ts` and `elapsed_ns` are unused: see the module header on the two clocks.
 #
 # One `write(2)` per line, matching sakshi's own stderr path
-# (`lib/sakshi.cyr:604`) — the best interleaving guarantee available to a
+# (`lib/sakshi.cyr`'s `_sk_write_stderr`) — the best interleaving guarantee available to a
 # multi-threaded writer, and no worse than what it replaces.
 fn _agnosai_telemetry_json_hook(ts, level, category, msg, msg_len, sixth): i64 {
     if (level == SK_SPAN_ENTER) { return 0; }
@@ -552,7 +552,7 @@ fn _agnosai_telemetry_json_hook(ts, level, category, msg, msg_len, sixth): i64 {
     var n = agnosai_telemetry_format_json_f(&buf, AGNOSAI_TELEMETRY_LINE_CAP,
       clock_epoch_ns(), level, msg, msg_len, sixth);
     # The return is ignored, as sakshi's own stderr writer does
-    # (`lib/sakshi.cyr:610`). At `PIPE_BUF` or less this cannot short-write to a
+    # (`_sk_write_stderr`). At `PIPE_BUF` or less this cannot short-write to a
     # pipe, which is the case that matters.
     syscall(SYS_WRITE, 2, &buf, n);
     return 0;

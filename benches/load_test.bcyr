@@ -6,6 +6,8 @@
 # request connects again. That is what a load test measured every time through 2.3.5, on loopback,
 # where a handshake is at its cheapest and TLS is not involved.
 #
+# `load_test_user_memory` is what a user costs before its first request and after its last.
+#
 # Its own file, not rows in `tools.bcyr`: including a server thread there would move every row
 # already recorded, by the position effects `bench-history.csv` cannot tell from a change.
 #
@@ -106,12 +108,33 @@ fn _b_request(name, answer, n): i64 {
     return 0;
 }
 
+# One user's memory, taken and given back: its three arenas, and the response buffer sandhi takes in
+# two of them, touched as a small page touches it (2.7.4).
+fn _b_worker_memory(): i64 {
+    var n = 2000;
+    var b = bench_new("load_test_user_memory");
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) {
+            var w = agnosai_lt_worker_new(_b_url(), 0, 1, &agnosai_lt_http_executor, 0);
+            _agnosai_lt_worker_connect(w);
+            store8(alloc_via(agnosai_lt_worker_scratch(w), AGNOSAI_LT_MAX_RESPONSE_BYTES + 1), 1);
+            store8(alloc_via(load64(w + AGN_LT_CONN), AGNOSAI_LT_MAX_RESPONSE_BYTES + 1), 1);
+            agnosai_lt_worker_release(w);
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
 fn main() {
     alloc_init();
     sakshi_set_level(SK_FATAL);
     if (_b_server_start() == 0) { return 1; }
     _b_request("load_test_request_kept", _B_KEEP, 20000);
     _b_request("load_test_request_new_connection", _B_CLOSES, 5000);
+    _b_worker_memory();
     return 0;
 }
 

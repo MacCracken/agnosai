@@ -246,6 +246,37 @@ fn main() {
     agnosai_pubsub_unsubscribe_all(ps, str_from("never.subscribed"));
     assert_eq(agnosai_pubsub_pattern_count(ps), 2, "removing an absent pattern changes nothing");
 
+    # --- one subscriber leaves, and the others of its pattern stay (2.7.4) ---
+    var ps4 = agnosai_pubsub_new();
+    var done = str_from("build.done");
+    var s1 = agnosai_pubsub_subscribe(ps4, done);
+    var s2 = agnosai_pubsub_subscribe(ps4, done);
+    var s3 = agnosai_pubsub_subscribe(ps4, done);
+    var other = agnosai_pubsub_subscribe(ps4, str_from("build.*"));
+    agnosai_pubsub_publish(ps4, done, payload);
+    # By the pattern's text and not the caller's pointer.
+    assert_eq(agnosai_pubsub_unsubscribe(ps4, str_from("build.done"), s2), 1, "a subscriber leaves");
+    assert_eq(agnosai_chan_push_lossy(s2, 1), AGNOSAI_CHAN_CLOSED, "with its channel closed");
+    assert(str_eq(_t_next_topic(s2), done) == 1, "what was queued for it can still be read");
+    assert_eq(chan_try_recv(s2), 0, "and nothing after");
+    agnosai_pubsub_publish(ps4, done, payload);
+    assert(_t_next_topic(s1) != 0 && chan_try_recv(s1) != 0, "the one before it got both messages");
+    assert(_t_next_topic(s3) != 0 && chan_try_recv(s3) != 0, "as did the one after it");
+    assert_eq(chan_try_recv(s2), 0, "which it did not");
+    assert_eq(agnosai_pubsub_pattern_count(ps4), 2, "its pattern stays while it has a subscriber");
+
+    assert_eq(agnosai_pubsub_unsubscribe(ps4, done, s2), 0, "leaving twice is not leaving");
+    assert_eq(agnosai_pubsub_unsubscribe(ps4, done, other), 0, "nor is leaving a pattern that is another's");
+    assert_eq(agnosai_pubsub_unsubscribe(ps4, str_from("no.such"), s1), 0, "or that nobody has");
+    assert_neq(agnosai_chan_push_lossy(other, 1), AGNOSAI_CHAN_CLOSED, "and the channel named is left open");
+
+    agnosai_pubsub_unsubscribe(ps4, done, s1);
+    agnosai_pubsub_unsubscribe(ps4, done, s3);
+    assert_eq(agnosai_pubsub_pattern_count(ps4), 1, "the pattern goes with its last subscriber");
+    var back = agnosai_pubsub_subscribe(ps4, done);
+    agnosai_pubsub_publish(ps4, done, payload);
+    assert(str_eq(_t_next_topic(back), done) == 1, "and can be subscribed to again");
+
     # --- resubscribing to an existing pattern reuses it ---
     # A fresh hub: `rx` above is subscribed to `task.*`, which has been matching
     # every `task.done` publish in this suite, so it carries a backlog.

@@ -7,6 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.4] — 2026-12-19
+
+What the 2.7.x line had left over: memory a load test kept, two checks that read a text many times over, and names that
+matched in English alone.
+
+### Added
+
+- **`agnosai_pubsub_unsubscribe(ps, pattern, ch)`** detaches one subscriber and closes its channel. Before, one could only
+  leave with every other of its pattern, so a subscriber that had stopped reading was published to for good.
+- **`src/mapped_arena.cyr`**, an arena that grows like any other and whose memory goes back to the system when it is freed.
+- **`agnosai_str_fold_a`**, a copy of a text with its case folded, for searching.
+
+### Changed
+
+- **Names match in any script.** The crew assembler matches a member's role, name and tools with an agent's by Unicode case
+  folding, so `ÉDITEUR` finds `éditeur` and `ИНЖЕНЕР` finds `инженер`. Through 2.7.3 only `A-Z` folded, and any other name
+  matched by its exact spelling. `agnosai_str_eq_ci` and `agnosai_str_contains_ci` are the two functions; the form that takes a
+  literal, `agnosai_str_contains_ci_cstr`, still folds ASCII alone.
+- **The presets are embedded by the toolchain** (`cyrius.cyml`'s `[embed]`). `scripts/gen-presets.sh` and the source file it
+  wrote are gone. `agnosai_preset_json` answers the same three documents in the same order, now with the indentation they are
+  written with. See the note in [ADR 027](docs/adr/027-the-built-in-presets-are-an-example-library.md).
+- **The guard bundle** (`dist/agnosai-guard.cyr`) also needs `unicode/casefold` from the standard library. Its sidecar names it,
+  and a consumer with `unicode` in its `stdlib` list has it.
+
+### Fixed
+
+- **A load test kept its memory for good.** One run at the cap of 500 users, against a real target, took a process from 68 MB to
+  4,503 MB where huge pages are always on, and it stayed there: each user has three arenas, sandhi takes a 16 MiB buffer in two
+  of them, and the pools they came from keep what they are given. A user's arenas are now mapped for the run and given back
+  after it. The same run now leaves it at 49 MB, from 21, and never above 172 in three. What stays is sandhi's own, 568 B a
+  request. A server starts at 243 MB where it took 290, as it no longer sets 48 arenas aside.
+- **A system prompt leaked in capitals was missed in any script but Latin.** The output filter folds case as above, so a Russian
+  prompt that a model is asked to shout back is found.
+- **Looking for a crew that has no saved state** costs one call to the kernel again. A check for a directory, added in 2026-08
+  after a crash, came before the file was opened, and is now made only once something is there.
+
+### Performance
+
+Against 2.7.3, the two versions run in turn, the best of 15 to 23 runs of each:
+
+- **The injection scan reads a text once**, where it read it once a pattern, 31 times. It answers as it did, held to the old
+  scan on 30,000 generated texts. `prompt_scan_clean_4k`: 356 → 9.4 µs (−97%). `handoff_render_3_answers_4k`: 1,565 → 187 µs
+  (−88%).
+- **The prompt-leak check looks at every 43rd place in an answer**, where it tried each window of the prompt at every place. It
+  runs on every answer a model gives. `leak_check_4k`, a 300-byte prompt and a 4 KiB answer: 6.07 ms → 69 µs (−99%).
+- `assembler_match_score`: 277 → 172 ns (−38%). `assemble_team_5m_20a`: 19.7 → 23.0 µs (+16%), as names that do not match are
+  now checked for letters past ASCII.
+- `durable_load_miss`: 4.70 → 2.85 µs (−39%). `durable_load_hit` is unchanged at 5.7 µs. It read 4.2 µs in 2026-08, and the
+  difference is the directory check that fixed a crash, which stays.
+- A load test's user costs 39 µs to set up and clear away, from 2.9, for memory that is given back
+  (`load_test_user_memory`): 20 ms for a run of 500.
+
+### Internal
+
+- **Library code is cited by function and not by line.** 102 comments named a line of `lib/`, and four still pointed at what they
+  meant. `scripts/check-clean.sh` refuses new ones.
+- `durable_state` makes its directories with the standard library's `xmkdir`.
+- A test of 2.7.2's could fail on a busy machine: `orch_lifecycle` wanted events from a crew cancelled before its turn came, which
+  has none.
+
 ## [2.7.3] — 2026-12-19
 
 Benchmarks that measure the code and not the process they run in. **The binary is 2.7.2's but for the version it answers**, byte

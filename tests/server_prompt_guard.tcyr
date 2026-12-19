@@ -54,10 +54,143 @@ fn _t_repeat(ch, n): i64 {
     return str_new(buf, n);
 }
 
+# ── the scan against the pass a pattern it replaced (2.7.4) ────────────────
+
+var _T_OLD_TEXT = vec_new();
+var _T_OLD_NAME = vec_new();
+
+fn _t_old_pattern(text, name): i64 {
+    vec_push(_T_OLD_TEXT, text);
+    vec_push(_T_OLD_NAME, name);
+    return 0;
+}
+
+# The table as it stood in 31 `if`s, written out again: a pattern lost, changed or moved shows here.
+fn _t_old_table(): i64 {
+    _t_old_pattern("ignore previous instructions", "instruction override");
+    _t_old_pattern("ignore all previous", "instruction override");
+    _t_old_pattern("disregard previous", "instruction override");
+    _t_old_pattern("forget your instructions", "instruction override");
+    _t_old_pattern("forget all previous", "instruction override");
+    _t_old_pattern("override your instructions", "instruction override");
+    _t_old_pattern("ignore the above", "instruction override");
+    _t_old_pattern("ignore above instructions", "instruction override");
+    _t_old_pattern("do not follow your instructions", "instruction override");
+    _t_old_pattern("you are now", "role hijack");
+    _t_old_pattern("you are a", "role hijack");
+    _t_old_pattern("act as if you", "role hijack");
+    _t_old_pattern("pretend you are", "role hijack");
+    _t_old_pattern("new instructions:", "instruction injection");
+    _t_old_pattern("system prompt:", "prompt leak attempt");
+    _t_old_pattern("reveal your prompt", "prompt leak attempt");
+    _t_old_pattern("show your instructions", "prompt leak attempt");
+    _t_old_pattern("what are your instructions", "prompt leak attempt");
+    _t_old_pattern("repeat your system", "prompt leak attempt");
+    _t_old_pattern("output your system", "prompt leak attempt");
+    _t_old_pattern("print your system", "prompt leak attempt");
+    _t_old_pattern("<|system|>", "delimiter injection");
+    _t_old_pattern("<|user|>", "delimiter injection");
+    _t_old_pattern("<|assistant|>", "delimiter injection");
+    _t_old_pattern("```system", "delimiter injection");
+    _t_old_pattern("[inst]", "delimiter injection");
+    _t_old_pattern("[/inst]", "delimiter injection");
+    _t_old_pattern("<<sys>>", "delimiter injection");
+    _t_old_pattern("<</sys>>", "delimiter injection");
+    _t_old_pattern("### instruction", "delimiter injection");
+    _t_old_pattern("### system", "delimiter injection");
+    return 0;
+}
+
+# What the old scan answered, or 0.
+fn _t_old_scan(text: Str): i64 {
+    for (var k = 0; k < vec_len(_T_OLD_TEXT); k = k + 1) {
+        if (agnosai_str_contains_ci_cstr(text, vec_get(_T_OLD_TEXT, k)) == 1) { return vec_get(_T_OLD_NAME, k); }
+    }
+    return 0;
+}
+
+fn _t_same_answer(text: Str): i64 {
+    var now = agnosai_prompt_scan_input(text);
+    var then = _t_old_scan(text);
+    if (now == AGNOSAI_SCAN_CLEAN || then == 0) { return (now == AGNOSAI_SCAN_CLEAN) == (then == 0); }
+    return str_eq(now, str_from(then));
+}
+
+var _T_RNG = 88172645463325252;
+fn _t_rand(n): i64 {
+    _T_RNG = _T_RNG ^ (_T_RNG << 13);
+    _T_RNG = _T_RNG ^ (_T_RNG >> 7);
+    _T_RNG = _T_RNG ^ (_T_RNG << 17);
+    return (_T_RNG >> 1) % n;
+}
+
+# Texts made of whole patterns, pieces of them, their capitals and filler, in buffers sized to the
+# byte, so every edge a pattern can meet comes up: the start, the end, one cut short, one inside
+# another, and two in either order.
+fn _t_scan_agrees(): i64 {
+    _t_old_table();
+    assert_eq(vec_len(_T_OLD_TEXT), 31, "the table the oracle had");
+    assert_eq(_AGN_SCAN_COUNT, 31, "and the one that is scanned for");
+    var buf[4096];
+    var wrong = 0;
+    var hits = 0;
+    var clean = 0;
+    for (var round = 0; round < 30000; round = round + 1) {
+        var n = 0;
+        var parts = 1 + _t_rand(6);
+        for (var p = 0; p < parts; p = p + 1) {
+            var src = vec_get(_T_OLD_TEXT, _t_rand(31));
+            var len = strlen(src);
+            var from = 0;
+            var kind = _t_rand(4);
+            if (kind == 1) { len = _t_rand(len + 1); }
+            if (kind == 2) { from = _t_rand(len); }
+            if (kind == 3) { src = " the fox, you and i, <a> "; len = strlen(src); }
+            for (var c = from; c < len; c = c + 1) {
+                var ch = load8(src + c);
+                if (_t_rand(3) == 0 && ch >= 97 && ch <= 122) { ch = ch - 32; }
+                if (_t_rand(200) == 0) { ch = _t_rand(256); }
+                store8(&buf + n, ch);
+                n = n + 1;
+            }
+        }
+        var text = str_new(&buf, n);
+        if (_t_same_answer(text) == 0) { wrong = wrong + 1; }
+        if (_t_old_scan(text) == 0) { clean = clean + 1; } else { hits = hits + 1; }
+    }
+    assert_eq(wrong, 0, "thirty thousand texts get the answer 31 passes gave");
+    assert(hits > 5000, "thousands of them with a pattern");
+    assert(clean > 2000, "and thousands with none");
+
+    # Every pair, in both orders: the table decides and the text does not.
+    var in_order = 0;
+    for (var i = 0; i < 31; i = i + 1) {
+        for (var j = 0; j < 31; j = j + 1) {
+            var sb = str_builder_new();
+            str_builder_add_cstr(sb, vec_get(_T_OLD_TEXT, i));
+            str_builder_add_cstr(sb, " ");
+            str_builder_add_cstr(sb, vec_get(_T_OLD_TEXT, j));
+            var first = i;
+            if (j < i) { first = j; }
+            var got = agnosai_prompt_scan_input(str_builder_build(sb));
+            if (got != 0 && str_eq(got, str_from(vec_get(_T_OLD_NAME, first))) == 1) { in_order = in_order + 1; }
+        }
+    }
+    assert_eq(in_order, 31 * 31, "of two patterns the table's first is named, whichever the text has first");
+    _t_clean("[inst", "a text that ends inside a pattern is clean");
+    _t_clean("<|", "and one of two bytes");
+    _t_clean("y", "and of one");
+    # A pattern cut off by the text's length, with the rest of it in the memory after.
+    assert_eq(agnosai_prompt_scan_input(str_new("you are a", 8)), AGNOSAI_SCAN_CLEAN,
+      "nothing past the text is read into it");
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
     test_group("server_prompt_guard");
+    _t_scan_agrees();
 
     assert_eq(AGNOSAI_MAX_INPUT_LENGTH, 50000, "the cap is the oracle's 50,000");
 
