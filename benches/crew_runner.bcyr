@@ -1,0 +1,378 @@
+# =========================================================================
+# crew_runner.bcyr — what a crew costs to run (2.7.3).
+#
+# These rows were in `orch.bcyr`, under other names, and read 505 µs or 773 µs for the same crew by what ran before
+# them. Here each is at one level (`benches/helpers.cyr`), and reads the same wherever in the file it is.
+# **Their names are new, as what they measure is**: do not set one beside `run_crew_*` or `crew_runner_*`
+# in `bench-history.csv`.
+#
+# `n` is bound by memory, not time, as in `orch.bcyr`: a crew's state stays in the registry and on the no-free heap.
+#
+# Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
+# =========================================================================
+
+include "src/units.cyr"
+include "src/order.cyr"
+include "src/id.cyr"
+# strcase + telemetry — see benches/server.bcyr. Both were missing and this file
+# did not compile.
+include "src/strcase.cyr"
+include "src/telemetry/mod.cyr"
+include "src/core/mod.cyr"
+# fleet/relay — a standalone majra wrapper (it references no `agnosai_*` outside
+# itself), pulled in for the six relay rows. See the header on where they belong.
+include "src/fleet/relay.cyr"
+# orch_memory builds chat messages, whose roles live in the hoosh seam.
+include "src/llm/retry.cyr"
+include "src/llm/hoosh.cyr"
+# crew_runner's select_model routes through the router's tier matrix.
+include "src/llm/router.cyr"
+# execute_task will sanitize through the prompt guard on every task.
+include "src/server/prompt_guard.cyr"
+include "src/server/output_filter.cyr"
+include "src/server/prometheus.cyr"
+include "src/server/auth.cyr"
+include "tests/server_auth_vectors.cyr"
+include "src/chan_lossy.cyr"
+include "src/server/sse.cyr"
+include "src/orchestrator/pubsub.cyr"
+include "src/orchestrator/ipc.cyr"
+include "src/orchestrator/scoring.cyr"
+include "src/orchestrator/scheduler.cyr"
+include "src/orchestrator/approval.cyr"
+include "src/orchestrator/plan_cache.cyr"
+include "src/orchestrator/memory.cyr"
+include "src/orchestrator/hierarchical.cyr"
+include "src/orchestrator/durable_state.cyr"
+# crew_runner needs the validation loop, the prompt guard and the audit chain.
+include "src/orchestrator/output_validation.cyr"
+include "src/orchestrator/audit.cyr"
+# `_agnosai_crew_build_profile` scores the crew's sandbox policy, which the
+# oracle does too (`crew_runner.rs:198-214`), so both producers are needed here.
+# `_agnosai_crew_build_request` pools an arena for the per-task context tree
+# (roadmap B2's tail), so this file needs the pool alongside crew_runner.
+include "src/arena_pool.cyr"
+include "src/sandbox/policy.cyr"
+include "src/sandbox/kavach_bridge.cyr"
+include "src/server/ssrf.cyr"
+include "src/tools/native.cyr"
+include "src/tools/registry.cyr"
+include "src/tool_call.cyr"
+include "src/tool_loop.cyr"
+include "src/model_catalog.cyr"
+include "src/orchestrator/crew_runner.cyr"
+include "src/crew_arena.cyr"
+include "src/orchestrator/orchestrator.cyr"
+include "benches/helpers.cyr"
+
+# Rounds of batch/`_BR`, as every `.bcyr` runs them (*Settled decisions*).
+var _BR = 5;
+
+# The oracle's `make_agent` (orchestrator.rs:13-27). `domain` of 0 is its `None`.
+fn _b_o_agent(key: Str, complexity: Str, domain, tools): i64 {
+    var a = agnosai_agent_new(key, str_from("worker"), str_from("execute tasks"));
+    agnosai_agent_with_name(a, str_cat(str_from("Agent "), key));
+    agnosai_agent_with_tools(a, tools);
+    agnosai_agent_with_complexity(a, complexity);
+    if (domain != 0) { agnosai_agent_with_domain(a, domain); }
+    return a;
+}
+
+# One or two tool names. `t2` of 0 gives the single-tool a3.
+fn _b_o_tools(t1, t2): i64 {
+    var v = vec_new();
+    vec_push(v, str_from(t1));
+    if (t2 != 0) { vec_push(v, str_from(t2)); }
+    return v;
+}
+
+# The oracle's `make_task` (orchestrator.rs:29-37) — the two context keys
+# scoring reads.
+fn _b_o_task(i): i64 {
+    var t = agnosai_task_new(str_cat(str_from("task-"), str_from_int(i)));
+    agnosai_task_with_context(t, str_from("complexity"),
+      bayan_json_v_str_new(str_from("medium")));
+    var req = bayan_json_v_arr_new();
+    bayan_json_v_arr_push(req, bayan_json_v_str_new(str_from("sql_query")));
+    bayan_json_v_arr_push(req, bayan_json_v_str_new(str_from("report_writer")));
+    agnosai_task_with_context(t, str_from("required_tools"), req);
+    return t;
+}
+
+# The oracle's `make_spec` (orchestrator.rs:39-58): a1 sql_query+report_writer /
+# medium / finance, a2 docker+kubectl / high / devops, a3 sql_query / low / no
+# domain, and `n_tasks` identical tasks.
+fn _b_o_spec(name: Str, n_tasks, process): i64 {
+    var c = agnosai_crew_new(name);
+    var agents = vec_new();
+    vec_push(agents, _b_o_agent(str_from("a1"), str_from("medium"), str_from("finance"),
+        _b_o_tools("sql_query", "report_writer")));
+    vec_push(agents, _b_o_agent(str_from("a2"), str_from("high"), str_from("devops"),
+        _b_o_tools("docker", "kubectl")));
+    vec_push(agents, _b_o_agent(str_from("a3"), str_from("low"), 0,
+        _b_o_tools("sql_query", 0)));
+    var tasks = vec_new();
+    for (var i = 0; i < n_tasks; i = i + 1) { vec_push(tasks, _b_o_task(i)); }
+    agnosai_crew_with_agents(c, agents);
+    agnosai_crew_with_tasks(c, tasks);
+    agnosai_crew_with_process(c, process);
+    return c;
+}
+
+# The oracle's three `run_crew` rows (orchestrator.rs:79, 99, 119). The spec is
+# built INSIDE the timed loop because the oracle builds it inside its closure.
+# Full lifecycle: crew_accepted audit, register Pending, wire the runner, run,
+# per-task audits (sequential only), crew_finished audit, store the state.
+#
+# A FRESH orchestrator per row, which is what the oracle does — a shared one
+# would pool the audit-ring budget across rows and make each row's ceiling
+# depend on the ones before it.
+#
+# ⚠ **The parallel row is a DIFFERENT CONCURRENCY CLASS from the oracle's, and
+# comparing it to the sequential row is comparing clone(2) against a tokio
+# poll.** `_agnosai_crew_run_wave` (crew_runner.cyr:938-954) creates ONE REAL OS
+# THREAD per task in batches of `limit` and joins each batch before the next: 10
+# thread_create and 10 thread_join per iteration, in 3 waves. The oracle used
+# green threads on an already-running runtime. Two further real differences:
+# this orchestrator has no event bus, so no event is built on any path (the
+# `crew_runner_10_tasks_parallel_4_*` rows below price that path), and
+# `run_parallel` never calls `_agnosai_crew_audit_task` (crew_runner.cyr:813-817,
+# reproduced from the oracle deliberately) — so the parallel row costs 2 audit
+# entries per crew, not 12.
+#
+# The numbers make that concrete: parallel 487 µs against sequential 367 µs for
+# the SAME ten tasks, while paying ten fewer ~27 µs audit entries. Netting the
+# audits out, the ten `thread_create`/`thread_join` pairs cost ~43 µs each — so
+# the port's `Parallel` mode is a LOSS at this task size and only pays once a
+# task blocks on something. Reading it as a regression against the oracle would
+# be reading a `clone(2)` as a slow `tokio::spawn`.
+#
+# ⚠ **No iteration builds a GenAI span any more (ADR 023).** Until 2026-10-03
+# every crew run built its crew span — 104 B plus two `clock_epoch_ns` calls —
+# for a recorder that then discarded it with no exporter configured. The four
+# span sites now build a span only when the exporter is on, so with telemetry
+# off (these rows) a crew run pays one exporter load per crew and per task, and
+# nothing else. Including telemetry is still required, because the file does
+# not compile without it.
+#
+# ⚠ **The n are set by the audit ring, and the retention behind it is larger
+# than the ring.** `agnosai_audit_record`'s own doc measures the hashing path at
+# ~4.6 KB per entry, and the orchestrator's two audits take the GLOBAL bump
+# (only `_agnosai_crew_run_sequential`'s per-task audits get the scratch arena),
+# so crew_accepted + crew_finished alone retain ~9.2 KB per iteration.
+fn _b_run_crew(name, crew_name, n_tasks, process, n): i64 {
+    var o = agnosai_orchestrator_new(agnosai_resource_budget_default());
+
+    var b = bench_new(name);
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) {
+            agnosai_orchestrator_run_crew(o, _b_o_spec(str_from(crew_name), n_tasks, process));
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
+# ── the registry at its cap (ADR 026) ─────────────────────────────────────
+#
+# What a crew costs a registry that is always full. The first row runs on past the low-water
+# mark, so 1 in 100 submits pays for a batch of 100 evictions and the others for one comparison.
+fn _b_run_crew_at_cap(): i64 {
+    var o = agnosai_orchestrator_new(agnosai_resource_budget_default());
+    for (var i = 0; i < AGNOSAI_MAX_RETAINED_CREWS; i = i + 1) {
+        agnosai_orchestrator_run_crew(o, _b_o_spec(str_from("fill"), 1, agnosai_process_sequential()));
+    }
+    var n = 2000;
+    var b = bench_new("crew_at_registry_cap");
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var j = 0; j < n / _BR; j = j + 1) {
+            agnosai_orchestrator_run_crew(o, _b_o_spec(str_from("bench"), 1, agnosai_process_sequential()));
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
+# A consumer that reads and forgets: the same crew, plus the forget. It keeps the registry
+# empty, and against `crew_1_task_sequential` this row is what the forget and the queue cost.
+fn _b_run_crew_forgotten(): i64 {
+    var o = agnosai_orchestrator_new(agnosai_resource_budget_default());
+    var n = 2000;
+    var b = bench_new("crew_then_forget");
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) {
+            var spec = _b_o_spec(str_from("bench"), 1, agnosai_process_sequential());
+            agnosai_orchestrator_run_crew(o, spec);
+            agnosai_orchestrator_forget_crew(o, agnosai_crew_id(spec));
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
+# The same crew again, in an arena that goes back at the end (ADR 028). Against
+# `crew_then_forget` this row is what the arena, the lock on it, the scrub and the
+# release cost, and what they save: no page of it is fresh, and the bump does not move.
+fn _b_run_crew_released(): i64 {
+    var o = agnosai_orchestrator_new(agnosai_resource_budget_default());
+    var pool = agnosai_crew_pool_new(AGNOSAI_CREW_ARENA_BYTES);
+    var n = 2000;
+    var b = bench_new("crew_then_release");
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) {
+            var a = agnosai_crew_pool_acquire(pool);
+            var spec = agnosai_crew_new_in(a, str_from_a(a, "bench"));
+            var tasks = vec_new_a(a);
+            vec_push_a(a, tasks, agnosai_task_new_a(a, str_from_a(a, "bench task")));
+            agnosai_crew_with_tasks(spec, tasks);
+            agnosai_orchestrator_run_crew(o, spec);
+            agnosai_orchestrator_forget_crew(o, agnosai_crew_id(spec));
+            agnosai_orchestrator_release_crew(o, spec);
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
+# ── the same crews with the exporter ON (ADR 023) ─────────────────────────
+#
+# What turning telemetry on costs a crew. F6 took a crew run from one span to
+# 1 + N: the `invoke_workflow` span and one `invoke_agent` per task (plus a
+# `chat` per inference attempt, which these placeholder crews do not make).
+# Each span draws its id from getrandom, reads the clock twice and is ENCODED
+# under the ring mutex, so the parallel row's workers queue on that lock. Read
+# each row beside its untraced sibling above — same spec, same n.
+#
+# - The exporter is the production one: `agnosai_telemetry_init_export`, with
+#   its background thread. Its endpoint is a port nothing listens on, so the
+#   once-a-second flush fails at connect instead of waiting on a collector.
+# - The ring is drained after every run, INSIDE the timed loop. Undrained, its
+#   256 slots fill in about 23 runs of 11 spans and start dropping, and its
+#   768 KiB fragment arena, which only a drain resets, spills every further
+#   fragment onto the no-free global bump until the next flush — a retention
+#   row, not a telemetry row. In production the exporter thread pays the
+#   drain; here it is on the clock, and is the small part (it concatenates
+#   fragments the enqueue already encoded).
+fn _b_run_crew_traced(name, crew_name, n_tasks, process, n): i64 {
+    var o = agnosai_orchestrator_new(agnosai_resource_budget_default());
+    var ring = agnosai_otlp_exporter_ring(agnosai_telemetry_exporter());
+    var svc = str_from("bench");
+
+    var b = bench_new(name);
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) {
+            agnosai_orchestrator_run_crew(o, _b_o_spec(str_from(crew_name), n_tasks, process));
+            agnosai_otlp_ring_drain(ring, svc);
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
+# ── a parallel crew with a sender attached (ADR 022) ──────────────────────
+#
+# The `run_crew_*` rows go through an orchestrator with no event bus, so ADR
+# 022's wave changes are invisible to them. These rows run the crew runner
+# directly with a sender, which is the path ADR 022 changed: `task_started` at
+# dispatch, `task_completed` at each join, and on the LLM rows one `token` event
+# per task, sent from the worker threads through the bus mutex.
+#
+# - `_watched` has one subscriber, drained after every run. A 10-task LLM crew
+#   sends 32 events into a 256-deep ring, so an undrained ring fills within about
+#   eight runs, and after that the row would measure eviction.
+# - `_quiet` has a bus with no subscriber. `tests/orch_crew_runner.tcyr` pins
+#   that a quiet bus allocates exactly what no bus does, so `_quiet` beside
+#   `_watched` prices the events alone.
+# - The LLM rows answer through a stub chat call on the hoosh client, which is
+#   ADR 022's seam. They also pay for request building, the response parse and
+#   the output filter.
+# - Measured per run: 78 KB watched and 70 KB quiet on the placeholder path,
+#   274 KB and 263 KB on the LLM path. At these n the four rows retain about
+#   128 MB, which is why the LLM rows run fewer iterations.
+
+# The gateway answer the stub returns, built once in `main`.
+var _b_stub_body = 0;
+
+# `agnosai_hoosh_chat`'s contract, answered without a network.
+fn _b_stub_chat(client, request, out_response, parent_sc): i64 {
+    store64(out_response, agnosai_hoosh_response_from_body(_b_stub_body));
+    return 0;
+}
+
+fn _b_crew_watch(name, llm, watched, n): i64 {
+    var tx = agnosai_event_bus_sender(agnosai_event_bus_new(), str_from(name));
+    var sub = 0;
+    if (watched == 1) { sub = agnosai_event_sender_subscribe(tx); }
+    var client = 0;
+    if (llm == 1) {
+        client = agnosai_hoosh_client_with_chat(
+          agnosai_hoosh_client_new(str_from("http://127.0.0.1:1"), str_from("")), &_b_stub_chat);
+    }
+    var err: i64[1];
+    store64(&err, 0);
+
+    var b = bench_new(name);
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) {
+            var r = agnosai_crew_runner_new(_b_o_spec(str_from("bench-10-par"), 10,
+                agnosai_process_parallel(4)));
+            if (client != 0) { agnosai_crew_runner_with_llm(r, client); }
+            agnosai_crew_runner_run(agnosai_crew_runner_with_events(r, tx), &err);
+            if (sub != 0) { while (agnosai_event_sub_try_recv(sub) != 0) { } }
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    sakshi_set_level(SK_FATAL);
+    _b_level();
+    agnosai_model_catalog_of(_b_catalog_client());
+
+    _b_run_crew("crew_1_task_sequential", "bench-1", 1,
+      agnosai_process_sequential(), 2000);
+    _b_run_crew("crew_10_tasks_sequential", "bench-10-seq", 10,
+      agnosai_process_sequential(), 500);
+    _b_run_crew("crew_10_tasks_parallel_4", "bench-10-par", 10,
+      agnosai_process_parallel(4), 1000);
+
+    # Exporter ON for these two rows only, and off again before anything else
+    # runs, so no other row in the file pays for it.
+    var tg = agnosai_telemetry_init_export(str_from("http://127.0.0.1:1"), str_from("bench"));
+    _b_run_crew_traced("crew_10_tasks_sequential_traced", "bench-10-seq", 10,
+      agnosai_process_sequential(), 500);
+    _b_run_crew_traced("crew_10_tasks_parallel_4_traced", "bench-10-par", 10,
+      agnosai_process_parallel(4), 1000);
+    agnosai_telemetry_shutdown(tg);
+
+    _b_stub_body = str_cat(str_cat(
+        str_from("{\"model\":\"gpt-4o-mini\",\"choices\":[{\"message\":{\"content\":\"done\"}}],"),
+        str_from("\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500,\"total_tokens\":1500,")),
+      str_from("\"cost_micro_usd\":450,\"provider\":\"openai\"}}"));
+    _b_crew_watch("runner_10_tasks_parallel_4_watched", 0, 1, 500);
+    _b_crew_watch("runner_10_tasks_parallel_4_quiet", 0, 0, 500);
+    _b_crew_watch("runner_10_tasks_parallel_4_llm_watched", 1, 1, 100);
+    _b_crew_watch("runner_10_tasks_parallel_4_llm_quiet", 1, 0, 100);
+
+    _b_run_crew_at_cap();
+    _b_run_crew_forgotten();
+    _b_run_crew_released();
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

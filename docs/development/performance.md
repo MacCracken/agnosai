@@ -35,12 +35,56 @@ that boundary by their averages.
 | `benches/fleet.bcyr` | registry, placement, GPU scheduling, relay |
 | `benches/learning.bcyr` | capability, strategy, replay, profiles |
 | `benches/llm.bcyr` | router, retry, inference queue |
-| `benches/orch.bcyr` | orchestration shapes, scheduler, scoring, audit, IPC |
+| `benches/orch.bcyr` | events, scheduler, scoring, durable state, audit, IPC, relay |
+| `benches/crew_runner.bcyr` | what a crew costs to run, in each mode, traced and watched |
+| `benches/tool_loop.bcyr` | what a task's tool calls cost beside the tools |
+| `benches/rest_crews.bcyr`, `traced.bcyr`, `protocols.bcyr` | crews, tracing, and MCP and A2A through the routes |
+| `benches/handoff.bcyr`, `manager.bcyr`, `crew_log.bcyr` | a hand-off, a hierarchical crew, the crew log |
+| `benches/sandbox.bcyr`, `load_test.bcyr` | a spawned tool, the load tester |
 | `benches/order.bcyr` | sorting and selection |
 | `benches/server.bcyr` | route handlers, rate limiting, request allocation |
 | `benches/telemetry.bcyr` | GenAI spans, OTLP encoding |
 | `benches/tools.bcyr` | tool registry and builtins |
 | `benches/harness.bcyr` | the harness's own overhead |
+
+## The level a row is measured at
+
+What a row reads depends on the process it runs in as well as on the code. Three things were found to move rows here
+(2.7.3), each measured with the row in a process of its own, five to seven rounds, interleaved:
+
+| What | Moves | By |
+|---|---|---|
+| A thread's stack landing on a huge page | any row that starts threads | about 50 µs a thread. A crew of ten tasks, four at a time, read 773 µs, or 505 with an idle thread in the process, or 742 with that and 256 MB of heap |
+| A thread ever having existed | any row that allocates | `alloc` takes its lock from then on. A ten-task sequential crew, 413 → 448 µs |
+| Work in the timed loop that is not what the row names | `lt_aggregate_*` | the 500-worker row was 34 ms of building its workers to 18 of aggregating them |
+
+The first is cyrius's: it maps a 2 MiB stack without `MAP_STACK`, and where huge pages are `always` the kernel lines it up
+with one when it can (filed 2026-12-19). It had passed for a regression at 2.5.2, when `run_crew_10_tasks_parallel_4` went
+from 476 to 699 µs, and for an improvement at 2.4.0, when four tool calls went from 243 to 151.
+
+So:
+
+- **A file whose rows start threads calls `_b_level` before the first** (`benches/helpers.cyr`): no huge pages for the
+  process, and a thread that has been and gone, as in any server. Its rows then read the same first or last in the file, within 3%.
+- **Build a fixture off the clock.**
+- **A row whose measurement changes gets a new name.** The old series ends, and nobody sets the two side by side. At 2.7.3:
+
+| Until 2.7.2 | From 2.7.3 |
+|---|---|
+| `run_crew_1_task_sequential`, `run_crew_10_tasks_*` | `crew_1_task_sequential`, `crew_10_tasks_*` |
+| `run_crew_at_registry_cap`, `run_crew_then_forget`, `_then_release` | `crew_at_registry_cap`, `crew_then_forget`, `_then_release` |
+| `crew_runner_10_tasks_parallel_4_*` | `runner_10_tasks_parallel_4_*` |
+| `task_one_tool_call`, `task_four_tool_calls_at_once`, and their `_kept` | `tool_loop_one_call`, `tool_loop_four_calls_at_once`, and theirs |
+| `lt_aggregate_100k_10workers`, `_500workers`, `_200codes` | `lt_aggregate_10x10000`, `_500x200`, `_10x10000_200codes` |
+| `rest_post_crew_2_tasks`, and its `_chain_on` | `rest_create_crew_2_tasks`, and its |
+| `route_crew_2_tasks_untraced`, `_traced` | `route_create_crew_2_tasks_untraced`, `_traced` |
+| `run_crew_4_task_dag_chain` | `crew_4_tasks_dag_chain` |
+
+## Comparing two builds
+
+Time nothing while anything else of yours runs, and look at what else is. On a shared machine, take a sample only while the
+CPUs are idle: at 2.7.3 the same two binaries read up to 231% apart at a load of 20, and within 3% when each sample waited for
+the machine to be under 12% busy. Interleave the builds, and compare the best of each.
 
 ## Reading a regression
 

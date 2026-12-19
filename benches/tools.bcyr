@@ -168,57 +168,33 @@ fn _b_workers(workers, per, codes, seed): i64 {
     return v;
 }
 
-# The full post-join aggregation at the 100k request cap, spread over 10
-# workers — the shape a `concurrent_users=10` run at the cap produces. This is
-# the merge plus order.cyr's sort plus the three percentile indices.
-fn _b_aggregate_100k_10workers(): i64 {
-    var n = 5;
-    var b = bench_new("lt_aggregate_100k_10workers");
+# The full post-join aggregation at the 100k request cap: the merge, order.cyr's sort and the three percentile indices,
+# over `workers` workers of `per` samples and `codes` status codes.
+#
+# ⚠ **The workers are built once, off the clock (2.7.3).** Through 2.7.2 these rows built them in the timed loop, so
+# the 500-worker one was two thirds fixture: 34 of its 52 ms went to the first touch of 1 GB of fresh arenas. Its
+# level moved with the arenas' size, 82 ms to 26 to 88 to 46, and was filed as a regression of the aggregation, which
+# has taken 18 ms throughout. The names are new, as what they measure is.
+fn _b_aggregate(name, workers, per, codes): i64 {
+    var ws = _b_workers(workers, per, codes, 88172645463325252);
+    var url = str_from("http://example.com/");
+    var a = arena_allocator_growable(4194304);
+    # Once, so no round pays for the arena's pages.
+    agnosai_lt_aggregate_a(a, ws, url, workers, 10);
+    reset_via(a);
+    var n = 10;
+    var b = bench_new(name);
     for (var _r = 0; _r < _BR; _r = _r + 1) {
         bench_batch_start(b);
         for (var i = 0; i < n / _BR; i = i + 1) {
-            var ws = _b_workers(10, 10000, 3, 88172645463325252);
-            agnosai_lt_aggregate(ws, str_from("http://example.com/"), 10, 10);
+            if (agnosai_lt_aggregate_a(a, ws, url, workers, 10) == 0) { syscall(60, 1); }
+            reset_via(a);
         }
         bench_batch_stop(b, n / _BR);
     }
     bench_report(b);
-    return 0;
-}
-
-# The same total sample count spread over 500 workers — the user cap. The merge
-# is O(total) either way, so this must not diverge from the 10-worker case; if
-# it does, the per-worker overhead is the thing to look at.
-fn _b_aggregate_100k_500workers(): i64 {
-    var n = 5;
-    var b = bench_new("lt_aggregate_100k_500workers");
-    for (var _r = 0; _r < _BR; _r = _r + 1) {
-        bench_batch_start(b);
-        for (var i = 0; i < n / _BR; i = i + 1) {
-            var ws = _b_workers(500, 200, 3, 88172645463325252);
-            agnosai_lt_aggregate(ws, str_from("http://example.com/"), 500, 10);
-        }
-        bench_batch_stop(b, n / _BR);
-    }
-    bench_report(b);
-    return 0;
-}
-
-# The pathological case for the pair vec: 200 distinct status codes, so every
-# bump scans a 200-entry list. If this is not catastrophically worse than the
-# 3-code case, the vec was the right call and a map would have been premature.
-fn _b_aggregate_many_codes(): i64 {
-    var n = 5;
-    var b = bench_new("lt_aggregate_100k_200codes");
-    for (var _r = 0; _r < _BR; _r = _r + 1) {
-        bench_batch_start(b);
-        for (var i = 0; i < n / _BR; i = i + 1) {
-            var ws = _b_workers(10, 10000, 200, 88172645463325252);
-            agnosai_lt_aggregate(ws, str_from("http://example.com/"), 10, 10);
-        }
-        bench_batch_stop(b, n / _BR);
-    }
-    bench_report(b);
+    # To the pools, for the next row's workers.
+    for (var w = 0; w < vec_len(ws); w = w + 1) { agnosai_lt_worker_release(vec_get(ws, w)); }
     return 0;
 }
 
@@ -704,9 +680,11 @@ fn main() {
     # future default-level change cannot silently start timing a pipe write.
     sakshi_set_level(SK_FATAL);
 
-    _b_aggregate_100k_10workers();
-    _b_aggregate_100k_500workers();
-    _b_aggregate_many_codes();
+    _b_aggregate("lt_aggregate_10x10000", 10, 10000, 3);
+    # The merge is O(total), so this must not part from the row above; if it does, look at what a worker costs.
+    _b_aggregate("lt_aggregate_500x200", 500, 200, 3);
+    # 200 status codes, so every bump scans a 200-entry list: what the pair vec costs where a map would be right.
+    _b_aggregate("lt_aggregate_10x10000_200codes", 10, 10000, 200);
     _b_result_to_value();
     _b_is_safe_url();
     _b_is_safe_url_numeric();

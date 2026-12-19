@@ -6,7 +6,7 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.7.2 (2026-12-19).** Nothing of the Rust line is left to port, and `rust-old/` is gone.
+**Status as of 2.7.3 (2026-12-19).** Nothing of the Rust line is left to port, and `rust-old/` is gone.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
 given a number: it is listed under [*Waiting on another project*](#waiting-on-another-project), with its filed issue,
@@ -49,7 +49,6 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 | Release | What it does |
 |---|---|
-| **2.7.3** | Benchmark levels that measure the code, not the heap |
 | **2.7.4** | Housekeeping |
 | **2.8.0** | A task in a crew request says what it needs of an agent |
 
@@ -139,30 +138,21 @@ cite a path in it stay: `git show 2.7.0:rust-old/src/<path>`.
 then overwritten by how the crew's run had ended (ADR 032's note). Every public function is now run by a test and named by
 one.
 
-#### 2.7.3 — benchmark levels that measure the code, not the heap
-
-**`lt_aggregate_100k_500workers` reads about 2× its 2026-08 band.** Not the compiler, not the benchmarked source, not
-noise (`state.md`, "⚠ OPEN — a ~3.6x regression, found at 2.0.6"). Start from the 2026-08-03 `_a` allocator work, a
-~6-round bisect over 40 commits.
-
-**A second live thread moves a crew's cost, both ways.** An idle detached thread took `run_crew_10_tasks_sequential`
-+20% and `run_crew_10_tasks_parallel_4` −27%, so a row's number depends on what ran before it, and a production server
-always has other threads. **Direction:** find which stdlib path switches on a second live thread (mutex/futex, the
-allocator, `thread_create`, stack mmap). File it against cyrius if it is the stdlib. Then decide whether
-`benches/orch.bcyr` pins the level by starting one idle thread in `main`.
-
-**`task_four_tool_calls_at_once` and `_kept` read 150 µs at the end of `benches/orch.bcyr` and 250 µs alone**
-(measured at 2.4.0, both builds alike, three runs each). A 2.4.0 build read them 38% faster than 2.3.8's in the A/B
-with nothing on their path changed, so they move with what the rows before them leave behind, and want a file of their
-own as much as the two below.
-
-**`crew_runner_10_tasks_parallel_4_{quiet,watched}` measure the global heap's position, not the runner.** They cannot
-simply run first: 2.2.3 tried, and about 50 rows then read 25–157% slower at the threads-have-existed level (above).
-**The fix is a file of their own**, `benches/crew_runner.bcyr`, with copies of `_b_o_spec` and the stub chat, then a
-rebase of their history.
+2.7.3 found what moved the benchmarks on their own, and fixed their level
+([`performance.md`](performance.md), *The level a row is measured at*). The load tester's aggregation never regressed: its
+row timed its own fixture. "A second live thread" was the huge page a thread's stack lands on, which is cyrius's to fix
+(*Waiting on another project*).
 
 #### 2.7.4 — housekeeping
 
+- **A load test at its cap of 500 users leaves the server holding 1 GB.** Each user has two arenas that start at 1 MiB, and
+  the pools keep what they were ever given. Measured at 2.7.3 with a stub for the request: the process held 69 MB before,
+  1,070 MB after one run of 500 users, and no more after a second. Where huge pages are `always`, one touch of an arena is
+  2 MiB resident; where they are `madvise` it should be far less, which is not measured. An agent's tool call can start
+  one. **Direction:** start the arenas small, as they grow, and measure what a user of a real target then holds.
+- **`durable_load_hit` and `durable_load_miss` read 7.0 µs at 2.7.2, where they read 4.2 and 2.6 in 2026-08.** Part of the
+  "regression found at 2.0.6" that 2.7.3 closed for the other rows. Not looked into. Start with what the rows time, as
+  the others turned out to be their harness.
 - Output-filter leak detection folds ASCII case only. A pub/sub subscriber cannot detach alone, only
   `unsubscribe_all(pattern)`. `strcase` is ASCII-only though the crew assembler matches user-supplied names.
 - **The injection scan reads a text once per pattern.** `agnosai_prompt_scan_input` makes 31 case-blind passes:
@@ -226,15 +216,17 @@ user keeps it after the 2.7.x releases (the same day).
 None of this has a release number, and none of it holds a release above. Each takes the next free release once what it
 waits on ships.
 
-### Two reports still open
+### Three reports still open
 
-**⚠ A filing is only visible upstream once it is committed and pushed in that project's repo**, and neither of these is:
-that is the user's to do. A newer cyrius fixes neither.
+**⚠ A filing is only visible upstream once it is committed and pushed in that project's repo**, and none of these is:
+that is the user's to do. A newer cyrius fixes neither of the first two. The third is for cyrius itself, which is still
+taking work for 6.7.
 
 | What agnosai would do | Waits on | Issue | agnosai's half, once it ships |
 |---|---|---|---|
 | **Run an agent on Claude 4.7 or newer** | hoosh: it forwards `temperature` to Anthropic, which answers 400 to any but the default on Claude 4.7 and later. agnosai sends 0.7 on every chat, and 0.1 on a validation retry. Read from both sources and Anthropic's documentation on 2026-12-18, not seen on a live call | hoosh `docs/development/issues/2026-12-18-agnosai-temperature-is-sent-to-claude-models-that-refuse-it.md`, ⚠ **written 2026-12-18, not committed** | Nothing. A personality's temperature then has no effect on those models, and its prompt block does |
 | **Offer a model the tools of a remote MCP server** | bote has no MCP client, **and its roadmap lists one as a non-goal**, so this needs a decision first (*Decisions for the user*) | bote `docs/development/issues/2026-11-07-agnosai-no-mcp-client-to-call-a-hosts-tools.md`, ⚠ **written 2026-11-07, not committed** | Register each remote tool with `agnosai_tool_new`: the registry and the loop need nothing else (ADR 029, rule 4) |
+| **A crew that starts threads costs a third less** | cyrius: `mmap_stack` sets no `MAP_STACK`, so where huge pages are `always` a thread's stack can take one, 50 µs to zero. A crew of ten tasks, four at a time, 745 → 504 µs with the flag | cyrius `docs/development/issues/2026-12-19-agnosai-a-threads-stack-lands-on-a-huge-page.md`, ⚠ **written 2026-12-19, not committed** | Nothing, but drop the `prctl` from `benches/helpers.cyr`'s `_b_level`, which then hides nothing |
 
 bayan's refusals of block scalars, flow mappings, anchors and tags are deliberate (its ADR 0008), so that is a scope
 request to raise only if a definition file needs one, and it is not owed.

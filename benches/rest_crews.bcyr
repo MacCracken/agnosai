@@ -1,16 +1,19 @@
 # =========================================================================
 # rest_crews.bcyr — the server's own crews through its routes (ADR 037).
 #
-# No oracle. A file of its own, as the roadmap's 2.7.1 asks of crew rows. A two-task DAG crew with
-# no gateway, so the placeholder path, posted, read and listed through the route functions in a
-# request arena reset after each, with the registry's cap at 8 so every post past it evicts, and
-# since 2.5.1 gives a crew back. The rows use only route functions 2.5.0 had, so the file runs on
-# either tree; on 2.5.0 the crews stay on the global heap, and `rest_post_crew_2_tasks_kept_bytes`
-# says how many bytes each leaves there.
+# No oracle. A two-task DAG crew with no gateway, so the placeholder path, posted, read and listed through
+# the route functions in a request arena reset after each, with the registry's cap at 8 so every post past
+# it evicts, and since 2.5.1 gives a crew back. The rows use only route functions 2.5.0 had, so the file
+# runs on either tree; on 2.5.0 the crews stay on the global heap, and
+# `rest_create_crew_2_tasks_kept_bytes` says how many bytes each leaves there.
 #
 # The `_chain_on` rows (2.5.2, ADR 038) run the same post with the orchestrator's own audit chain, as
 # the binary mints it, 10,000 entries, after enough posts to fill the ring and wrap it once. They
 # also use only what 2.5.1 had; on 2.5.1 every entry the ring let go stayed on the global heap.
+#
+# **A DAG crew starts a thread a task, so the file runs at one level** (`benches/helpers.cyr`, 2.7.3). The rows
+# that post one were `rest_post_crew_2_tasks*` until then and read a third higher; the two that read a crew kept
+# their names and their level.
 #
 # Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
 # =========================================================================
@@ -39,6 +42,7 @@ include "src/server/state.cyr"
 include "src/server/routes/mod.cyr"
 include "src/server/routes/dashboard.cyr"
 include "src/server/routes/crews.cyr"
+include "benches/helpers.cyr"
 
 # Rounds of batch/`_BR`, as every `.bcyr` runs them (*Settled decisions*).
 var _BR = 5;
@@ -74,7 +78,7 @@ fn _b_post(state, ra, body, ka): i64 {
 fn _b_post_row(state, ra, body): i64 {
     var n = 2000;
     var ka = arena_allocator_growable(4096);
-    var b = bench_new("rest_post_crew_2_tasks");
+    var b = bench_new("rest_create_crew_2_tasks");
     for (var _r = 0; _r < _BR; _r = _r + 1) {
         bench_batch_start(b);
         for (var i = 0; i < n / _BR; i = i + 1) {
@@ -133,7 +137,7 @@ fn _b_kept_row(state, ra, body): i64 {
         _b_post(state, ra, body, ka);
         reset_via(ka);
     }
-    _b_kept_line(ka, "  rest_post_crew_2_tasks_kept_bytes: ", (alloc_used() - before) / n);
+    _b_kept_line(ka, "  rest_create_crew_2_tasks_kept_bytes: ", (alloc_used() - before) / n);
     return 0;
 }
 
@@ -164,7 +168,7 @@ fn _b_chain_rows(ra, body): i64 {
     }
 
     var n = 2000;
-    var b = bench_new("rest_post_crew_2_tasks_chain_on");
+    var b = bench_new("rest_create_crew_2_tasks_chain_on");
     for (var _r = 0; _r < _BR; _r = _r + 1) {
         bench_batch_start(b);
         for (var i = 0; i < n / _BR; i = i + 1) {
@@ -181,13 +185,14 @@ fn _b_chain_rows(ra, body): i64 {
         _b_post(state, ra, body, ka);
         reset_via(ka);
     }
-    _b_kept_line(ka, "  rest_post_crew_2_tasks_chain_on_kept_bytes: ", (alloc_used() - before) / k);
+    _b_kept_line(ka, "  rest_create_crew_2_tasks_chain_on_kept_bytes: ", (alloc_used() - before) / k);
     return 0;
 }
 
 fn main(): i64 {
     alloc_init();
     sakshi_set_level(SK_FATAL);
+    _b_level();
     AGNOSAI_MAX_RETAINED_CREWS = 8;
     AGNOSAI_CREWS_LOW_WATER = 4;
     var state = _b_state(0);

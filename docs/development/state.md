@@ -2,9 +2,28 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-19 (the 2.7.2 release gate).
+> Last refreshed: 2026-12-19 (the 2.7.3 release gate).
 
-## Now — 2.7.2
+## Now — 2.7.3
+
+| | |
+|---|---|
+| **version** | **2.7.3** (cut 2026-12-19, `version-bump.sh`'s UTC date): what moved the benchmarks on their own, found and fixed ([`performance.md`](performance.md), *The level a row is measured at*). No source changed but the version |
+| **cyrius pin** | **6.7.18**, unchanged |
+| **tests** | **123 suites, 14,602 assertions, 0 failed** under `CYRIUS_DCE=1`, the same counts as 2.7.2's, with the 6.7.18 toolchain first on `PATH`. No test was added or changed |
+| **coverage** | **100%**: 120/120 files, 2,210/2,210 fns (gate `--min 80`), as 2.7.2's |
+| **dist** | `dist/agnosai.cyr` 56,013 lines + `dist/agnosai-guard.cyr` 1,115, both v2.7.3, by `wc -l`, as 2.7.2's. 129 modules |
+| **binary** | `build/agnosai` **3,476,584 B**, and **one byte of it differs from 2.7.2's**, the last digit of the version (`cmp -l`). aarch64 **8,280,624 B**, not compacted, built and not started |
+| **deps** | Unchanged from 2.7.2 |
+| **lock** | `cyrius.lock` unchanged: 120 files, 9 commit pins |
+| **gates** | `check-symbols.sh`: 4,041 top-level definitions across 130 files, no duplicates, all prefixed. `check-clean.sh`: passes. Fuzz 4/4. CI replica (ubuntu:26.04, wasmtime 47.0.3, fresh user, all 9 pins from GitHub, `--network host`): **every `ci.yml` step passed**, 123 suites, 14,448 assertions, 0 failed, coverage 2,210/2,210, the example, fuzz 4/4 and `cyrius bench`, 21 files |
+| **benchmarks** | **24 rows have new names**, as what they measure changed; the table is in `performance.md`. Causes, each shown with the row in a process of its own: a thread's stack on a huge page, 50 µs a thread (58.3 → 7.6 µs to map, touch and unmap one in C, with `MAP_STACK`; a crew 745 → 504 µs in two builds that differ in that flag alone); a thread ever having existed, about 35 µs on a ten-task crew; and a fixture in the timed loop. The 16 crew and tool-loop rows read within 2.8% of themselves in order and last first. The 91 rows left in `orch.bcyr` are level with 2.7.2, median +1.6%. `bench-history.sh` appended 305 rows for 2.7.3, begun when the machine was quiet, its CPUs 24% busy on average while it ran, and kept as eight crew and aggregate rows came within 10% of readings taken apart. A first set, recorded under other projects' load, read `crew_10_tasks_parallel_4` at 2,515 µs and was discarded. Both kept-bytes lines read 0 |
+| **memory** | Found and not fixed: one load test at its cap of 500 users leaves the process holding 1,070 MB, from 69, where huge pages are `always` (roadmap, 2.7.4) |
+| **build warnings** | Unchanged from 2.7.2 |
+| **consumer** | Not re-run. agnostic pins 2.3.7 |
+| **upstream filings** | ⚠ **Three not committed**, so not visible upstream: bote (MCP client) and hoosh (`temperature`), both left until cyrius 6.7 closes, and cyrius (a thread's stack with no `MAP_STACK`), written 2026-12-19 |
+
+### 2.7.2 — the release (2026-12-19)
 
 | | |
 |---|---|
@@ -1027,7 +1046,14 @@ anything if they disagree.
 real historical `1.1.0` fails the new suite while `server_routes_health` and
 `server_routes_mcp` report **2 passed, 0 failed** on the identical mutation.
 
-### ⚠ OPEN — a ~3.6x regression, found at 2.0.6, NOT caused by it
+### ✅ CLOSED at 2.7.3 — "a ~3.6x regression, found at 2.0.6", which was none
+
+> **The aggregation never moved.** `lt_aggregate_100k_500workers` built its 500 workers in the timed loop, and 34 of its 52 ms
+> went to that: the first touch of 1 GB of fresh arenas, 502 huge pages. The function takes 18 ms for 10 workers or for 500,
+> as it did in 2026-08. The row's steps were the arenas' size. It is `lt_aggregate_500x200` now, with the workers built off
+> the clock. `run_crew_10_tasks_parallel_4`'s steps were where its threads' stacks landed
+> ([`performance.md`](performance.md)). `durable_load_hit` and `_miss` read 6.99 and 7.01 µs at 2.7.2,
+> against the 4.2 and 2.6 below, and were not looked into. What follows is kept as it was written.
 
 **At 2.1.3 (2026-10-03, cyrius 6.6.14):** `lt_aggregate_100k_500workers` reads **45.4 ms**,
 halved since 2.0.6's 88.2 ms but still about twice the 2026-08 band. Still open.

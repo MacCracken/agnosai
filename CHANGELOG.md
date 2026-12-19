@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.3] — 2026-12-19
+
+Benchmarks that measure the code and not the process they run in. **The binary is 2.7.2's but for the version it answers**, byte
+for byte.
+
+### Changed
+
+- **Rows that start threads are measured at one level**, in files that set it before the first (`_b_level`,
+  `benches/helpers.cyr`). The same crew read 505 µs or 773 by what ran before it. The cause is where a thread's stack lands: on
+  a huge page, it costs 50 µs more. Filed against cyrius, which can end it with one flag.
+- **`benches/crew_runner.bcyr`** and **`benches/tool_loop.bcyr`** (new) take those rows from `benches/orch.bcyr`.
+  `benches/rest_crews.bcyr`, `traced.bcyr` and `handoff.bcyr` set the level too.
+- **`lt_aggregate_*` builds its workers off the clock.** The "~3.6x regression" open since 2.0.6 was the fixture's, and the
+  aggregation has taken 18 ms throughout.
+- **Every row whose measurement changed has a new name**, 24 of them, so no old number is set beside a new one. The table is in
+  [`docs/development/performance.md`](docs/development/performance.md), with what moves a row and how to compare two builds on
+  a busy machine.
+
+### Performance
+
+No code changed, so these are levels and not gains. First or last in their file, the 16 crew and tool-loop rows read within
+2.8% of themselves, each sample taken with the machine under 12% busy. The 91 rows that stayed in `benches/orch.bcyr` are at
+2.7.2's level, median +1.6%.
+
+From `bench-history.csv`, where a figure is an average: `crew_10_tasks_sequential` 391 µs, `crew_10_tasks_parallel_4` 468 µs,
+`tool_loop_four_calls_at_once` 177 µs, `rest_create_crew_2_tasks` 186 µs, `lt_aggregate_10x10000` 18.2 ms and
+`lt_aggregate_500x200` 17.9 ms, which are the same work and now read so.
+
 ## [2.7.2] — 2026-12-19
 
 Tests and benchmarks for what nothing covered, and the bug they found.
