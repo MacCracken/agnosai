@@ -44,8 +44,9 @@ does not have is ignored. None of it shows in the answer.
 - **A crew posted with no hints behaves as it did**: same picks, same prompts, byte for byte. A crew with them sends the prompts
   it would have sent without, to agents it might not have.
 - The public request is wider by six members. They are the scorer's names and agnostic's.
-- **The answer still does not say which agent ran a task.** The crew's events do (`task_started`), and so does its log. A
-  hierarchical crew's answer says who assigned a task, not who took it.
+- **`POST`'s answer still does not say which agent ran a task.** `GET /api/v1/crews/{id}` does in `metadata.agent`, for a task the
+  model answered, and the crew's events and log do for every task (`task_started`). A hierarchical crew's answer says who
+  assigned a task, not who took it.
 - agnostic can forward its hints with `agnosai_task_with_hint` once it re-pins. Its prompts then lose the context turn, and
   its wire does not change.
 - A hint cannot carry something meant for the model as well. That belongs in the description.

@@ -6,8 +6,8 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.8.0 (2026-12-19).** No release is planned after it. What is left waits on another project, or on a decision of the
-user's.
+**Status as of 2.8.0 (2026-12-19).** 2.8.1 to 2.8.6 are next. The rest waits on another project, or on a
+decision of the user's.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
 given a number: it is listed under [*Waiting on another project*](#waiting-on-another-project), with its filed issue,
@@ -48,8 +48,14 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 ## Releases
 
-None is planned. The next takes the first of [*Waiting on another project*](#waiting-on-another-project) to ship, or what the
-user adds.
+| Release | What it does |
+|---|---|
+| **2.8.1** | The release gate lives in the repo, and no test fails for a busy machine |
+| **2.8.2** | A refused crew request says which value was wrong |
+| **2.8.3** | An agent's fields are checked, as a task's are |
+| **2.8.4** | A crew request that would be misread is refused |
+| **2.8.5** | A crew's answer says which agent ran each task |
+| **2.8.6** | The library keeps the promises the server does |
 
 ### 2.3.x — the tool-calling harness (agnostic's M6 waits on this line)
 
@@ -146,11 +152,134 @@ row timed its own fixture. "A second live thread" was the huge page a thread's s
 holding 4.5 GB; the injection scan is one pass; names and leaked prompts are matched in any script; one pub/sub subscriber
 can leave; and the presets are embedded by the toolchain. The line is done.
 
-### 2.8.x — what a crew request can ask for
+### 2.8.x — what a crew request can ask for, and what its answer says
 
 2.8.0 let a task in `POST /api/v1/crews` say what it needs of an agent, as six hints the scorer weighs and the model is not
 shown ([ADR 044](../adr/044-a-tasks-hints-rank-its-agents-and-the-model-is-not-shown-them.md)). agnostic can forward its own
 four with `agnosai_task_with_hint` once it re-pins, and its prompts then lose the turn the hints take up today.
+
+The order below is by what each needs and by how much the gap costs (the user, 2026-12-19). Every release goes through the gate, so
+its tools come first. Refusals learn to say why before two releases add more of them. The answer names an agent by its key, so it
+waits until a crew's keys are unique. What only a library caller meets comes last.
+
+#### 2.8.1 — the release gate lives in the repo, and no test fails for a busy machine
+
+- **Four tools that every release has rebuilt from notes** go into `scripts/`: the CI replica in a container, the suites compiled side
+  by side, the mutation runner, and the benchmark recorder that waits for a quiet machine and throws away a reading taken in a busy one.
+- **One command runs the local gate.** `cyrius fuzz` is a CI step that no local script runs, so a failing harness is found in CI.
+- **Two suites still measure the clock**: `sandbox_spawn` wants a spawn under 4 ms, and `sandbox_wasm` a run inside 8 s. Each failed once at
+  a load of 45 and then passed 6 times in 6. They measure against something timed in the same run instead.
+- **A guide to testing** (`docs/guides/testing.md`), which `CLAUDE.md` lists and the repo does not have.
+
+#### 2.8.2 — a refused crew request says which value was wrong
+
+**The gap.** A crew request refused with a 422 is told `body is not a valid crew run request`, whatever was wrong: a misspelt
+trait, a string where a list goes, a member that does not exist. The request can hold 1,000 tasks. A 400 from the same route
+already names the task (`task 1: self-dependency`). 2.8.0 made this matter more, with six members that each have their own
+rules. The 422 is not logged either, where the 400 is. Found at 2.8.0, and asked for by the user on 2026-12-19. Nothing blocks
+it.
+
+- **The `error` says where and what**, in the 400s' form: `task 3: personality_trait is not a trait`,
+  `task 3: required_tools holds more than 64 names`, `task 3: unknown member "require_tools"`,
+  `agent 0: personality has no trait "Warmht"`, `manager is not a string`. For a closed list it says what is allowed:
+  `task 3: complexity is not low, medium or high`.
+- **The first thing wrong, in the order it is read**, and noted where it is found. A second pass that worked out the reason could
+  come to disagree with the one that refused.
+- **Only the text changes.** The status, what is refused and when stay as they are, so a client that reads the status notices
+  nothing.
+- **A member is named, and its value is not repeated.** The caller's own words are quoted only where they are the name that
+  is wrong, an unknown member or trait, and then cut to 64 bytes: the text goes into an answer and a log line.
+- **It is logged as the 400 is**, with the same reason.
+- **`POST /api/v1/agents/definitions` too**, as it reads an agent with the same function and says only
+  `body is not a valid agent definition`.
+- **Tests.** Every refusal `tests/server_task_hints.tcyr`, `server_routes_crews` and `personality` make names its task or agent
+  and its member. Of two things wrong, the first is named. A long or odd name comes back cut and escaped. A refused request
+  keeps 0 B on the global heap, and a good one costs what it did (`rest_create_crew_2_tasks`).
+- **Text:** the crew and definition answers in `docs/guides/api-reference.md`, which show no 422 today.
+
+#### 2.8.3 — an agent's fields are checked, as a task's are
+
+**The gap.** A task's members are checked and an agent's mostly are not. Only `agent_key`, `name`, `role` and `goal` must be
+strings, and `personality` a profile. Asked for by the user on 2026-12-19. Each of these was sent to a 2.8.0 server that day,
+was answered 200, and ran:
+
+| Sent in an agent | What happened |
+|---|---|
+| `"tools": "echo"`, or `"tool": ["echo"]` | It ran with no tools. A list with a number in it lost the number |
+| `"complexity": 9`, or `"extreme"` | Scored as `medium` |
+| a `domain`, `backstory`, `hardware`, `gpu_required` or `gpu_memory_min_mb` of the wrong type | Left out |
+| `"gpu_memory_min_mb": -5` | Kept |
+| `"llm_model": ""` | The gateway was asked for a model named nothing |
+| an empty `agent_key` or `role` | Kept. As a definition it is stored under a name no path can reach |
+| two agents with one `agent_key` | Both kept. If it is the manager's, neither counts as a worker, so one never works, and 2.8.5's `agent` could mean either |
+| a `goal` or a `backstory` of 200 KB | All of it in the system prompt, on every call. `role` and `agent_key` are held to 10,000 bytes, and what a task says is cut at 50,000 |
+
+- **Wrong types, unknown members, unknown levels and empty names are refused, 422**, and what is over a limit or repeats a key
+  is a 400, as a crew request's are. 2.8.2 comes first so that each can say why.
+- **Limits:** 10,000 bytes for each string, as `role` has, and 64 tools of 256 bytes, as a task's `required_tools` has.
+- **⚠ At the two routes, not in the reader they share.** `agnosai_agent_from_value_a` also reads definition files and crews' logs.
+  A crew logged before this must still resume, and a file that loads today must still load.
+- **Breaking, and the CHANGELOG says so**: a request that ran with part of it dropped is refused. What must keep working, each with a
+  test: every preset's agent posted as it is, and a definition posted back as the server answered it, nulls and all.
+- **Text:** the agent table in `docs/guides/api-reference.md` gains the limits, and the threat model its row: it says
+  `MAX_STRING_LEN` guards an agent definition, and for the goal and the backstory it does not.
+
+#### 2.8.4 — a crew request that would be misread is refused
+
+**The gap.** The rest of the request has the same habit, most of it kept from the Rust line. Tried against a 2.8.0 server on
+2026-12-19:
+
+- **`process`**: `"paralel"`, `"DAG"` and `""` each run the crew sequentially. Refused instead, naming the four.
+- **`max_concurrency`**: 0 runs as 1, 1,000 runs as 64, and on a crew that is not parallel it does nothing. Refused outside 1 to 64,
+  and on any other crew, as `manager` is. It is missing from the request's table in `docs/guides/api-reference.md`.
+- **A dependency the mode does not keep.** A `sequential` crew, which is the default, runs its tasks as listed, so one that depends on a
+  later task runs first and is told the answer is missing. A `parallel` crew keeps no dependency at all. Both are documented, and
+  both look in the answer like a crew that went well. Refused, naming the task and saying that `dag` would do it.
+- **`expected_output`** has no limit: 200 KB was accepted, and the prompt took the first 50,000 characters. Held to 10,000, as
+  `description` is. An empty `description` is accepted too, and refused then.
+- **Breaking, and the CHANGELOG says so.** It takes an ADR, as it undoes the Rust line's catch-all for `process` on purpose.
+- **`size` and `preset` on `POST /api/v1/a2a/receive`** are read and used for nothing, `"preset": "nope"` among them. They stay
+  accepted, as a sender following the Rust line's shape may send them, and the reference says that they do nothing.
+
+#### 2.8.5 — the answer says which agent ran each task
+
+**The gap.** Since 2.8.0 a caller can say what a task needs of an agent, and cannot see in the answer who got it. Found at
+2.8.0, and asked for by the user on 2026-12-19. Nothing blocks it.
+
+| Where | What it says of the agent today |
+|---|---|
+| `POST /api/v1/crews` | Nothing, for any task. A hierarchical crew's `assigned_by` is the manager that assigned it, not the worker that took it |
+| `GET /api/v1/crews/{id}` | `metadata.agent`, its key, only on a task the model answered. Not on one that failed before any answer, was cancelled, or ran with no gateway |
+| `GET /api/v1/crews/{id}/snapshot` | Nothing: each task is its id and its status |
+| The crew's events and its log | `task_started` names the agent of every task, in every mode, and is the only place that does |
+
+- **`agent` on each result of `POST /api/v1/crews`**, beside `assigned_by`: the `agent_key` of the agent that ran the task, and the
+  manager's on its own answer. Left out for a task no agent ran: one in a crew with no agents, as an A2A task's is.
+- **On every result, not only an answered one.** Who had a task matters most when it failed. Written in one place as a task
+  ends, for every mode, rather than in each of the functions that build a result.
+- **On each task of the snapshot** once the task has started, so a client that lost its stream can tell.
+- **What changes for a reader.** Every answer of a crew with agents gains a member, where `tool_calls` and `assigned_by` come only
+  when there is something to say. `GET`'s `metadata` gains `agent` on results that had none; agnostic already reads it when it is
+  there (`src/engine/outcome.cyr`). The profile's `agent_cost_usd` does not move: a result that cost anything names its agent
+  already. `tests/orch_crew_runner.tcyr` holds a placeholder's metadata to one key and an error's to two, the Rust line's
+  shapes, and changes on purpose.
+- **Tests.** Each way a task can end (answered, refused by the gateway, stopped by its tools, cancelled, rejected by a reviewer,
+  over its budget, no gateway) names its agent, in each mode. The agent named is the one `task_started` named. A resumed crew's
+  results keep theirs, and a result from a log written before 2.8.5 reads back without one. A crew still keeps 0 B on the
+  global heap.
+- **Text that says otherwise:** ADR 044's consequences, and the answers in `docs/guides/api-reference.md`.
+
+#### 2.8.6 — the library keeps the promises the server does
+
+- **Crews submitted in turn get their turns in that order.** `agnosai_orchestrator_submit_crew` starts a thread, and the thread joins
+  the queue, so of two crews submitted one after the other the second can be first. Under load that was about 4 runs in 10
+  (2.8.0's `orch_caps`). The place in the queue is taken before `submit` returns.
+- **A library caller can ask whether a hint is one.** `agnosai_task_with_hint` stores what it is given, and the scorer ignores a
+  misspelt name or trait. The route's check becomes a public function that both use.
+- **The scorer's warning names the task.** `task has malformed required_tools context` says neither which task nor whether it was a
+  hint or a context value.
+- **A `Crew` manifest can hold what a crew can** (`src/definitions/k8s_crd.cyr`). It has no budget, manager or hints, and its agents no
+  model, GPU or personality. Each is left out when it is not set, so a manifest written today keeps its bytes.
 
 ## Waiting on another project
 
