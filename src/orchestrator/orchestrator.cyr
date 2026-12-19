@@ -1168,7 +1168,10 @@ fn _agnosai_orch_finish_err(o, runner, crew_id: Str, crew_name: Str, out_err): i
     # `crew_completed` already said `failed`, so this replaces it with an equal
     # one. It stays for the warning `_agnosai_orch_timeout_state` logs, and so a
     # runner that did not build the state could not leak partial results here.
-    if (state != 0 && agnosai_crew_runner_timed_out(runner) == 1) {
+    #
+    # A cancel that was taken first stands (2.7.2), so a crew that ended CANCELLED keeps its state.
+    if (state != 0 && agnosai_crew_runner_timed_out(runner) == 1
+      && agnosai_crew_state_status(state) != AGNOSAI_CREW_CANCELLED) {
         state = _agnosai_orch_timeout_state_a(a, crew_id, timeout_secs);
     }
 
@@ -1531,8 +1534,9 @@ fn agnosai_orchestrator_recover(o, out_restored): i64 {
 # cancel that arrived a moment after the crew ended relabelled finished work as
 # cancelled — and a consumer that latches what it is told (agnostic) then
 # reported every completed result under `cancelled`. The oracle did the same;
-# this diverges on purpose. The check and the write share the registry lock, so
-# no completion can slip between them.
+# this diverges on purpose. The check and the write share the registry lock, and
+# the crew's flag settles which came first, this or the end of the run (2.7.2): a
+# run is over before its state reaches the registry.
 fn agnosai_orchestrator_cancel_crew(o, crew_id: Str): i64 {
     return agnosai_orchestrator_cancel_crew_in_a(default_alloc(), o, crew_id, 0);
 }
@@ -1567,7 +1571,11 @@ fn _agnosai_orchestrator_cancel(o, crew_id: Str): i64 {
         return agnosai_error_other(str_from("crew has already finished and cannot be cancelled"));
     }
     var flag = map_get(load64(o + AGN_OR_CANCEL), crew_id);
-    if (flag != 0) { store64(flag, 1); }
+    # A run that has settled how it ended has finished, though its state is not stored yet (2.7.2).
+    if (flag != 0 && agnosai_crew_flag_cancel(flag) == 0) {
+        mutex_unlock(mtx);
+        return agnosai_error_other(str_from("crew has already finished and cannot be cancelled"));
+    }
     # The reason first, so a reader that sees CANCELLED sees why as well.
     agnosai_crew_state_with_reason(state, AGNOSAI_CREW_REASON_CANCELLED);
     atomic_fence();

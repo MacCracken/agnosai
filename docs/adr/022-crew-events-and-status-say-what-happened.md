@@ -218,6 +218,11 @@ Applied to the six:
 > **2.5.0 note** ([ADR 036](036-a-crew-keeps-a-log-and-resumes-from-it.md)): a crew with a log builds and logs every
 > event, as the log receives each one, so this ADR's guard on construction holds only for a crew without one.
 
+> **2.7.2 note: a cancel that was taken outranks a timeout**, which reverses the last sentence of decision 5 on the two.
+> They meet more easily than this ADR thought. A parallel or DAG crew that sees its deadline waits for the calls in flight,
+> and a cancel in that wait was answered, audited and stored as `cancelled`, and then replaced by the timeout's `failed`. A
+> finished state does not change, so the cancel stands. `tests/orch_lifecycle.tcyr` produces it on demand.
+
 ## Alternatives considered
 
 - **Stamp `crew_id` into each task's context instead of passing it.** Rejected.

@@ -2,9 +2,28 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-19 (the 2.7.1 release gate).
+> Last refreshed: 2026-12-19 (the 2.7.2 release gate).
 
-## Now — 2.7.1
+## Now — 2.7.2
+
+| | |
+|---|---|
+| **version** | **2.7.2** (cut 2026-12-19, `version-bump.sh`'s UTC date): tests and benchmarks for what nothing covered, and the bug they found. A cancel could be answered 200, audited as `crew_cancelled` and then overwritten by `completed` or `failed`; a run and a cancel now settle which came first on one word (ADR 032's and ADR 022's 2.7.2 notes) |
+| **cyrius pin** | **6.7.18**, unchanged |
+| **tests** | **123 suites, 14,602 assertions, 0 failed** under `CYRIUS_DCE=1`, with the 6.7.18 toolchain first on `PATH`: a full run of 14,597, and the two suites edited after it run again. 2.7.1's read 14,426: +176, of which `orch_lifecycle` is 87 (252 from 165) and `server_output_filter` 29. Of the 14 behaviours the roadmap listed, two were covered already. The cancel bug was reproduced on demand before it was fixed, by a cancel sent from inside the crew's last event, and the second way into it by one sent while a crew past its deadline waited for a call. The storm of 18 crews cancelled from two threads ran clean 12 times over. **26 mutants**, 25 killed on the first pass; the one that got through, a cancel refused for a crew whose runner was already stopping, is closed by a test |
+| **coverage** | **100%**: 120/120 files, 2,210/2,210 fns named by a test (gate `--min 80`), from 2,199 of 2,209. And **every one of them is run**: `cyrius coverage --exec`, which builds each suite instrumented, reads 2,210/2,210 entered, where 2.7.1's tree left one, `agnosai_route_dispatch_ct_a`, that no test reached. It wants a copy of the tree that is not under `/tmp`, where one assertion of `sandbox_spawn` fails for its place |
+| **dist** | `dist/agnosai.cyr` 56,013 lines + `dist/agnosai-guard.cyr` 1,115, both v2.7.2, by `wc -l` (2.7.1's read 55,975 and 1,115). 129 modules |
+| **binary** | `build/agnosai` **3,476,584 B** (2.7.1: 3,472,472). aarch64 **8,280,624 B** (8,280,600), not compacted, built and not started. The native binary, against a stub gateway, passed 2.7.0's 13 live checks, a crew killed mid-call and resumed among them |
+| **deps** | Unchanged from 2.7.1 |
+| **lock** | `cyrius.lock` unchanged: 120 files, 9 commit pins |
+| **gates** | `check-symbols.sh`: 4,041 top-level definitions across 130 files, no duplicates, all prefixed. `check-clean.sh`: fmt and lint 273 files, doc 131, doctest, vet, deny, `deps --verify` 120, lib snapshot 113, generated sources, log lengths 272, dist matches src. Fuzz 4/4. CI replica (ubuntu:26.04, wasmtime 47.0.3, fresh user, all 9 pins from GitHub, `--network host`): **every `ci.yml` step passed**, 123 suites, 14,448 assertions, 0 failed, coverage 2,210/2,210, the example, fuzz 4/4 and `cyrius bench` |
+| **benchmarks** | Against 2.7.1, interleaved, eight rounds of the crew rows alone at a load of about 4: −5.5% to +0.8% across nine, so the fix costs nothing that can be measured. Seven new rows: `process_execute_argv_echo` 1.18 ms, `_argv_cat_stdin` 1.21 ms, `_shell_echo` 1.93 ms, `wasm_execute_hello` 6.50 ms, `audit_recent_10_of_1000` 5.66 µs, `_100_` 56.5 µs, `_1000_` 572 µs. `bench-history.sh` appended 305 rows for 2.7.2 at a load of 3 to 5; both kept-bytes lines read 0 |
+| **memory** | As 2.7.1's |
+| **build warnings** | Unchanged from 2.7.1 |
+| **consumer** | Not re-run. agnostic pins 2.3.7, and calls neither the runner's cancel nor its flag |
+| **upstream filings** | Unchanged from 2.7.1: two not committed, bote (MCP client) and hoosh (`temperature`), both left until cyrius 6.7 closes |
+
+### 2.7.1 — the release (2026-12-19)
 
 | | |
 |---|---|

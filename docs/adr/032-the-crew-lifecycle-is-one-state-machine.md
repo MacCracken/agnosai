@@ -160,6 +160,13 @@ the turn's, as a subscriber may hold one after the turn's arena goes back.
   task goes `running` at dispatch, with its `task_started`, where it stayed `queued` until it ended. With a log, every
   event is numbered, as the log receives every one.
 
+> **2.7.2 note: a cancel and the end of a run race for one word.** "A terminal state never changes" did not hold between a
+> run's `crew_completed` and the registry storing it, which an audit record and, with a crew log, a sync to disk come
+> between. A cancel there was taken, audited and stored as `cancelled`, and then overwritten by `completed`. A run now
+> settles how it ended by compare-and-swap on the crew's cancel flag, and `cancel_crew` raises the flag the same way, so
+> one of them wins: a cancel that comes first stands, against a timeout too, and one that comes after is refused as a
+> cancel of a finished crew, 409 on the route. The crew may still read `running` for that moment.
+
 ## Alternatives considered
 
 - **Number events per crew whether or not anyone receives them.** A subscriber that attached mid-run would see a gap for

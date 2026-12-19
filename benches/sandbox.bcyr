@@ -103,6 +103,72 @@ fn _b_python_tool_net(name, cf, network, n): i64 {
     return 0;
 }
 
+# What a caller of a sandbox pays, through its own entry points and as it comes: confined, with no
+# network (2.7.2). The Rust line had these four, and its numbers do not compare.
+#
+# `argv` is a vec of Str, or 0 to give `shell` to a shell, whose entry point has no arena form: what it
+# keeps is on the global heap, as it is for its callers.
+fn _b_process(name, argv, shell, input: Str, n): i64 {
+    var cf = agnosai_process_config_default();
+    var err: i64[1];
+    store64(&err, 0);
+    var b = bench_new(name);
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) {
+            var r = 0;
+            if (argv != 0) { r = agnosai_process_execute_argv_a(_B_ARENA, cf, argv, input, &err); }
+            else { r = agnosai_process_execute(cf, shell, input, &err); }
+            # A row that timed a refusal would read as a fast sandbox.
+            if (r == 0 || agnosai_process_result_exit_code(r) != 0) { syscall(60, 1); }
+            reset_via(_B_ARENA);
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
+fn _b_hex(sb, hex): i64 {
+    for (var i = 0; load8(hex + i) != 0; i = i + 2) {
+        var hi = load8(hex + i) - 48;
+        var lo = load8(hex + i + 1) - 48;
+        if (hi > 9) { hi = hi - 39; }
+        if (lo > 9) { lo = lo - 39; }
+        str_builder_putc(sb, hi * 16 + lo);
+    }
+    return 0;
+}
+
+# A guest that writes `hello` with one `fd_write` and returns: wasmtime's start-up, as much as anything.
+fn _b_wasm_hello(n): i64 {
+    var sb = str_builder_new();
+    _b_hex(sb, "0061736d01000000010c0260047f7f7f7f017f60000002230116776173695f736e617073686f745f");
+    _b_hex(sb, "70726576696577310866645f77726974650000030201010503010001071302066d656d6f72790200");
+    _b_hex(sb, "065f737461727400010a0f010d00410141084101411010001a0b0b16010041000b1068656c6c6f00");
+    _b_hex(sb, "00000000000005000000");
+    var bytes = str_builder_build(sb);
+    var s = agnosai_wasm_sandbox_new();
+    var err: i64[1];
+    store64(&err, 0);
+    var m = agnosai_wasm_load_module(s, str_data(bytes), str_len(bytes), &err);
+    if (m == 0) { syscall(60, 1); }
+    var none = str_from("");
+    var b = bench_new("wasm_execute_hello");
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) {
+            var r = agnosai_wasm_execute_in_a(_B_ARENA, s, m, none, &err, 0);
+            if (r == 0 || str_eq_cstr(agnosai_wasm_result_stdout(r), "hello") == 0) { syscall(60, 1); }
+            reset_via(_B_ARENA);
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    agnosai_wasm_module_free(m);
+    return 0;
+}
+
 fn main() {
     alloc_init();
     sakshi_set_level(SK_FATAL);
@@ -121,6 +187,17 @@ fn main() {
     if (sys_access("/usr/bin/python3", 1) == 0) {
         _b_python_tool_net("python_tool_call_confined_network", AGNOSAI_CONFINEMENT_DEFAULT, 1, 50);
     }
+    # 2.7.2, after every older row again.
+    var echo = vec_new();
+    vec_push(echo, str_from("echo"));
+    vec_push(echo, str_from("hello"));
+    var cat = vec_new();
+    vec_push(cat, str_from("cat"));
+    var none = str_from("");
+    _b_process("process_execute_argv_echo", echo, 0, none, 500);
+    _b_process("process_execute_argv_cat_stdin", cat, 0, str_from("small input payload"), 500);
+    _b_process("process_execute_shell_echo", 0, str_from("echo hello"), none, 500);
+    if (agnosai_wasm_available() == 1) { _b_wasm_hello(50); }
     return 0;
 }
 

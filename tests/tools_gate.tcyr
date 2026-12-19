@@ -205,6 +205,10 @@ var _T_HITS = 0;
 var _T_STOP = 0;
 var _T_SILENT = 0;
 
+# With `_T_KEEP` 1 the server keeps the last request it read, whole.
+var _T_KEEP = 0;
+var _T_REQUEST = 0;
+
 fn _t_server(arg): i64 {
     var buf = alloc(8192);
     while (load64(&_T_STOP) == 0) {
@@ -213,6 +217,16 @@ fn _t_server(arg): i64 {
             if (load64(&_T_STOP) == 0) {
                 var rt, n = sock_recv(cfd, buf, 8192);
                 _T_HITS = _T_HITS + 1;
+                if (_T_KEEP == 1) {
+                    # A POST's body can come in a packet of its own.
+                    var got = n;
+                    while (load8(buf) == 80 && got > 4 && load8(buf + got - 1) == 10) {
+                        var mt, more = sock_recv(cfd, buf + got, 8192 - got);
+                        if (is_err_result(mt) == 1 || more <= 0) { break; }
+                        got = got + more;
+                    }
+                    _T_REQUEST = str_clone(str_new(buf, got));
+                }
                 var r = _T_RESPONSE;
                 if (_T_SECOND != 0 && _T_HITS > 1) { r = _T_SECOND; }
                 if (_T_OPTIONS_ONCE != 0 && load8(buf) == 79) {
@@ -581,6 +595,24 @@ fn _t_tools_end_to_end(): i64 {
     var opts = sandhi_http_options_new();
     assert_eq(agnosai_guarded_fetch(arena, "GET", target, sandhi_headers_new(), opts, 2000),
       AGNOSAI_FETCH_BLOCKED, "the bare fetch still holds a hop to the SSRF guard");
+
+    # A request with a body sends it, after its length, and one without sends neither (2.7.2).
+    var held_response = _T_RESPONSE;
+    var held_second = _T_SECOND;
+    _T_RESPONSE = _t_ok_response();
+    _T_SECOND = 0;
+    _T_KEEP = 1;
+    var posted = agnosai_guarded_fetch_body(arena, "POST", target, sandhi_headers_new(), opts, 2000, "{\"a\":1}", 7);
+    assert(posted != 0 && posted != AGNOSAI_FETCH_BLOCKED, "a POST with a body is answered");
+    assert(str_starts_with(_T_REQUEST, str_from("POST / ")) == 1, "the server saw a POST");
+    assert(str_ends_with(_T_REQUEST, str_from("\r\n\r\n{\"a\":1}")) == 1, "which ends in the body");
+    reset_via(arena);
+    agnosai_guarded_fetch(arena, "GET", target, sandhi_headers_new(), opts, 2000);
+    assert(str_ends_with(_T_REQUEST, str_from("\r\n\r\n")) == 1, "and a GET in nothing");
+    _T_KEEP = 0;
+    _T_RESPONSE = held_response;
+    _T_SECOND = held_second;
+    reset_via(arena);
 
     # A target that accepts and never answers is a timeout. sandhi checks a total deadline between
     # reads, so without a read limit this fetch, and every tool on it, never came back.

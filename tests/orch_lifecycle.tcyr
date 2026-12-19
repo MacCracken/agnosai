@@ -1376,6 +1376,466 @@ fn test_snapshot(): i64 {
     return 0;
 }
 
+# ── cancelling a crew that is running (2.7.2) ──────────────────────────────
+
+# An orchestrator with a bus, and `spec` registered on it with chat `fp` and watched: its runner, and
+# its subscription through `out_sub`.
+fn _t_hosted(o, bus, spec, fp, out_sub): i64 {
+    store64(out_sub, agnosai_event_sender_subscribe(agnosai_event_bus_sender(bus, agnosai_crew_id(spec))));
+    var r = _agnosai_orch_register(o, spec);
+    agnosai_crew_runner_with_llm(r, _t_client(fp));
+    return r;
+}
+
+fn _t_host_run(o, r, spec): i64 {
+    return _agnosai_orch_finish_err(o, r, agnosai_crew_id(spec), agnosai_crew_name(spec), 0);
+}
+
+# How many entries of `o`'s trail are `event` for crew `id`, the last of them through `out_last`.
+fn _t_audited(o, event, id: Str, out_last): i64 {
+    var trail = agnosai_audit_chain_recent(agnosai_orchestrator_audit(o), 10000);
+    var n = 0;
+    for (var i = 0; i < vec_len(trail); i = i + 1) {
+        var e = vec_get(trail, i);
+        var md = agnosai_audit_entry_metadata(e);
+        if (str_eq_cstr(agnosai_audit_entry_event(e), event) == 1 && md != 0) {
+            var cid = bayan_json_v_obj_get_by_cstr(md, "crew_id");
+            if (cid != 0 && str_eq(bayan_json_v_str(cid), id) == 1) {
+                n = n + 1;
+                if (out_last != 0) { store64(out_last, e); }
+            }
+        }
+    }
+    return n;
+}
+
+# The orchestrator and crew `_t_cancel_at_end` cancels, and what it was answered: -1 until asked.
+var _t_ce_o = 0;
+var _t_ce_id = 0;
+var _t_ce_err = 0 - 1;
+
+# A sender's tap runs as the event is sent. So this cancel lands once the run has said how it ended, and
+# before the orchestrator has stored it.
+fn _t_cancel_at_end(ctx, event): i64 {
+    if (str_eq_cstr(agnosai_crew_event_event_type(event), "crew_completed") == 1) {
+        _t_ce_err = agnosai_orchestrator_cancel_crew(_t_ce_o, _t_ce_id);
+    }
+    return 0;
+}
+
+# A crew that has said it completed cannot be cancelled after, whatever the registry still reads.
+fn test_cancel_after_the_last_word(): i64 {
+    test_group("a cancel that comes after a crew's last word is refused");
+    var bus = agnosai_event_bus_new();
+    var o = agnosai_orchestrator_with_events(agnosai_orchestrator_new(0), bus);
+    var spec = _t_crew("lc-late-cancel", 2, agnosai_process_sequential());
+    var id = agnosai_crew_id(spec);
+    var sub: i64[1];
+    var r = _t_hosted(o, bus, spec, &_t_stub_chat, &sub);
+    _t_ce_o = o;
+    _t_ce_id = id;
+    _t_ce_err = 0 - 1;
+    agnosai_event_sender_with_tap(agnosai_event_bus_sender(bus, id), &_t_cancel_at_end, 0);
+    var st = _t_host_run(o, r, spec);
+    var evs = _t_drain(load64(&sub));
+    _tl_assert_legal(evs, id, "the crew's stream");
+    assert(str_eq_cstr(_tl_data_str(vec_get(evs, vec_len(evs) - 1), "status"), "completed") == 1,
+      "which says it completed");
+    assert_eq(agnosai_crew_state_status(st), AGNOSAI_CREW_COMPLETED, "as its state does");
+    assert(_t_ce_err != 0 - 1, "the cancel was asked for");
+    assert(_t_ce_err != 0, "and refused, as the crew had finished");
+    assert_eq(_t_audited(o, "crew_cancelled", id, 0), 0, "so nobody is told it was cancelled");
+    assert_eq(agnosai_crew_state_status(agnosai_orchestrator_crew(o, id)), AGNOSAI_CREW_COMPLETED,
+      "and it reads completed after");
+    return 0;
+}
+
+# The runner `_t_chat_overrun` works on, and what its cancel was answered: -1 until asked.
+var _t_or_runner = 0;
+var _t_or_err = 0 - 1;
+
+# The first call to come puts the crew past its deadline and answers. The second answers only once the
+# runner has seen that, and cancels the crew before it does.
+var _t_or_calls = 0;
+fn _t_chat_overrun(client, request, out_response, parent_sc): i64 {
+    if (atomic_fetch_add(&_t_or_calls, 1) == 0) {
+        agnosai_crew_runner_set_deadline_ns(_t_or_runner, 1);
+    } else {
+        var until = clock_now_ns() + 10 * AGNOSAI_NS_PER_SEC;
+        while (clock_now_ns() < until && agnosai_crew_runner_timed_out(_t_or_runner) == 0) { sleep_ms(1); }
+        _t_or_err = agnosai_orchestrator_cancel_crew(_t_ce_o, _t_ce_id);
+    }
+    return _t_stub_chat(client, request, out_response, parent_sc);
+}
+
+# A cancel taken while a crew past its deadline waits for a call still in flight.
+fn test_cancel_after_the_deadline(): i64 {
+    test_group("a cancel that is taken stands, though the crew ran out of time first");
+    var bus = agnosai_event_bus_new();
+    var o = agnosai_orchestrator_with_events(agnosai_orchestrator_new(0), bus);
+    var spec = _t_crew("lc-overrun", 4, agnosai_process_parallel(2));
+    var id = agnosai_crew_id(spec);
+    var sub: i64[1];
+    var r = _t_hosted(o, bus, spec, &_t_chat_overrun, &sub);
+    _t_ce_o = o;
+    _t_ce_id = id;
+    _t_or_runner = r;
+    _t_or_calls = 0;
+    _t_or_err = 0 - 1;
+    var st = _t_host_run(o, r, spec);
+    var evs = _t_drain(load64(&sub));
+    _tl_assert_legal(evs, id, "the crew's stream");
+    assert_eq(agnosai_crew_runner_timed_out(r), 1, "the crew did run out of time");
+    assert_eq(_t_or_err, 0, "and the cancel was taken");
+    assert_eq(agnosai_crew_state_status(st), AGNOSAI_CREW_CANCELLED, "so the crew ends cancelled");
+    assert(str_eq_cstr(agnosai_crew_state_reason(st), "cancelled") == 1, "for that reason");
+    assert(str_eq_cstr(_tl_data_str(vec_get(evs, vec_len(evs) - 1), "status"), "cancelled") == 1,
+      "as its last event says");
+    assert_eq(agnosai_crew_state_status(agnosai_orchestrator_crew(o, id)), AGNOSAI_CREW_CANCELLED,
+      "and the registry");
+    assert_eq(vec_len(agnosai_crew_state_results(st)), 2, "with what had run, as any cancelled crew has");
+    return 0;
+}
+
+# A cancel is audited, once, and a cancel that is refused is not.
+fn test_cancel_is_audited(): i64 {
+    test_group("a cancel is in the audit trail");
+    var o = agnosai_orchestrator_new(0);
+    var spec = _t_crew("lc-audited", 1, agnosai_process_sequential());
+    var id = agnosai_crew_id(spec);
+    _agnosai_orch_register(o, spec);
+    assert_eq(_t_audited(o, "crew_cancelled", id, 0), 0, "nothing yet");
+    assert_eq(agnosai_orchestrator_cancel_crew(o, id), 0, "a registered crew is cancelled");
+    var e: i64[1];
+    store64(&e, 0);
+    assert_eq(_t_audited(o, "crew_cancelled", id, &e), 1, "which is one entry, naming the crew");
+    if (load64(&e) != 0) {
+        assert(str_eq_cstr(agnosai_audit_entry_level(load64(&e)), "warn") == 1, "at warn");
+        assert(str_eq_cstr(agnosai_audit_entry_message(load64(&e)), "crew cancelled by caller") == 1, "saying by whom");
+    }
+    assert(agnosai_orchestrator_cancel_crew(o, id) != 0, "a second cancel is refused");
+
+    # A crew whose runner was told to stop, and whose registry was not: the cancel is taken and said.
+    var half = _t_crew("lc-half", 1, agnosai_process_sequential());
+    var half_r = _agnosai_orch_register(o, half);
+    agnosai_crew_runner_cancel(half_r);
+    assert_eq(agnosai_orchestrator_cancel_crew(o, agnosai_crew_id(half)), 0, "a crew already stopping is cancelled");
+    assert_eq(agnosai_crew_state_status(agnosai_orchestrator_crew(o, agnosai_crew_id(half))), AGNOSAI_CREW_CANCELLED,
+      "and reads so");
+    assert(agnosai_orchestrator_cancel_crew(o, agnosai_uuid_v4_str()) != 0, "and one of a crew nobody has");
+    var trail = agnosai_audit_chain_recent(agnosai_orchestrator_audit(o), 100);
+    var n = 0;
+    for (var i = 0; i < vec_len(trail); i = i + 1) {
+        if (str_eq_cstr(agnosai_audit_entry_event(vec_get(trail, i)), "crew_cancelled") == 1) { n = n + 1; }
+    }
+    assert_eq(n, 2, "and neither of the refused is in the trail");
+    assert_eq(agnosai_audit_verify(agnosai_orchestrator_audit(o)), 0, "which verifies");
+    return 0;
+}
+
+# a -> (b, c) -> d, then e after d.
+fn _t_layers(name): i64 {
+    var t: i64[5];
+    var ts = vec_new();
+    for (var i = 0; i < 5; i = i + 1) {
+        t[i] = _t_task(str_cstr(str_cat(str_from("layer-"), str_from_int(i))));
+        vec_push(ts, t[i]);
+    }
+    agnosai_task_with_dependency(t[1], agnosai_task_id(t[0]));
+    agnosai_task_with_dependency(t[2], agnosai_task_id(t[0]));
+    agnosai_task_with_dependency(t[3], agnosai_task_id(t[1]));
+    agnosai_task_with_dependency(t[3], agnosai_task_id(t[2]));
+    agnosai_task_with_dependency(t[4], agnosai_task_id(t[3]));
+    return _t_crew_of(name, ts, agnosai_process_dag());
+}
+
+fn test_cancel_mid_dag(): i64 {
+    test_group("a DAG cancelled mid-run starts nothing more");
+    var spec = _t_layers("lc-cancel-dag");
+    var sub: i64[1];
+    var r = _t_runner(spec, &_t_stub_chat_stop, &sub);
+    _t_stop_runner = r;
+    _t_stop_how = 1;
+    var err: i64[1];
+    store64(&err, 0);
+    var st = agnosai_crew_runner_run(r, &err);
+    _t_stop_runner = 0;
+    var evs = _t_drain(load64(&sub));
+    _tl_assert_legal(evs, agnosai_crew_id(spec), "its stream");
+    assert_eq(_t_count(evs, "task_started"), 1, "the task that was running is the only one that started");
+    assert_eq(_t_count(evs, "task_completed"), 1, "and it finished");
+    assert_eq(agnosai_crew_state_status(st), AGNOSAI_CREW_CANCELLED, "the crew is cancelled");
+    assert_eq(vec_len(agnosai_crew_state_results(st)), 1, "with the one result");
+
+    # The flag is a run's, not its runner's for good.
+    var again = agnosai_crew_runner_run(_t_runner(_t_crew("lc-again", 1, agnosai_process_sequential()), &_t_stub_chat,
+        &sub), &err);
+    assert_eq(agnosai_crew_state_status(again), AGNOSAI_CREW_COMPLETED, "another crew is not");
+    return 0;
+}
+
+# The word a cancel and the end of a run race for, by itself: the first to come has it.
+fn test_flag(): i64 {
+    test_group("a cancel flag is taken once");
+    var flag: i64[1];
+    flag[0] = AGN_CREW_FLAG_OPEN;
+    assert_eq(agnosai_crew_flag_cancel(&flag), 1, "an open one is cancelled");
+    assert_eq(flag[0], AGN_CREW_FLAG_CANCELLED, "and says so");
+    assert_eq(agnosai_crew_flag_cancel(&flag), 1, "a second cancel finds it cancelled");
+    flag[0] = AGN_CREW_FLAG_ENDED;
+    assert_eq(agnosai_crew_flag_cancel(&flag), 0, "one whose run has ended is not");
+    assert_eq(flag[0], AGN_CREW_FLAG_ENDED, "and stays as it ended");
+    return 0;
+}
+
+# A runner used twice can be cancelled in its second run, though its first has ended.
+fn test_runner_used_twice(): i64 {
+    test_group("a runner that ran can run again, and be cancelled");
+    var sub: i64[1];
+    var r = _t_runner(_t_crew("lc-twice", 3, agnosai_process_sequential()), &_t_stub_chat_stop, &sub);
+    var err: i64[1];
+    store64(&err, 0);
+    _t_stop_runner = 0;
+    assert_eq(agnosai_crew_state_status(agnosai_crew_runner_run(r, &err)), AGNOSAI_CREW_COMPLETED, "it completes");
+    agnosai_crew_runner_cancel(r);
+    assert_eq(agnosai_crew_runner_is_cancelled(r), 0, "a cancel after is nothing to cancel");
+    _t_stop_runner = r;
+    _t_stop_how = 1;
+    assert_eq(agnosai_crew_state_status(agnosai_crew_runner_run(r, &err)), AGNOSAI_CREW_CANCELLED,
+      "and one during the second run ends it");
+    _t_stop_runner = 0;
+    return 0;
+}
+
+# ── many crews, cancelled from two threads at once ─────────────────────────
+
+# One crew of the storm. KIND 0 is never cancelled, 1 holds its calls until a cancel of it has been
+# answered, and 2 is cancelled at whatever moment that happens to be.
+enum TStormOff {
+    _T_SM_SPEC = 0;
+    _T_SM_RUNNER = 8;
+    _T_SM_SUB = 16;
+    _T_SM_STATE = 24;
+    _T_SM_DONE = 32;
+    _T_SM_KIND = 40;
+    _T_SM_HELD = 48;
+    _T_SM_ASKED = 56;
+    _T_SM_TAKEN = 64;
+    _T_SM_SIZE = 72;
+}
+var _T_STORM_CREWS = 18;
+var _T_STORM_TASKS = 5;
+var _t_sm_o = 0;
+var _t_sm_recs = 0;
+
+fn _t_storm_wait(p, want): i64 {
+    var until = clock_now_ns() + 20 * AGNOSAI_NS_PER_SEC;
+    while (atomic_load(p) < want && clock_now_ns() < until) { sleep_ms(1); }
+    return atomic_load(p);
+}
+
+# Which crew's call this is comes from its client, as each crew has one.
+fn _t_chat_storm(client, request, out_response, parent_sc): i64 {
+    for (var i = 0; i < _T_STORM_CREWS; i = i + 1) {
+        var rec = vec_get(_t_sm_recs, i);
+        if (load64(load64(rec + _T_SM_RUNNER) + AGN_CR_CLIENT) == client) {
+            if (load64(rec + _T_SM_KIND) == 1) {
+                atomic_store(rec + _T_SM_HELD, 1);
+                _t_storm_wait(rec + _T_SM_ASKED, 1);
+            } else {
+                sleep_ms(1 + i % 3);
+            }
+        }
+    }
+    return _t_stub_chat(client, request, out_response, parent_sc);
+}
+
+fn _t_storm_crew(rec): i64 {
+    store64(rec + _T_SM_STATE, _t_host_run(_t_sm_o, load64(rec + _T_SM_RUNNER), load64(rec + _T_SM_SPEC)));
+    atomic_store(rec + _T_SM_DONE, 1);
+    return 0;
+}
+
+# Each of the two goes through every crew it may cancel, so each crew is asked for twice.
+fn _t_storm_canceller(who): i64 {
+    for (var i = 0; i < _T_STORM_CREWS; i = i + 1) {
+        var rec = vec_get(_t_sm_recs, i);
+        var kind = load64(rec + _T_SM_KIND);
+        if (kind != 0) {
+            if (kind == 1) { _t_storm_wait(rec + _T_SM_HELD, 1); } else { sleep_ms((i * 7 + who * 3) % 5); }
+            if (agnosai_orchestrator_cancel_crew(_t_sm_o, agnosai_crew_id(load64(rec + _T_SM_SPEC))) == 0) {
+                atomic_fetch_add(rec + _T_SM_TAKEN, 1);
+            }
+            atomic_fetch_add(rec + _T_SM_ASKED, 1);
+        }
+    }
+    return 0;
+}
+
+fn _t_storm_round(round): i64 {
+    var bus = agnosai_event_bus_new();
+    _t_sm_o = agnosai_orchestrator_with_events(agnosai_orchestrator_new(0), bus);
+    _t_sm_recs = vec_new();
+    var turns = agnosai_semaphore_available(load64(_t_sm_o + AGN_OR_CREW_SEM));
+    for (var i = 0; i < _T_STORM_CREWS; i = i + 1) {
+        var rec = alloc(_T_SM_SIZE);
+        memset(rec, 0, _T_SM_SIZE);
+        var spec = 0;
+        if ((i / 3) % 2 == 0) { spec = _t_layers("storm-dag"); }
+        else { spec = _t_crew("storm-par", _T_STORM_TASKS, agnosai_process_parallel(2)); }
+        store64(rec + _T_SM_SPEC, spec);
+        store64(rec + _T_SM_KIND, i % 3);
+        store64(rec + _T_SM_RUNNER, _t_hosted(_t_sm_o, bus, spec, &_t_chat_storm, rec + _T_SM_SUB));
+        vec_push(_t_sm_recs, rec);
+    }
+    var tids = vec_new();
+    for (var i = 0; i < _T_STORM_CREWS; i = i + 1) {
+        vec_push(tids, thread_create(&_t_storm_crew, vec_get(_t_sm_recs, i)));
+    }
+    vec_push(tids, thread_create(&_t_storm_canceller, 0));
+    vec_push(tids, thread_create(&_t_storm_canceller, 1));
+    for (var i = 0; i < vec_len(tids); i = i + 1) { thread_join(vec_get(tids, i)); }
+
+    var bad = 0;
+    var completed = 0;
+    var stopped = 0;
+    for (var i = 0; i < _T_STORM_CREWS; i = i + 1) {
+        var rec = vec_get(_t_sm_recs, i);
+        var kind = load64(rec + _T_SM_KIND);
+        var id = agnosai_crew_id(load64(rec + _T_SM_SPEC));
+        var st = load64(rec + _T_SM_STATE);
+        var status = agnosai_crew_state_status(st);
+        var taken = load64(rec + _T_SM_TAKEN);
+        var evs = _t_drain(load64(rec + _T_SM_SUB));
+        if (status == AGNOSAI_CREW_COMPLETED) { completed = completed + 1; }
+        if (status == AGNOSAI_CREW_CANCELLED) { stopped = stopped + 1; }
+
+        var why = 0;
+        # A cancel is taken once at most, and the crew is cancelled exactly when one was.
+        if (taken > 1) { why = "two cancels of one crew were both taken"; }
+        if (taken == 1 && status != AGNOSAI_CREW_CANCELLED) { why = "a cancel was taken, and it is not cancelled"; }
+        if (taken == 0 && status != AGNOSAI_CREW_COMPLETED) { why = "no cancel was taken, and it did not complete"; }
+        if (kind == 0 && taken != 0) { why = "a crew nobody cancels was cancelled"; }
+        if (kind == 1 && taken != 1) { why = "a crew held until its cancel was not cancelled"; }
+        # The stream, the state, the registry and the trail all say the same.
+        if (_tl_violations(evs, id) != 0) { why = str_cstr(_tl_why); }
+        elif (str_eq(_tl_data_str(vec_get(evs, vec_len(evs) - 1), "status"),
+            agnosai_crew_status_to_wire(status)) == 0) {
+            why = "its last event says another ending";
+        }
+        if (agnosai_crew_state_status(agnosai_orchestrator_crew(_t_sm_o,
+              id)) != status) { why = "the registry differs"; }
+        if (_t_audited(_t_sm_o, "crew_cancelled", id, 0) != taken) { why = "the trail has another count of cancels"; }
+        if (_t_audited(_t_sm_o, "crew_finished", id, 0) != 1) { why = "the trail does not end the crew once"; }
+        var ran = vec_len(agnosai_crew_state_results(st));
+        if (status == AGNOSAI_CREW_COMPLETED && ran != _T_STORM_TASKS) { why = "a completed crew lacks a result"; }
+        if (kind == 1 && ran > 2) { why = "a crew went on starting tasks after its cancel"; }
+        if (why != 0) {
+            bad = bad + 1;
+            println(why);
+        }
+    }
+    assert_eq(bad, 0, "every crew ended one way, and everything that speaks of it says the same");
+    assert(completed >= _T_STORM_CREWS / 3, "those nobody cancelled completed");
+    assert(stopped >= _T_STORM_CREWS / 3, "and those held for their cancel did not");
+    assert_eq(map_size(load64(_t_sm_o + AGN_OR_CANCEL)), 0, "no crew still holds a flag");
+    assert_eq(agnosai_semaphore_available(load64(_t_sm_o + AGN_OR_CREW_SEM)), turns, "and every turn came back");
+    return 0;
+}
+
+fn test_cancel_storm(): i64 {
+    test_group("crews cancelled from two threads while they run");
+    for (var r = 0; r < 4; r = r + 1) { _t_storm_round(r); }
+    return 0;
+}
+
+# ── what every mode owes, and only one was asserted to (2.7.2) ─────────────
+
+fn _t_chat_20ms(client, request, out_response, parent_sc): i64 {
+    sleep_ms(20);
+    return _t_stub_chat(client, request, out_response, parent_sc);
+}
+
+# `spec`'s profile times each of its `n` tasks, by its id, at no less than its call took.
+fn _t_timed(spec, n, name): i64 {
+    var sub: i64[1];
+    var err: i64[1];
+    store64(&err, 0);
+    var st = agnosai_crew_runner_run(_t_runner(spec, &_t_chat_20ms, &sub), &err);
+    var ms = agnosai_crew_profile_task_ms(agnosai_crew_state_profile(st));
+    assert_eq(map_size(ms), n, name);
+    var ok = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        if (map_get(ms, agnosai_task_id(vec_get(agnosai_crew_tasks(spec), i))) >= 20) { ok = ok + 1; }
+    }
+    return assert_eq(ok, n, "each by its id, at no less than its call took");
+}
+
+fn test_profile_in_each_mode(): i64 {
+    test_group("a crew's profile times every task, in every mode");
+    _t_timed(_t_crew("lc-ms-seq", 2, agnosai_process_sequential()), 2, "a sequential crew's");
+    _t_timed(_t_crew("lc-ms-par", 4, agnosai_process_parallel(2)), 4, "a parallel crew's");
+    _t_timed(_t_layers("lc-ms-dag"), 5, "a DAG's");
+    return 0;
+}
+
+fn test_crew_of_one(): i64 {
+    test_group("a crew of one task, in every mode");
+    var p: i64[3];
+    p[0] = agnosai_process_sequential();
+    p[1] = agnosai_process_parallel(4);
+    p[2] = agnosai_process_dag();
+    for (var i = 0; i < 3; i = i + 1) {
+        var evs = _t_run_checked(_t_crew("lc-one", 1, p[i]), &_t_stub_chat, "its stream");
+        assert_eq(_t_count(evs, "task_started"), 1, "which starts its task once");
+        assert_eq(_t_count(evs, "task_completed"), 1, "and ends it once");
+        assert(str_eq_cstr(_tl_data_str(vec_get(evs, vec_len(evs) - 1), "status"), "completed") == 1, "completed");
+    }
+    return 0;
+}
+
+# A sequential crew's tasks are audited: `info` for one that completed, `error` for one that did not.
+fn test_task_audit_level(): i64 {
+    test_group("a task's audit entry says how it ended");
+    var bus = agnosai_event_bus_new();
+    var o = agnosai_orchestrator_with_events(agnosai_orchestrator_new(0), bus);
+    var ts = vec_new();
+    vec_push(ts, _t_task("works"));
+    vec_push(ts, _t_task("FAILME"));
+    var spec = _t_crew_of("lc-levels", ts, agnosai_process_sequential());
+    var sub: i64[1];
+    _t_host_run(o, _t_hosted(o, bus, spec, &_t_stub_chat_failme, &sub), spec);
+    var trail = agnosai_audit_chain_recent(agnosai_orchestrator_audit(o), 100);
+    var seen = 0;
+    for (var i = 0; i < vec_len(trail); i = i + 1) {
+        var e = vec_get(trail, i);
+        if (str_eq_cstr(agnosai_audit_entry_event(e), "task_completed") == 1) {
+            var failed = str_eq_cstr(agnosai_audit_entry_message(e), "FAILME");
+            var md = agnosai_audit_entry_metadata(e);
+            var level = "info";
+            var status = "completed";
+            if (failed == 1) {
+                level = "error";
+                status = "failed";
+            }
+            assert(str_eq_cstr(agnosai_audit_entry_level(e), level) == 1, "its level is how the task ended");
+            assert(str_eq_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(md, "status")), status) == 1,
+              "as its status is");
+            assert(str_eq(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(md, "task_id")),
+                agnosai_task_id(vec_get(ts, failed))) == 1, "for that task");
+            seen = seen + 1 + failed * 10;
+        }
+    }
+    assert_eq(seen, 12, "one entry for each, the one that completed and the one that failed");
+
+    # The other modes audit the crew and not its tasks, as the Rust line did.
+    var dag = _t_layers("lc-levels-dag");
+    _t_host_run(o, _t_hosted(o, bus, dag, &_t_stub_chat, &sub), dag);
+    assert_eq(_t_audited(o, "task_completed", agnosai_crew_id(dag), 0), 0, "a DAG's tasks have no entry");
+    assert_eq(_t_audited(o, "crew_finished", agnosai_crew_id(dag), 0), 1, "and its crew has one");
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     sakshi_set_level(SK_FATAL);
@@ -1396,6 +1856,16 @@ fn main(): i64 {
     test_budget_ending();
     test_snapshot();
     test_move_takes_the_lock();
+    test_cancel_after_the_last_word();
+    test_cancel_after_the_deadline();
+    test_cancel_is_audited();
+    test_cancel_mid_dag();
+    test_flag();
+    test_runner_used_twice();
+    test_cancel_storm();
+    test_profile_in_each_mode();
+    test_crew_of_one();
+    test_task_audit_level();
     return assert_summary();
 }
 

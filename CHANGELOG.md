@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.2] — 2026-12-19
+
+Tests and benchmarks for what nothing covered, and the bug they found.
+
+### Fixed
+
+- **A cancel could be answered and then undone.** A finished state does not change, and between two points it did:
+  - **After a crew's last event and before its state was stored**, which an audit record and, with `AGNOSAI_STATE_DIR` set, a
+    sync to disk come between. The cancel was answered 200 and audited as `crew_cancelled`, and the crew then read
+    `completed`. It is refused now, 409, as any cancel of a finished crew is.
+  - **After a parallel or DAG crew saw its deadline, while it waited for calls in flight.** The cancel was answered 200, and
+    the crew then read `failed` for `timeout`. It reads `cancelled` now.
+
+  A run and a cancel settle which came first on one word (`agnosai_crew_flag_cancel`), by compare-and-swap. See the 2.7.2
+  notes in [ADR 032](docs/adr/032-the-crew-lifecycle-is-one-state-machine.md) and
+  [ADR 022](docs/adr/022-crew-events-and-status-say-what-happened.md).
+
+### Changed
+
+- **`agnosai_crew_runner_is_cancelled`** answers 0 for a run that ended without being cancelled, whatever is asked of it
+  after. A consumer that raises the flag from `agnosai_crew_runner_cancel_flag` itself should call
+  `agnosai_crew_flag_cancel`, which says whether the cancel was taken. Storing 1 still stops a run.
+
+### Added
+
+- **Tests**, each for behaviour nothing asserted:
+  - orchestrator: 18 crews at a time cancelled from two threads, in which the answer, the events, the state, the registry
+    and the audit trail must agree; a DAG cancelled mid-run; the cancel's audit entry and each task's level; `task_ms` in
+    every mode; a crew and a DAG of one task; 200 KB over IPC, there and back.
+  - core: `"cpu"` on the wire, and several devices of one type among others.
+  - sandbox: a guest that runs out of fuel reads -2, a guest that reads an empty stdin ends, and the Python bridge's
+    `"error": null`.
+  - tools: the type of every parameter of the AGNOS tools, and the echo tool's.
+  - server: the name of every kind of finding the output filter makes, a body's `Content-Type` against a bad token, and the
+    arena forms of the rate limiter.
+- **Seven benchmarks.** `process_execute_argv_echo`, `process_execute_argv_cat_stdin`, `process_execute_shell_echo` and
+  `wasm_execute_hello`, at the end of `benches/sandbox.bcyr`; `audit_recent_10_of_1000`, `_100_` and `_1000_`, at the end of
+  `benches/orch.bcyr`.
+
+### Performance
+
+The cancel fix costs a crew nothing that can be measured. Against 2.7.1, interleaved, eight rounds at a load of about 4, nine
+crew rows read −5.5% to +0.8%: `run_crew_1_task_sequential` 75.6 → 73.8 µs, `run_crew_10_tasks_parallel_4` 677 → 673 µs.
+
+The new rows, from `bench-history.csv`. A sandboxed call is confined, with no network, as it comes:
+`process_execute_argv_echo` 1.18 ms, `process_execute_argv_cat_stdin` 1.21 ms, `process_execute_shell_echo` 1.93 ms,
+`wasm_execute_hello` 6.50 ms. Reading the trail is linear, about 0.57 µs an entry: `audit_recent_10_of_1000` 5.66 µs,
+`_100_` 56.5 µs, `_1000_` 572 µs.
+
 ## [2.7.1] — 2026-12-19
 
 `rust-old/` is gone. 2.7.0 ported the last of it, and the user's call was that it goes then. **The binary is the 2.7.0 one but

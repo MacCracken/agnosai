@@ -441,6 +441,21 @@ fn main(): i64 {
       "the two spans are comma-separated");
     assert_eq(str_contains_cstr(batch, "]}]}]}"), 1, "and the envelope closes");
 
+    # The exporter builds all of it in an arena of its own (2.7.2): the same bytes, and none of them
+    # on the global heap.
+    var wire_ar = arena_allocator(65536);
+    var wire_before = alloc_used();
+    var batch_a = agnosai_otlp_build_batch_a(wire_ar, str_from_a(wire_ar, "agnosai"), frags, 2);
+    var ids_a = str_builder_new_a(wire_ar);
+    agnosai_otlp_add_trace_id_a(wire_ar, ids_a, 1, 0xABCDEF0123456789);
+    str_builder_add_cstr_a(wire_ar, ids_a, "-");
+    agnosai_otlp_add_span_id_a(wire_ar, ids_a, 0xFF);
+    var ids_s = str_builder_build_a(wire_ar, ids_a);
+    assert_eq(alloc_used() - wire_before, 0, "a batch and its ids, built in an arena, keep nothing outside it");
+    assert(str_eq(batch_a, batch) == 1, "the batch is the same");
+    assert(str_eq_cstr(ids_s, "0000000000000001abcdef0123456789-00000000000000ff") == 1,
+      "and an id is as long as it has to be, whatever it is");
+
     # A single-span batch has no separator, and an empty one is still a valid
     # document rather than a truncated one.
     var one = agnosai_otlp_build_batch(str_from("agnosai"), frags, 1);

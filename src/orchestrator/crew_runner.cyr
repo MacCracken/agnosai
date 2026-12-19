@@ -1872,17 +1872,44 @@ fn _agnosai_crew_deadline_passed(r): i64 {
     return 0;
 }
 
+# What a runner's cancel flag holds. Whatever waits or works under it stops on anything but OPEN.
+enum AgnosaiCrewFlag {
+    AGN_CREW_FLAG_OPEN = 0;
+    AGN_CREW_FLAG_CANCELLED = 1;
+    AGN_CREW_FLAG_ENDED = 2;
+}
+
+# Raise the cancel flag `flag` of a crew. 1 when the crew is cancelled, by this call or one before it;
+# 0 when its run had already settled how it ended.
+#
+# ⚠ **A cancel and the end of a run race for one word (2.7.2)**, so exactly one of them wins. Through
+# 2.7.1 the run read the flag, said `crew_completed`, and the orchestrator stored that some time
+# after, past an audit record and, with a crew log, a sync to disk. A cancel in between was
+# accepted, audited and stored, and then overwritten: its caller was told the crew was cancelled, and
+# every reader after that it had completed.
+fn agnosai_crew_flag_cancel(flag): i64 {
+    if (atomic_cas(flag, AGN_CREW_FLAG_OPEN, AGN_CREW_FLAG_CANCELLED) == 1) { return 1; }
+    if (atomic_load(flag) == AGN_CREW_FLAG_CANCELLED) { return 1; }
+    return 0;
+}
+
 # Request cancellation. The runner stops scheduling new work; tasks already
-# running finish.
+# running finish. Nothing happens to a run that has ended.
 fn agnosai_crew_runner_cancel(r): i64 {
-    store64(load64(r + AGN_CR_CANCELLED), 1);
+    agnosai_crew_flag_cancel(load64(r + AGN_CR_CANCELLED));
     return 0;
 }
 
 # Whether cancellation has been requested.
 fn agnosai_crew_runner_is_cancelled(r): i64 {
-    if (load64(load64(r + AGN_CR_CANCELLED)) != 0) { return 1; }
+    if (atomic_load(load64(r + AGN_CR_CANCELLED)) == AGN_CREW_FLAG_CANCELLED) { return 1; }
     return 0;
+}
+
+# The run is over: from here no cancel is taken. Whether one was first.
+fn _agnosai_crew_settle(r): i64 {
+    atomic_cas(load64(r + AGN_CR_CANCELLED), AGN_CREW_FLAG_OPEN, AGN_CREW_FLAG_ENDED);
+    return agnosai_crew_runner_is_cancelled(r);
 }
 
 # Emit a crew event, when a sender is attached.
@@ -3139,6 +3166,8 @@ fn agnosai_crew_runner_run(r, out_err): i64 {
     # the life of the process on a malformed spec. Event stream and gauge are
     # different contracts; only the event one is suppressed.
     agnosai_metrics_record_crew_started(agnosai_metrics_global());
+    # A runner that ran before is open to a cancel again. One raised before it starts stands.
+    atomic_cas(load64(r + AGN_CR_CANCELLED), AGN_CREW_FLAG_ENDED, AGN_CREW_FLAG_OPEN);
 
     var kind = agnosai_process_kind(agnosai_crew_process(spec));
     var results = 0;
@@ -3162,7 +3191,7 @@ fn agnosai_crew_runner_run(r, out_err): i64 {
             # first stands, as it does in the registry.
             var end_status = AGNOSAI_CREW_FAILED;
             var end_reason = why;
-            if (agnosai_crew_runner_is_cancelled(r) == 1) {
+            if (_agnosai_crew_settle(r) == 1) {
                 end_status = AGNOSAI_CREW_CANCELLED;
                 end_reason = AGNOSAI_CREW_REASON_CANCELLED;
             }
@@ -3177,7 +3206,7 @@ fn agnosai_crew_runner_run(r, out_err): i64 {
 
     var wall_ms = _agnosai_crew_elapsed_ms(start_ns);
 
-    # A timeout beats everything, then a cancel; otherwise every task must have
+    # A cancel that was taken stands, then a timeout; otherwise every task must have
     # completed.
     #
     # ⚠ **A timeout is reported HERE, by the runner (ADR 022).** It used to be
@@ -3186,20 +3215,21 @@ fn agnosai_crew_runner_run(r, out_err): i64 {
     # `crew_completed`, and only afterwards did the orchestrator store FAILED.
     # A watcher read "completed" for a crew the registry called failed. The
     # timeout state is now built here, so the event and the stored state agree by
-    # construction. Timeout outranks cancel, as the orchestrator's substitution
-    # always has (`_agnosai_orch_finish_err`).
+    # construction.
     #
-    # The two can coincide only if a cancel lands between the loop head that saw
-    # the deadline and this read. Both are read at the same loop heads with the
-    # cancel checked first, so no suite can produce it deterministically; the
-    # precedence is stated rather than tested.
+    # ⚠ **A cancel outranks a timeout (2.7.2).** The two meet when a cancel lands after a
+    # loop head saw the deadline, which for a crew with calls in flight is as long as they
+    # take. That cancel was answered, audited and stored as CANCELLED. Through 2.7.1 the
+    # timeout then replaced it, and a finished state does not change.
+    var cancelled = _agnosai_crew_settle(r);
     var timed_out = agnosai_crew_runner_timed_out(r);
+    if (cancelled == 1) { timed_out = 0; }
     var status = AGNOSAI_CREW_COMPLETED;
     var reason = 0;
     if (timed_out == 1) {
         status = AGNOSAI_CREW_FAILED;
         reason = AGNOSAI_CREW_REASON_TIMEOUT;
-    } elif (agnosai_crew_runner_is_cancelled(r) == 1) {
+    } elif (cancelled == 1) {
         status = AGNOSAI_CREW_CANCELLED;
         reason = AGNOSAI_CREW_REASON_CANCELLED;
     } else {

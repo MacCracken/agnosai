@@ -249,11 +249,35 @@ fn assert_silent_ok(cond): i64 {
     return 0;
 }
 
+# The three the server calls, each with its request's arena (2.7.2). A refused request keeps as little
+# as one that is let through, as whoever sends it sets how many there are.
+fn _t_in_a_requests_arena(): i64 {
+    var s = agnosai_rate_limit_new(1, 2);
+    var ar = arena_allocator(65536);
+    agnosai_rate_limit_check_request(s, str_from("203.0.113.7"));
+    var ok = 0;
+    var refused = 0;
+    var xff = str_from(" 203.0.113.7 , 10.0.0.1");
+    var before = alloc_used();
+    for (var i = 0; i < 50; i = i + 1) {
+        var key = agnosai_rate_limit_client_key_a(ar, xff, 1, 0, 0);
+        if (str_eq_cstr(key, "203.0.113.7") == 0) { ok = 0 - 1000; }
+        if (agnosai_rate_limit_check_request_a(ar, s, key) == HTTP_OK) { ok = ok + 1; } else { refused = refused + 1; }
+        if (agnosai_rate_limit_check_a(ar, s, key) == 1) { ok = ok + 1; }
+        reset_via(ar);
+    }
+    assert_eq(alloc_used() - before, 0, "fifty requests keep nothing on the global heap");
+    assert(ok >= 1, "the one left of its burst is let through");
+    assert(refused >= 45, "and nearly all the rest are refused, with 429");
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     sakshi_set_level(SK_FATAL);
 
     _t_allows_within_burst();
+    _t_in_a_requests_arena();
     _t_separate_keys();
     _t_stats();
     _t_evict_stale();

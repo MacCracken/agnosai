@@ -990,6 +990,34 @@ fn _b_audit_verify(): i64 {
     return 0;
 }
 
+# The last `want` of a chain of 1,000, copied out under its lock (2.7.2): what a reader of the trail costs
+# whoever is recording to it. In an arena reset each time, as 1,000 copies a call would fill the heap.
+fn _b_audit_recent(name, chain, want, n): i64 {
+    var a = arena_allocator_growable(1048576);
+    var b = bench_new(name);
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) {
+            if (vec_len(agnosai_audit_chain_recent_a(a, chain, want)) != want) { syscall(60, 1); }
+            reset_via(a);
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
+fn _b_audit_recents(): i64 {
+    var chain = agnosai_audit_chain_with_key(alloc(AGNOSAI_AUDIT_KEY_BYTES), 1000);
+    for (var f = 0; f < 1000; f = f + 1) {
+        agnosai_audit_record(chain, str_from("task_completed"), str_from("info"), str_from("done"), 0, 0, 0);
+    }
+    _b_audit_recent("audit_recent_10_of_1000", chain, 10, 50000);
+    _b_audit_recent("audit_recent_100_of_1000", chain, 100, 5000);
+    _b_audit_recent("audit_recent_1000_of_1000", chain, 1000, 500);
+    return 0;
+}
+
 # The output filter's scan: a leakage window walk plus ten substring searches
 # plus three PII detectors. Every LLM response pays it on the way back.
 fn _b_output_scan(): i64 {
@@ -2738,6 +2766,7 @@ fn main(): i64 {
     _b_tls_permit("tls_permit_take_give_http", "http://127.0.0.1:8088/v1/chat/completions");
     _b_budget_chain();
     _b_personality();
+    _b_audit_recents();
     return 0;
 }
 

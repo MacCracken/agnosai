@@ -868,6 +868,14 @@ fn main(): i64 {
           "STDOUT IS CAPTURED — an empty result here means the guest's output is dropped");
         assert(str_eq(got, payload) == 1,
           "and it is exactly what was written to STDIN — proving config_stdin reaches the guest");
+        # A guest that reads an empty stdin gets its end at once (2.7.2), where one left open would hold
+        # it until its deadline.
+        var hush_t0 = clock_now_ns();
+        var hush = agnosai_wasm_execute(es, em, str_from(""), &err);
+        assert_neq(hush, 0, "a guest that reads nothing from an empty stdin comes back");
+        assert_eq(agnosai_wasm_result_exit_code(hush), 0, "exiting 0");
+        assert_eq(str_len(agnosai_wasm_result_stdout(hush)), 0, "with nothing to echo");
+        assert(clock_now_ns() - hush_t0 < 20 * AGNOSAI_NS_PER_SEC, "well inside its 30 s");
         sys_unlink(str_data(ep));
         agnosai_wasm_module_free(em);
 
@@ -887,8 +895,20 @@ fn main(): i64 {
         assert_neq(fum, 0, "it loads");
         var fr = agnosai_wasm_execute(starved, fum, str_from("{}"), &err);
         assert_neq(fr, 0, "and execute returns a result");
-        assert_neq(agnosai_wasm_result_exit_code(fr), 0,
-          "and the guest was STARVED — a 0 here means the fuel never reached wasmtime");
+        assert_eq(agnosai_wasm_result_exit_code(fr), AGNOSAI_WASM_EXIT_FUEL,
+          "and the guest was STARVED, which reads as -2 — a 0 here means the fuel never reached wasmtime");
+        # A guest that gets going and runs out (2.7.2): the budget above is spent before its first
+        # instruction. This one loops for good, so only the fuel can end it inside ten seconds.
+        var spender = agnosai_wasm_sandbox_with_limits(67108864, 10000);
+        agnosai_wasm_sandbox_set_fuel(spender, 100000);
+        var loop_m = _t_spin(spender, &err);
+        assert_neq(loop_m, 0, "a guest that never ends loads");
+        var loop_t0 = clock_now_ns();
+        var loop_r = agnosai_wasm_execute(spender, loop_m, str_from(""), &err);
+        assert_neq(loop_r, 0, "and comes back");
+        assert_eq(agnosai_wasm_result_exit_code(loop_r), AGNOSAI_WASM_EXIT_FUEL, "out of fuel");
+        assert(clock_now_ns() - loop_t0 < 9 * AGNOSAI_NS_PER_SEC, "and not at its deadline");
+        agnosai_wasm_module_free(loop_m);
         sys_unlink(str_data(fp));
         agnosai_wasm_module_free(fum);
 

@@ -6,7 +6,7 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.7.1 (2026-12-19).** Nothing of the Rust line is left to port, and `rust-old/` is gone.
+**Status as of 2.7.2 (2026-12-19).** Nothing of the Rust line is left to port, and `rust-old/` is gone.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
 given a number: it is listed under [*Waiting on another project*](#waiting-on-another-project), with its filed issue,
@@ -49,7 +49,6 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 | Release | What it does |
 |---|---|
-| **2.7.2** | Tests and benchmarks for what nothing covers yet |
 | **2.7.3** | Benchmark levels that measure the code, not the heap |
 | **2.7.4** | Housekeeping |
 | **2.8.0** | A task in a crew request says what it needs of an agent |
@@ -136,16 +135,9 @@ temperature, and is scored for a task that asks for a trait. agnostic refuses `p
 2.7.1 deleted `rust-old/`, as nothing of it was left to port. Every tag through 2.7.0 carries it, and the comments that
 cite a path in it stay: `git show 2.7.0:rust-old/src/<path>`.
 
-#### 2.7.2 — tests and benchmarks for what nothing covers yet
-
-**Behaviours no suite asserts yet.** Orchestrator: a diamond DAG's ready set and a run of one (its sort is pinned),
-parallel and DAG `task_ms`, the cancel audit entry, per-task audit level, a 64 KiB+ IPC echo through send and receive,
-and **concurrent cancel**: mid-execution interruption and parallel/DAG cancel stress, which the Rust tree never tested
-either. Core: `Cpu` → `"cpu"`, multi-device filtering. Sandbox: real fuel exhaustion (-2), empty stdin to a guest that
-reads, the Python bridge's `"error": null`. Tools: AGNOS schema parameter types, the echo tool's parameter type. Server:
-the output filter's pattern text past AWS and `custom`.
-
-**Seven benchmarks.** The sandbox execute path (process argv, stdin, shell; WASM hello) and `audit_recent(10/100/1000)`.
+2.7.2 wrote the tests and the seven benchmarks this listed, and fixed what they found: a cancel could be answered, audited and
+then overwritten by how the crew's run had ended (ADR 032's note). Every public function is now run by a test and named by
+one.
 
 #### 2.7.3 — benchmark levels that measure the code, not the heap
 

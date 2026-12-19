@@ -914,11 +914,34 @@ fn _t_selectors_are_exact(): i64 {
     return 0;
 }
 
+# What a request's `Content-Type` decides, and when (2.7.2).
+fn _t_content_type(): i64 {
+    var none = str_from("");
+    var s = _t_open();
+    var crews = str_from("/api/v1/crews");
+
+    var agent = "{\"agent_key\":\"a\",\"name\":\"A\",\"role\":\"r\",\"goal\":\"g\"}";
+    var body = str_cat(str_cat(str_from("{\"name\":\"c\",\"agents\":["), str_from(agent)),
+      str_from("],\"tasks\":[{\"description\":\"d\"}]}"));
+    assert_eq(agnosai_route_status(agnosai_route_dispatch_ct_a(0, s, AGNOSAI_METHOD_POST, crews, none, 0, body, 0)),
+      AGNOSAI_HTTP_UNSUPPORTED_MEDIA_TYPE, "a crew that does not come as JSON is 415");
+    assert_eq(agnosai_route_status(agnosai_route_dispatch_ct_a(0, s, AGNOSAI_METHOD_POST, crews, none, 0, body, 1)),
+      HTTP_OK, "and the same crew as JSON runs");
+    assert_eq(agnosai_route_status(agnosai_route_dispatch_ct_a(0, s, AGNOSAI_METHOD_GET, str_from("/api/v1/tools"),
+          none, 0, none, 0)), HTTP_OK, "a route that reads no body does not ask");
+    var locked = _t_state_auth(agnosai_auth_config_with_secret(str_from("s3cret")));
+    assert_eq(agnosai_route_status(agnosai_route_dispatch_ct_a(0, locked, AGNOSAI_METHOD_POST, crews, none, 0, body,
+          0)),
+      HTTP_UNAUTHORIZED, "and who is asking comes first: 401, not 415");
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     sakshi_set_level(SK_FATAL);
 
     _t_table();
+    _t_content_type();
     _t_probes_are_public();
     _t_everything_else_is_protected();
     _t_auth_gate_runs();

@@ -68,6 +68,27 @@ fn _t_present(path): i64 {
     return 0;
 }
 
+# `n` bytes in which every run of 251 differs from the next, so a lost or repeated piece shows.
+fn _t_patterned(n): i64 {
+    var b = alloc(n + 1);
+    for (var i = 0; i < n; i = i + 1) { store8(b + i, 97 + (i % 251 + i / 251) % 26); }
+    store8(b + n, 0);
+    return str_new(b, n);
+}
+
+# Accepts one client on `srv` and sends each message back, until it leaves.
+fn _t_echo_server(srv): i64 {
+    var c = agnosai_ipc_accept(srv);
+    if (c == AGNOSAI_IPC_ERR) { return 0; }
+    var m = agnosai_ipc_recv(c);
+    while (m != AGNOSAI_IPC_ERR && m != AGNOSAI_IPC_EOF) {
+        agnosai_ipc_send(c, m);
+        m = agnosai_ipc_recv(c);
+    }
+    sys_close(c);
+    return 0;
+}
+
 # Connects to _T_SOCK and sends one frame, from its own thread.
 fn _t_client(unused): i64 {
     var fd = agnosai_ipc_connect(str_from(_T_SOCK));
@@ -254,6 +275,28 @@ fn main() {
     thread_join(ctid);
     sys_close(conn);
     sys_close(srv);
+    sys_unlink(str_cstr(str_from(_T_SOCK)));
+
+    # --- a message over 64 KiB, there and back through send and recv (2.7.2) ---
+    # The frame verbs are shown one way above. This is what a caller does: a JSON value larger than
+    # any socket buffer, sent, received, sent back and received, over a bound socket.
+    var esrv = agnosai_ipc_bind(str_from(_T_SOCK));
+    assert(esrv != AGNOSAI_IPC_ERR, "an echo server binds");
+    var etid = thread_create(&_t_echo_server, esrv);
+    var ec = agnosai_ipc_connect(str_from(_T_SOCK));
+    assert(ec != AGNOSAI_IPC_ERR, "and a client connects");
+    var big = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(big, str_from("data"), bayan_json_v_str_new(_t_patterned(200000)));
+    bayan_json_v_obj_set(big, str_from("n"), bayan_json_v_int_new(200000));
+    for (var round = 0; round < 3; round = round + 1) {
+        assert_eq(agnosai_ipc_send(ec, big), 0, "200 KB is sent");
+        var back = agnosai_ipc_recv(ec);
+        assert(back != AGNOSAI_IPC_ERR && back != AGNOSAI_IPC_EOF, "and comes back");
+        assert(str_eq(bayan_json_v_build(back), bayan_json_v_build(big)) == 1, "byte for byte");
+    }
+    sys_close(ec);
+    thread_join(etid);
+    sys_close(esrv);
     sys_unlink(str_cstr(str_from(_T_SOCK)));
 
     # rebinding after the unlink works, which is the stale-socket path

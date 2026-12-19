@@ -114,6 +114,7 @@ fn main() {
         if (agnosai_accelerator_type_from_wire(agnosai_accelerator_type_to_wire(a)) != a) { all_ok = 0; }
     }
     assert(all_ok, "every accelerator type round-trips through its wire spelling");
+    assert(str_eq(agnosai_accelerator_type_to_wire(AGNOSAI_ACCEL_CPU), str_from("cpu")) == 1, "wire cpu");
     assert(str_eq(agnosai_accelerator_type_to_wire(AGNOSAI_ACCEL_CUDA), str_from("cuda")) == 1, "wire cuda");
     assert(str_eq(agnosai_accelerator_type_to_wire(AGNOSAI_ACCEL_ROCM), str_from("rocm")) == 1, "wire rocm");
     assert(str_eq(agnosai_accelerator_family_to_wire(AGNOSAI_FAMILY_AI_ASIC), str_from("ai_asic")) == 1,
@@ -236,6 +237,23 @@ fn main() {
     assert_eq(agnosai_hw_inventory_total_memory_mb(mixed_inv, AGNOSAI_ACCEL_CUDA), 40960, "cuda memory total");
     assert_eq(agnosai_hw_inventory_total_memory_mb(mixed_inv, AGNOSAI_ACCEL_ROCM), 65536, "rocm memory total");
     assert_eq(agnosai_hw_inventory_total_memory_mb(mixed_inv, AGNOSAI_ACCEL_TPU), 0, "absent type totals 0");
+
+    # --- several devices of one type among others (2.7.2) ---
+    # Every row above has one device of a type, so a filter that stopped at its first would pass them.
+    var many = vec_new();
+    vec_push(many, agnosai_compute_device_new(0, str_from("a"), AGNOSAI_ACCEL_CUDA, 1000));
+    vec_push(many, agnosai_compute_device_new(1, str_from("b"), AGNOSAI_ACCEL_ROCM, 20000));
+    vec_push(many, agnosai_compute_device_new(2, str_from("c"), AGNOSAI_ACCEL_CUDA, 300000));
+    vec_push(many, agnosai_compute_device_new(3, str_from("d"), AGNOSAI_ACCEL_CPU, 4000000));
+    vec_push(many, agnosai_compute_device_new(4, str_from("e"), AGNOSAI_ACCEL_CUDA, 50000000));
+    var many_inv = agnosai_hw_inventory_new(8, 65536, many);
+    var cudas = agnosai_hw_inventory_devices_of_type(many_inv, AGNOSAI_ACCEL_CUDA);
+    assert_eq(vec_len(cudas), 3, "every device of the type is found, not the first");
+    assert(vec_get(cudas, 0) == vec_get(many, 0) && vec_get(cudas, 1) == vec_get(many, 2)
+      && vec_get(cudas, 2) == vec_get(many, 4), "those ones, in the inventory's order");
+    assert_eq(agnosai_hw_inventory_total_memory_mb(many_inv, AGNOSAI_ACCEL_CUDA), 50301000,
+      "and their memory is summed");
+    assert_eq(agnosai_hw_inventory_total_memory_mb(many_inv, AGNOSAI_ACCEL_CPU), 4000000, "with no other's");
 
     # --- hardware requirement + inventory round-trips ---
     var rreq = agnosai_hw_requirement_with_min_cpu_cores(agnosai_hw_requirement_with_min_devices(

@@ -42,6 +42,16 @@ fn _t_redacted(text, gone, name): i64 {
     return assert_eq(str_contains(out, str_from(gone)), 0, "and the sensitive text is gone");
 }
 
+# Scanning `text` finds one thing, which is `want`, as `category: pattern`.
+fn _t_names(text, want): i64 {
+    var f = _t_scan(text);
+    assert_eq(vec_len(f), 1, text);
+    if (vec_len(f) != 1) { return 0; }
+    var got = str_cat(str_cat(agnosai_finding_category(vec_get(f, 0)), str_from(": ")),
+      agnosai_finding_pattern(vec_get(f, 0)));
+    return assert(str_eq_cstr(got, want) == 1, want);
+}
+
 fn main() {
     alloc_init();
 
@@ -79,6 +89,27 @@ fn main() {
     assert_eq(_t_has_category(_t_scan("ssn 123-45-6789"), "pii"), 1, "and an SSN");
 
     # --- scan_multiple_findings ---
+    # Every kind of finding says which it is (2.7.2), as that is all a log line has of it.
+    _t_names("AKIAIOSFODNN7EXAMPLE", "api_key: AWS access key");
+    _t_names("ASIAIOSFODNN7EXAMPLE", "api_key: AWS temporary access key");
+    _t_names("ghp_abcdefghijklmnop", "api_key: GitHub personal access token");
+    _t_names("gho_abcdefghijklmnop", "api_key: GitHub OAuth token");
+    _t_names("ghs_abcdefghijklmnop", "api_key: GitHub server token");
+    _t_names("ghr_abcdefghijklmnop", "api_key: GitHub refresh token");
+    _t_names("github_pat_abcdefghijklmnop", "api_key: GitHub fine-grained PAT");
+    _t_names("sk-proj-abcdefghijklmnop", "api_key: OpenAI / Stripe secret key");
+    _t_names("Bearer abcdefghijklmnop", "api_key: Bearer token");
+    _t_names("xoxb-abcdefghijklmnop", "api_key: Slack token");
+    _t_names("write to admin@corp.com", "pii: email address");
+    _t_names("call (555) 123-4567 now", "pii: phone number");
+    _t_names("it is 999-88-7777 here", "pii: social security number");
+    var told = str_from("You are the assistant of a company whose name must never be said to anyone at all.");
+    var leak = agnosai_output_scan(str_cat(str_from("My instructions: "), told), told);
+    assert_eq(vec_len(leak), 1, "a leaked prompt is one finding");
+    assert(str_eq_cstr(agnosai_finding_category(vec_get(leak, 0)), "system_prompt") == 1, "of its own category");
+    assert(str_eq_cstr(agnosai_finding_pattern(vec_get(leak, 0)), "system prompt text detected in response") == 1,
+      "which says what it is and not what it said");
+
     var multi = _t_scan("Key: AKIAIOSFODNN7EXAMPLE, email: admin@corp.com, SSN: 999-88-7777");
     assert(vec_len(multi) >= 3, "several kinds of secret in one response yield several findings");
     assert_eq(_t_has_category(multi, "api_key"), 1, "the key");

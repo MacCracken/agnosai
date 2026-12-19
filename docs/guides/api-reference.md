@@ -380,7 +380,9 @@ its `profile` once it has finished.
 `awaiting_approval` while any of its tasks waits on a reviewer (2.4.0, [ADR 032](../adr/032-the-crew-lifecycle-is-one-state-machine.md)).
 A crew is `pending` from the moment it is registered, `running` once it is handed to its runner, and holds its terminal
 status when it finishes. A cancel marks it `cancelled` at once and stands even if it lands before the crew starts; a
-cancel of a crew that has already finished answers **409** and changes nothing (2.1.6). A timed-out crew is `failed`
+cancel of a crew that has already finished answers **409** and changes nothing (2.1.6), which since 2.7.2 includes one whose
+last event is out and whose state is not stored yet. A cancel that was answered 200 is how the crew ends, even if it ran out
+of time meanwhile (2.7.2). A timed-out crew is `failed`
 with no results and no profile. A `dag` crew whose failed task stranded the tasks that depend on it ends `failed` with
 the results it has (2.1.6). ([ADR 022](../adr/022-crew-events-and-status-say-what-happened.md))
 
