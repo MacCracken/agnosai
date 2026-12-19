@@ -9,11 +9,11 @@
 
 **AgnosAI** (AGNOS + AI) — Provider-agnostic AI orchestration — crews, tasks, tools, agent delegation
 
-- **Type**: Port (Rust → Cyrius). Module tree **mirrors `rust-old/`** — binary
+- **Type**: Port (Rust → Cyrius). Module tree **mirrors the Rust line's** — binary
 - **License**: GPL-3.0-only
 - **Language**: Cyrius (toolchain pinned in `cyrius.cyml [package].cyrius`)
 - **Version**: `VERSION` at the project root is the source of truth — do not inline the number here
-- **Rust reference**: 27,683 lines preserved at `rust-old/` (v1.1.0) — history only, **not a spec**, and **owed for deletion since the release after 2.1.0**. It is still present: the deletion waited on the bhava port (B5), which 2.7.0 brought over, and is 2.7.1. The 2.1.0 audit found nothing that still depends on it, and the deletion checklist is in `docs/development/roadmap.md`
+- **Rust reference**: the 27,683-line Rust tree (v1.1.0) was `rust-old/` until 2.7.1 deleted it, its port done. It is history, **not a spec**. Read any of it with `git show 2.7.0:rust-old/<path>`, 2.7.0 being the last tag that carries it
 
 ## Consumers
 
@@ -21,14 +21,15 @@ agnostic (vendors `dist/agnosai.cyr`), thoth (vendors the `[lib.guard]` output-g
 
 ## The port
 
-Scaffolded with `cyrius port` on 2026-07-28 from `rust-old/`. After `rust-old/` is deleted its content stays reachable in git history (every tag through the last one that carries it).
+Scaffolded with `cyrius port` on 2026-07-28 from the Rust tree, kept as `rust-old/` until 2.7.1. **A `rust-old/` path in a
+comment, an ADR or a doc is a path in git history**: `git show 2.7.0:rust-old/<path>`. Those citations stay as they are.
 The plan of record is
 [`docs/development/cyrius-port-plan.md`](docs/development/cyrius-port-plan.md) —
 read it before starting any bite. Its blocker table is a **reasoning archive** —
 all eight are closed and nothing gates work — but it carries the corrections and
 the analysis behind several still-live designs, which must not be re-derived.
 
-### Layout — `src/` mirrors `rust-old/src/`
+### Layout — `src/` mirrors the Rust line's `src/`
 
 `rust-old/src/server/routes/crews.rs` → `src/server/routes/crews.cyr`. A group's
 hub is `mod.cyr`, matching `rust-old/`'s `mod.rs`. Directories use `rust-old/`'s
@@ -118,7 +119,7 @@ cyrius coverage --min 80                    # the 80% gate — its own CI step
 
 ### Key Principles
 
-- **NEVER regress code for Rust parity.** `rust-old/` is history, not a spec. When the Cyrius code or a dependency does it better — safer, faster, more correct — keep the better code. Never copy a Rust flaw forward, and never propose "restore parity" as an option.
+- **NEVER regress code for Rust parity.** The Rust line is history, not a spec. When the Cyrius code or a dependency does it better — safer, faster, more correct — keep the better code. Never copy a Rust flaw forward, and never propose "restore parity" as an option.
 - **Correctness over cleverness** — a behavior change nobody noticed is the worst outcome
 - **Never skip benchmarks.** Numbers don't lie. The CSV history is the proof.
 - **Tests + benchmarks are the way.** Minimum 80%+ coverage target.
@@ -159,7 +160,7 @@ diff in `check-clean.sh` catches a dep silently downgrading a folded module.
 
 - **Do not commit or push** — the user handles all git operations (commit, push, tag)
 - **NEVER use `gh` CLI** — use `curl` to GitHub API only
-- **Do not modify `rust-old/`** — it is frozen history
+- **Do not bring `rust-old/` back** — 2.7.1 deleted it, and git history has it
 - Do not modify `lib/` — `cyrius deps` owns it
 - Do not add unnecessary dependencies — keep it lean
 - Do not skip benchmarks before claiming performance improvements
@@ -245,7 +246,7 @@ Rules:
 - Link to ADR if a change was driven by an architectural decision
 - **Do not compare Cyrius benchmarks to the frozen Rust `rust-old/bench-history.csv`.** The tokio-era numbers are not comparable across the port; the Cyrius line starts its own baseline
 
-## Rust-era principles (apply when reading `rust-old/`)
+## Rust-era principles (apply when reading the Rust line in git history)
 
 These governed the Rust tree and have no Cyrius equivalent, but explain what you
 will find there: `#[non_exhaustive]` on all public enums, `#[must_use]` on all

@@ -10,9 +10,8 @@
 # the constant does not already match — it drifted for six releases before 2.0.6.
 #
 # The Rust-era script rewrote a root Cargo.toml and regenerated Cargo.lock.
-# Neither exists on the Cyrius line — the Rust tree is frozen at rust-old/ as
-# the parity oracle and must never be modified — so all of that handling is
-# gone. See CLAUDE.md.
+# Neither exists on the Cyrius line, so all of that handling is gone. The Rust
+# tree is in git history, through tag 2.7.0. See CLAUDE.md.
 #
 # Everything is checked before anything is written: a failed check leaves the
 # repo untouched instead of half-bumped.

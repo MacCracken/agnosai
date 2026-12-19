@@ -2,9 +2,28 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-19 (the 2.7.0 release gate).
+> Last refreshed: 2026-12-19 (the 2.7.1 release gate).
 
-## Now — 2.7.0
+## Now — 2.7.1
+
+| | |
+|---|---|
+| **version** | **2.7.1** (cut 2026-12-19, `version-bump.sh`'s UTC date): `rust-old/` is deleted, 161 files and about 13 GB of ignored cargo output. Its tree was the same object, `1d95be49`, in tags 2.1.0, 2.6.2 and 2.7.0 and in the working copy, and GitHub had those tags at the same commits, before anything was removed. No source changed but the version |
+| **cyrius pin** | **6.7.18**, unchanged |
+| **tests** | **123 suites, 14,426 assertions, 0 failed** under `CYRIUS_DCE=1`, the same counts as 2.7.0's, with the 6.7.18 toolchain first on `PATH`. No test was added or changed; one comment in `tests/server_auth_vectors.cyr` says where its private key is now |
+| **coverage** | **99%**: 120/120 files, 2,199/2,209 fns (gate `--min 80`), as 2.7.0's |
+| **dist** | `dist/agnosai.cyr` 55,975 lines + `dist/agnosai-guard.cyr` 1,115, both v2.7.1, by `wc -l`, as 2.7.0's. 129 modules |
+| **binary** | `build/agnosai` **3,472,472 B**, and **one byte of it differs from 2.7.0's**, the last digit of the version (`cmp -l`). aarch64 **8,280,600 B**, not compacted, built and not started |
+| **deps** | Unchanged from 2.7.0 |
+| **lock** | `cyrius.lock` unchanged: 120 files, 9 commit pins |
+| **gates** | `check-symbols.sh`: 4,038 top-level definitions across 130 files, no duplicates, all prefixed. `check-clean.sh`: fmt and lint 273 files, doc 131, doctest, vet, deny, `deps --verify` 120, lib snapshot 113, generated sources, log lengths 272, dist matches src. Fuzz 4/4. The example builds. CI replica (ubuntu:26.04, wasmtime 47.0.3, fresh user, all 9 pins from GitHub, `--network host`): **every `ci.yml` step passed**, 123 suites, 14,272 assertions, 0 failed, coverage 2,199/2,209, the example, fuzz 4/4 and `cyrius bench`. One comment in a test file was reworded after it, and `check-clean.sh` passes with it |
+| **benchmarks** | **Not run, and no rows appended**: the program is 2.7.0's, byte for byte but the version, so a run would time the machine. 2.7.0's stand |
+| **memory** | As 2.7.0's |
+| **build warnings** | Unchanged from 2.7.0 |
+| **consumer** | Not re-run. agnostic pins 2.3.7 |
+| **upstream filings** | Unchanged from 2.7.0: two not committed, bote (MCP client) and hoosh (`temperature`), both left until cyrius 6.7 closes |
+
+### 2.7.0 — the release (2026-12-19)
 
 | | |
 |---|---|

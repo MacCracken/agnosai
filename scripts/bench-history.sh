@@ -7,7 +7,7 @@
 # self-describing line per benchmark. So this script only has to normalise the
 # unit and stamp each row with the date and version.
 #
-# The Rust-era harness is frozen at rust-old/scripts/bench-history.sh. It drove
+# The Rust-era harness is in git history (2.7.0:rust-old/scripts/bench-history.sh). It drove
 # `cargo bench` and reconstructed names from criterion's two output layouts —
 # none of which applies here. Do NOT compare rows across the two files: the
 # allocator, harness and statistics are all different, and the Cyrius line

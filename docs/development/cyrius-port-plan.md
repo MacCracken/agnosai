@@ -1,5 +1,8 @@
 # AgnosAI — Rust → Cyrius Port Plan (v2.0.0)
 
+> **The port is done, and `rust-old/` was deleted at 2.7.1.** A `rust-old/` path below is one in git history:
+> `git show 2.7.0:rust-old/<path>`. What follows is kept as it was written.
+
 > Status: **Phases 0-6 complete** — `server` finished 2026-08-03 (the API serves,
 > streams and drains) and `sandbox` finished 2026-08-05 (all 43 findings of the
 > 2026-08-04 audit fixed, 41 mutation-verified). Remaining: Phases 7-9.

@@ -31,7 +31,8 @@
 
 ## Module Structure
 
-`src/` mirrors `rust-old/src/` file for file. ⚠ Cargo features have no Cyrius
+`src/` mirrors the Rust line's `src/` file for file, which 2.7.1 deleted from the tree and git history keeps
+(`git show 2.7.0:rust-old/src/<path>`). ⚠ Cargo features have no Cyrius
 equivalent and are **not** a scope boundary — every module is built
 unconditionally:
 
@@ -66,7 +67,7 @@ an agent. The four GenAI operations keep their own record in `telemetry/genai`, 
 agent's allocator and writes it. What a personality does is in `orchestrator/crew_runner`, the prompt and the temperature,
 and in `orchestrator/scoring` (ADR 043).
 
-⚠ The `[feature: …]` markers describe **`rust-old/`'s `Cargo.toml`**, which is
+⚠ The `[feature: …]` markers describe **the Rust line's `Cargo.toml`**, which is
 useful when reading the oracle. They are **not** the Cyrius port's scope: the
 port builds every module unconditionally, because a cargo feature gate is not a
 scope boundary. `fleet` is fully ported as of 2026-08-08 — all twelve of the

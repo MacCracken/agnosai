@@ -4,11 +4,9 @@ Cyrius-native agent orchestration engine. Multi-agent crews with task DAGs, LLM 
 
 AgnosAI replaces Python/CrewAI orchestration with a compiled Cyrius binary -- real OS threads, no GIL, predictable performance. Use it standalone or as the core engine inside [Agnostic](https://github.com/maccracken/agnostic).
 
-> **This is a Cyrius project.** It began as Rust; that tree is frozen at
-> `rust-old/` as history, not a spec, and is **scheduled for deletion** — the
-> 2.1.0 audit found nothing that still depends on it. The 2.1.0 notes put the
-> deletion in the next release; 2.1.1 to 2.1.6 did not carry it, so it is still
-> open on the roadmap. Nothing under `rust-old/` is built or shipped.
+> **This is a Cyrius project.** It began as Rust, all of which is ported. The Rust
+> tree, v1.1.0, was kept as `rust-old/` until 2.7.1 and is in git history:
+> `git show 2.7.0:rust-old/src/lib.rs`.
 
 ## Why
 
@@ -45,7 +43,6 @@ agnosai
 ├── benches/              Benchmarks — flat *.bcyr, discovery is NOT recursive
 ├── tests/                Test suites — *.tcyr, discovered recursively
 ├── examples/             Runnable examples — *.cyr, built by CI
-├── rust-old/             The frozen Rust v1.1.0 tree — scheduled for deletion
 └── docs/                 Guides, ADRs, architecture docs
 ```
 
@@ -126,7 +123,7 @@ var state = agnosai_orchestrator_run_crew(orchestrator, crew);
 ```
 
 <details>
-<summary>The equivalent in the frozen Rust tree, for comparison</summary>
+<summary>The equivalent in the Rust line, v1.1.0, for comparison</summary>
 
 ```rust
 use agnosai::core::{AgentDefinition, CrewSpec, Task, ProcessMode, TaskPriority};
@@ -261,7 +258,7 @@ agent scoring, priority scheduling, pub/sub, IPC, LLM provider routing, the tool
 registry, API routes, the WASM and process sandboxes, and a deterministic parser
 fuzz sweep.
 
-The Rust tree this started from (`rust-old/`, scheduled for deletion) carried
+The Rust tree this started from (`rust-old/` in git history, through 2.7.0) carried
 **863** test functions across 84 modules; the 2.1.0 audit checked every one against
 the Cyrius suites, which are organised differently and go past it in several places —
 see [`docs/development/roadmap.md`](docs/development/roadmap.md).

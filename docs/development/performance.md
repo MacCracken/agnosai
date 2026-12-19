@@ -4,7 +4,7 @@
 > are in `bench-history.csv` and the per-release notes in [`state.md`](state.md).
 
 This page used to describe the Rust tree's Criterion benchmarks (`cargo bench`). That
-tree is `rust-old/`, frozen at 1.1.0 and scheduled for deletion; its numbers are
+tree, v1.1.0, was deleted at 2.7.1 and is in git history (`rust-old/`, through tag 2.7.0); its numbers are
 **not comparable** with the Cyrius line — the allocator, harness and statistics all
 differ — so the Cyrius benchmarks start their own baseline.
 

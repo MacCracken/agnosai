@@ -6,18 +6,18 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.7.0 (2026-12-19).** Nothing of the Rust line is left to port.
+**Status as of 2.7.1 (2026-12-19).** Nothing of the Rust line is left to port, and `rust-old/` is gone.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
 given a number: it is listed under [*Waiting on another project*](#waiting-on-another-project), with its filed issue,
 and takes the next free release once the fix ships. A pin can move, but it moves here, on purpose. agnostic's roadmap
 leans on the minor lines (2.3 tools, 2.4 approvals and budgets, 2.5 the durable log, 2.6 MCP and A2A), so a line's
-theme does not change without telling it. It leans on nothing in 2.7.
+theme does not change without telling it. It leans on nothing in 2.7 or 2.8.
 
 ## What agnosai is
 
-Provider-agnostic agent orchestration in Cyrius: crews, tasks, tools, delegation. Ported from the Rust line
-(`rust-old/`), at parity with it and past it. A library with a binary (design principle 5), and every deliberate
+Provider-agnostic agent orchestration in Cyrius: crews, tasks, tools, delegation. Ported from the Rust line,
+at parity with it and past it. A library with a binary (design principle 5), and every deliberate
 divergence from the Rust line's wire carries an ADR.
 
 **There is no carve-out.** An agent's `personality` was the only item the user ever set aside, until bhava had a Cyrius
@@ -25,8 +25,8 @@ port, and 2.7.0 brought it over.
 
 ## Design principles
 
-1. **Wire compatibility** — the REST/MCP/A2A surface matches the Rust line's (`rust-old/`; after its deletion,
-   `git show 2.1.0:rust-old/`). Every deliberate divergence carries an ADR.
+1. **Wire compatibility** — the REST/MCP/A2A surface matches the Rust line's, which is in git history
+   (`git show 2.7.0:rust-old/<path>`). Every deliberate divergence carries an ADR.
 2. **Sandbox by default** — untrusted code never runs unsandboxed
 3. **Single binary** — no container orchestration for single-node deployments
 4. **Concurrency via `sandhi_server_run_pooled`** — follow daimon, not hoosh (see port plan, "The concurrency decision")
@@ -49,10 +49,10 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 | Release | What it does |
 |---|---|
-| **2.7.1** | Delete `rust-old/` |
 | **2.7.2** | Tests and benchmarks for what nothing covers yet |
 | **2.7.3** | Benchmark levels that measure the code, not the heap |
 | **2.7.4** | Housekeeping |
+| **2.8.0** | A task in a crew request says what it needs of an agent |
 
 ### 2.3.x — the tool-calling harness (agnostic's M6 waits on this line)
 
@@ -133,20 +133,8 @@ span's ids; and `AGNOSAI_OTEL_INBOUND` says whether a caller's trace is joined, 
 temperature, and is scored for a task that asks for a trait. agnostic refuses `personality` itself today
 (`src/engine/agentdef.cyr`) and can take it once it re-pins.
 
-#### 2.7.1 — delete `rust-old/`
-
-The user's call is that it goes once every Rust porting item is done (*Settled decisions*). `personality`, the last, shipped
-in 2.7.0. Every Rust spec stays reachable after:
-`git show 2.1.0:rust-old/src/<path>`.
-
-- [ ] `git rm -r rust-old`, then delete the ignored `rust-old/target/` (~13 GB) from disk, which `git rm` leaves.
-- [ ] Update the text that describes it: CLAUDE.md (identity line, layout section, the DO NOT rule; the user's
-      file), `CONTRIBUTING.md`, `docs/architecture/overview.md`, and README.md's note, tree line and footer.
-- [ ] Prune `.gitignore`, still the Rust-era file: `/target`, `**/target/`, `**/*.rs.bk`, `criterion/`,
-      `tarpaulin-report.*`, `.cargo/`, and a `Cargo.lock` comment naming `agnosai-server`. Keep what
-      `sdk/agnosai-tool-sdk/` needs, as it stays a Rust crate (*Settled decisions*).
-
-The ~650 comment lines citing a `rust-old/` path stay as historical pointers. Nothing breaks if they dangle.
+2.7.1 deleted `rust-old/`, as nothing of it was left to port. Every tag through 2.7.0 carries it, and the comments that
+cite a path in it stay: `git show 2.7.0:rust-old/src/<path>`.
 
 #### 2.7.2 — tests and benchmarks for what nothing covers yet
 
@@ -204,6 +192,43 @@ rebase of their history.
   component that exists as a file is `-ENOTDIR`. The module header's "Three places the stdlib does not reach" goes with
   them. Found at 2.5.0, which made `durable_state` the crew log's store.
 
+### 2.8.x — what a crew request can ask for
+
+#### 2.8.0 — a task says what it needs of an agent
+
+**The gap.** agnosai gives each task to the agent that scores best on five factors: tools, complexity, domain, a GPU and,
+since 2.7.0, a personality. What a task needs of each is read from its context. A task in `POST /api/v1/crews` has no
+way to say any of it, as the Rust line's had none, so a crew posted over HTTP is picked for by its agents alone, and on a
+tie the earliest in the roster wins. Only a crew built through the library can ask. Found at 2.7.0, and asked for by the
+user on 2026-12-19. It is a minor release, as it adds to the wire. Nothing blocks it, and the
+user keeps it after the 2.7.x releases (the same day).
+
+- **Named members on the task, not a free `context`.** Each is optional, and they carry the names the scorer reads, four of
+  which agnostic's own request already uses (`src/engine/request.cyr`):
+
+  | Member | Type | Refused, 422, when |
+  |---|---|---|
+  | `required_tools` | array of string | it is not one, or is over a limit on its count and on each name's length |
+  | `complexity` | string | it is not `low`, `medium` or `high`. The scorer itself takes any other word as `medium` |
+  | `domain` | string | it is not a string, or is over `AGNOSAI_CREW_MAX_STRING_LEN` |
+  | `gpu_required` | bool | it is not a bool |
+  | `personality_trait`, `personality_group` | string | bhava has no such trait or group. The scorer itself ignores one |
+
+  A free map would take a misspelt key in silence, and let a caller put anything in the task's prompt by a second door.
+- **They rank, and do not gate.** A tool that no agent in the crew holds costs every agent the same, and the task still
+  runs. The documentation has to say so, as `required_tools` reads like a promise.
+- **⚠ The model will see them.** `_agnosai_crew_build_request` renders a task's whole context into its prompt, and that
+  request is also hoosh's cache key. agnostic took that knowingly (its ADR 0017). The ADR here decides whether a hint is
+  shown to the model or only scored. Either way, **a task with none must send the prompt it sends today, byte for byte**.
+- **What needs no change, and needs a test.** A hierarchical crew's manager picks its workers with the same scorer. The crew
+  log keeps a task's context, so a resumed crew must pick the same agents. An A2A task runs a crew with no agents, and
+  the `delegate` tool a crew of one, so neither has anything to choose.
+- **Tests.** Through the route: each member changes who is picked, each wrong value is a 422 that runs nothing, and a crew
+  with hints still keeps 0 B on the global heap. A benchmark row for a crew posted with them, beside
+  `rest_post_crew_2_tasks`.
+- **Text that says only the library can ask:** `docs/guides/crew-patterns.md` and ADR 043's consequences. The task's table
+  in `docs/guides/api-reference.md` gains the members.
+
 ## Waiting on another project
 
 None of this has a release number, and none of it holds a release above. Each takes the next free release once what it
@@ -257,7 +282,6 @@ move early for them. What each leaves agnosai to do:
 | **Who owns the MCP client: bote, or agnosai and agnostic?** | Before remote MCP tools | bote's roadmap lists an MCP client as a non-goal (`docs/development/roadmap.md:206`), its own consumer audit lists it as a gap daimon and thoth want (G10), and agnosai and agnostic settled on 2026-10-07 that it is bote's. The bote filing above states all three |
 | **Require hoosh 2.10.2 or newer?** | Any time | It would drop three workarounds for older gateways. `_agnosai_hoosh_detail_a`'s raw scan of an error body that is not JSON. `_AGN_CAT_REREAD_MS`'s ration on re-reading the catalog, which 2.3.3 also applies to a task with tools on a list where nothing takes them: hoosh 2.10.2 holds the catalog's body, so a GET no longer grows its heap. And `_agnosai_model_is_chat`'s twelve words, which on 2.10.2 only repeat what hoosh already did (ADR 030's addendum). ADR 030's price rule stays either way, for models hoosh has no row for. **Since 2.3.8 the floor would be 2.10.3**: a chat call sends `traceparent`, and a gateway before 2.10.3 takes its parent-id as its own span id, repeating the chat span's in one trace (ADR 023's 2.3.8 addendum) |
 | **Make CI's Lockfile step fail on a drifted lock (`cyrius deps --locked`)?** | Any time | `CLAUDE.md` has CI resolve the lock rather than audit a committed one. Since cyrius 6.7.6 a plain local `cyrius deps` writes the same 8-pin lock CI does, so `--locked` would now catch a tag that moved upstream. Adopting it changes the policy that file states |
-| **Should a task in a crew request carry a `context`?** | Any time | The scorer reads what a task needs from its context: tools, complexity, domain, a GPU and, since 2.7.0, a personality's trait or group. The route's task has no such member, and the Rust line's had none, so a crew posted over HTTP is picked for by its agents alone, and the earliest in the roster wins most ties. Only a crew built through the library can ask |
 | **Should the server run crews for tenants?** | Before the server takes requests for more than one party | 2.4.1 gave the orchestrator tenants (ADR 033), and agnostic, which has its own, can name one per crew. The server has none: who a request runs for would have to come from its JWT, which says nothing of a tenant today, and a tenant registry would need configuring. Until then, each server's crews share its per-crew budget and its turns |
 | **Note the 2.1.5 exception in the CHANGELOG, or change its policy line?** | Any time | `CHANGELOG.md:6` claims Semantic Versioning, but 2.1.5 shipped a `### Breaking` section under a patch number (*Settled decisions*) and neither says so |
 
@@ -339,11 +363,9 @@ lives.
   leader-election rule. Refusing a conflicting declaration at the same term would buy nothing, because with no vote a
   peer could declare at term+1 instead. Federation trusts its peers; `threat-model.md` surface 4 says so, and the
   reasoning is in `src/fleet/federation.cyr`'s header.
-- **`rust-old/` goes once every Rust porting item is done, and bhava is one of them** (2026-11-05 and 2026-11-06, the
-  user). "If all the rust porting items are done then deleting at 2.3.0 is fine", then, when asked whether the
-  carve-out was exempt: "rust port is not done if bhava is still missing". So the deletion follows `personality`, at
-  2.7.1. **RSA keys over 4096 bits do not hold it** (the same day): that gap was sigil's, the user's ask was that it
-  be filed, and sigil 3.14.0 fixes it (*Waiting on another project*).
+- **`rust-old/` went at 2.7.1, once every Rust porting item was done** (2026-11-05 and 2026-11-06, the user). "If all the
+  rust porting items are done then deleting at 2.3.0 is fine", then, when asked whether the carve-out was exempt: "rust port
+  is not done if bhava is still missing". So it waited for `personality`, at 2.7.0.
 - **`assert` stays in `[deps] stdlib`; only `bench` moved to `[test] stdlib`** (2026-11-05, 2.2.3 audit).
   `src/learning/optimizer.cyr` calls the stdlib's `panic()`, which lives in `lib/assert.cyr` and is documented there as
   the runtime guard for library code. So `assert` is a real production leaf, and a consumer's sidecar naming it is

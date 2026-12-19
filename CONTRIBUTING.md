@@ -3,7 +3,7 @@
 ## Getting Started
 
 ⚠ **AgnosAI is a Cyrius project.** There is no `Cargo.toml` and no `Makefile` —
-the Rust tree is frozen at `rust-old/` (history, scheduled for deletion) and is never built.
+the Rust tree it was ported from was deleted at 2.7.1 and is in git history, through tag 2.7.0.
 This section previously said `cargo build` / `cargo test` / `make check`; none of
 those exist, and following them left a contributor unable to build at all.
 
@@ -49,8 +49,9 @@ benchmark it reports `bench_new` undefined and fails, whatever the file says. Th
 
 ## Project Structure
 
-`src/` mirrors `rust-old/src/` file for file — `foo/bar.rs` becomes
-`foo/bar.cyr` — so a reader can check any module against its oracle. Cargo
+`src/` mirrors the Rust line's `src/` file for file — `foo/bar.rs` became
+`foo/bar.cyr` — so a reader can check any module against its oracle:
+`git show 2.7.0:rust-old/src/foo/bar.rs`. Cargo
 features have no Cyrius equivalent and are **not** a scope boundary here: the
 port covers the feature-gated code too.
 

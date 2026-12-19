@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.1] — 2026-12-19
+
+`rust-old/` is gone. 2.7.0 ported the last of it, and the user's call was that it goes then. **The binary is the 2.7.0 one but
+for the version it answers**, byte for byte.
+
+### Removed
+
+- **`rust-old/`**, the Rust v1.1.0 tree: 161 files, and about 13 GB of ignored cargo output beside them. Nothing built,
+  tested or read it. Every tag through 2.7.0 carries it, so a `rust-old/` path cited in a comment, an ADR or a document is
+  read with `git show 2.7.0:rust-old/<path>`. Those citations stay.
+- **`.gitignore`**: `/target`, `**/*.rs.bk`, `criterion/`, `tarpaulin-report.*`, `.cargo/` and a note on `agnosai-server`.
+  `**/target/` stays, for the two Rust crates that do: `sdk/agnosai-tool-sdk` and `examples/wasm-tools/hello-tool`.
+
+### Changed
+
+- `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`, the architecture overview, the port plan, the performance page, the roadmap and two
+  script headers describe the Rust tree as history to be read from a tag, where they said it was in the tree and due to go.
+
 ## [2.7.0] — 2026-12-19
 
 An agent's personality, on [bhava](https://github.com/MacCracken/bhava) 3.1.3
