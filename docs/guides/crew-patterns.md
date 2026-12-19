@@ -244,23 +244,37 @@ For every task, the orchestrator scores each available agent and assigns the bes
 Scores range from 0.0 to 1.0. With no personality in it, the best possible score is 0.925. The agent with the highest score is assigned; on a tie, the one earlier in the roster.
 
 ```cyr
-# Task context controls what the scorer looks for.
+# A task's hints say what the scorer looks for (2.8.0).
 var task = agnosai_task_new(str_from("Run security scan"));
 var tools = bayan_json_v_arr_new();
 bayan_json_v_arr_push(tools, bayan_json_v_str_new(str_from("vulnerability_scan")));
 bayan_json_v_arr_push(tools, bayan_json_v_str_new(str_from("dependency_audit")));
-agnosai_task_with_context(task, str_from("required_tools"), tools);
-agnosai_task_with_context(task, str_from("complexity"), bayan_json_v_str_new(str_from("high")));
-agnosai_task_with_context(task, str_from("domain"), bayan_json_v_str_new(str_from("security")));
-agnosai_task_with_context(task, str_from("gpu_required"), bayan_json_v_bool_new(0));
-agnosai_task_with_context(task, str_from("personality_trait"), bayan_json_v_str_new(str_from("precision")));
+agnosai_task_with_hint(task, str_from("required_tools"), tools);
+agnosai_task_with_hint(task, str_from("complexity"), bayan_json_v_str_new(str_from("high")));
+agnosai_task_with_hint(task, str_from("domain"), bayan_json_v_str_new(str_from("security")));
+agnosai_task_with_hint(task, str_from("gpu_required"), bayan_json_v_bool_new(0));
+agnosai_task_with_hint(task, str_from("personality_trait"), bayan_json_v_str_new(str_from("precision")));
 ```
 
-⚠ **This is the library's.** A task in a REST crew request has no `context` member, so a crew posted over HTTP is
-scored on its agents alone.
+Over HTTP they are members of the task, by the same names ([API reference](api-reference.md#post-apiv1crews)):
 
-⚠ **Context keys are cloned on insert**, so the map owns them — but the tree you
-hand it is stored by reference. Do not build a context value in an arena that is
+```json
+{"description": "Run security scan", "required_tools": ["vulnerability_scan", "dependency_audit"],
+ "complexity": "high", "domain": "security", "personality_trait": "precision"}
+```
+
+⚠ **Hints rank the agents and refuse none.** `required_tools` reads like a promise and is not one: if no agent holds
+them, each loses the same, and the task runs on the agent that fits best otherwise.
+
+⚠ **A value the scorer cannot read asks for nothing.** The route refuses one, 422. The library stores what it is given, so a
+misspelt trait, or a number among the tools, is ignored there.
+
+**The model is not shown a hint** ([ADR 044](../adr/044-a-tasks-hints-rank-its-agents-and-the-model-is-not-shown-them.md)).
+The same names in a task's *context* (`agnosai_task_with_context`) are scored too, as they were before 2.8.0, but a context is
+also put at the start of the prompt. Use it for what the model should read. With both, the hint is scored.
+
+⚠ **Hint and context keys are cloned on insert**, so the map owns them — but the tree you
+hand it is stored by reference. Do not build a value in an arena that is
 reset before the crew runs.
 
 You can also rank agents explicitly:
@@ -320,7 +334,7 @@ It does three things:
   profile's name and description are never in it.
 - **The temperature** moves from 0.7. Creativity, curiosity and risk tolerance raise it, precision and confidence lower
   it, between 0.15 and 1.0.
-- **The score** counts it when the task's context asks: `personality_trait` names one trait (`precision`,
+- **The score** counts it when the task asks: its `personality_trait` names one trait (`precision`,
   `risk_tolerance`), `personality_group` a group (`social`, `cognitive`, `behavioral`, `professional`). A trait wins over a
   group.
 

@@ -10,8 +10,12 @@
 # constants are what runs and what the oracle's own `expected_score` test helper
 # recomputes from, so they are what is ported. The stale rustdoc is not.
 #
+# **What a task asks of its agent is in its hints, or in its context** (ADR 044):
+# the same six keys in either, and the hint is scored when both have one. A hint
+# is only scored, where the context is also the prompt's preamble.
+#
 # **Personality fit is measured since 2.7.0** (ADR 043): what a task asks of a
-# personality, in its context, against the agent's bhava profile. It is the
+# personality against the agent's bhava profile. It is the
 # neutral 0.5 for an agent with no profile and for a task that asks nothing, so
 # neither is worse off for it, and a score is what it was before for both.
 #
@@ -32,8 +36,8 @@
 # ⚠ **An explanation is recomputed, never recorded.** The crew runner keeps only
 # the winning agent, and keeping every breakdown would cost every crew run up to
 # agents × tasks entries on the global bump, asked for or not. Recomputing is
-# exact because selection is a pure function of (roster, task): no code writes
-# a task's context or an agent definition once a crew is built, and the runner
+# exact because selection is a pure function of (roster, task): no code writes a
+# task's hints or context, or an agent definition, once a crew is built, and the runner
 # only stamps task status. Three planned changes would break that, and each must
 # then record the selection on the run instead: **F2** (hierarchical delegation,
 # whose empty roster goes to the manager), **learning-driven selection**, and a
@@ -68,7 +72,7 @@ fn agnosai_weight_personality(): i64 {
     return f64_div(f64_from(15), f64_from(100));
 }
 
-# The task-context keys the scorer reads, minted once at startup.
+# The keys the scorer reads of a task, minted once at startup.
 #
 # Each component used to `str_from` its key on every call (complexity its
 # "medium" default too), and the domain compare copied the task's domain into a
@@ -82,6 +86,19 @@ var AGN_JK_GPU_REQUIRED = str_from("gpu_required");
 var AGN_JK_DOMAIN = str_from("domain");
 var AGN_JK_PERSONALITY_GROUP = str_from("personality_group");
 var AGN_JK_PERSONALITY_TRAIT = str_from("personality_trait");
+
+# What `task` asks for under `key`: its hint, else what its context holds there, or 0 for neither.
+fn _agnosai_scoring_ask(task, key: Str): i64 {
+    var hints = agnosai_task_hints(task);
+    if (hints != 0) {
+        var v = map_get(hints, key);
+        if (v != 0) { return v; }
+    }
+    # An empty one is not looked in, as hashing the key is most of what scoring a bare task cost.
+    var ctx = agnosai_task_context(task);
+    if (ctx == 0 || map_size(ctx) == 0) { return 0; }
+    return map_get(ctx, key);
+}
 
 # Case-insensitive ASCII compare of a Str against a C string — the oracle's
 # `eq_ignore_ascii_case`.
@@ -110,7 +127,8 @@ fn agnosai_complexity_level(s: Str): i64 {
     return 2;
 }
 
-# The oracle's `warn!` for a malformed required_tools.
+# The oracle's `warn!` for a malformed required_tools. Its text says "context", as the oracle's did,
+# for a hint too.
 fn _agnosai_scoring_warn_tools(): i64 {
     if (sakshi_get_level() < SK_WARN) { return 0; }
     agnosai_log_kv("agnosai::orchestrator::scoring", 0, SK_WARN, "task has malformed required_tools context", 41,
@@ -118,12 +136,8 @@ fn _agnosai_scoring_warn_tools(): i64 {
     return 0;
 }
 
-# The task context's `required_tools`, as a vec of Str — or 0 when absent or
+# The `required_tools` a task asks for, as a vec of Str — or 0 when absent or
 # malformed.
-#
-# `agnosai_task_context` hands back a Str-keyed **map** of bayan values, not a
-# bayan object, so lookups here go through `map_get` rather than a
-# `bayan_json_v_obj_get_*` lookup. The values inside it are bayan values as usual.
 #
 # The oracle deserializes `Vec<String>` and, on failure, warns and yields None,
 # which `tool_coverage_score` then treats as "no requirement" — a full score.
@@ -135,7 +149,7 @@ fn _agnosai_scoring_warn_tools(): i64 {
 # all-or-nothing `Vec<String>` decode — a single number in the array rejects the
 # whole list rather than skipping that entry.
 #
-# The entries are borrowed from the task context, not copied; only the vec
+# The entries are borrowed from the task, not copied; only the vec
 # itself is allocated, on the global bump. `agnosai_explain_selection_a` builds
 # the same vec in its caller's allocator through the private form below.
 fn agnosai_extract_required_tools(task): i64 {
@@ -154,9 +168,7 @@ fn agnosai_extract_required_tools(task): i64 {
 # arena would then report scores the runner never computed. The one caller that
 # needs an allocator, `agnosai_explain_selection_a`, fails whole on -1 instead.
 fn _agnosai_extract_required_tools_a(a, task): i64 {
-    var ctx = agnosai_task_context(task);
-    if (ctx == 0) { return 0; }
-    var val = map_get(ctx, AGN_JK_REQUIRED_TOOLS);
+    var val = _agnosai_scoring_ask(task, AGN_JK_REQUIRED_TOOLS);
     if (val == 0) { return 0; }
     if (bayan_json_v_is_arr(val) == 0) {
         _agnosai_scoring_warn_tools();
@@ -201,17 +213,14 @@ fn agnosai_tool_coverage_score(agent, required): i64 {
 
 # How closely the agent's complexity matches the task's: `1 - |diff| / 3`.
 #
-# A missing `complexity` in the task context defaults to "medium", so an agent
+# A task that asks for no `complexity` counts as "medium", so an agent
 # declared "medium" scores a full 1.0 against a task that says nothing.
 fn agnosai_complexity_score(agent, task): i64 {
     # i64, not the Str the global's `str_from` would infer: `bayan_json_v_str`
     # below returns an untyped i64.
     var task_complexity: i64 = AGN_JV_MEDIUM;
-    var ctx = agnosai_task_context(task);
-    if (ctx != 0) {
-        var v = map_get(ctx, AGN_JK_COMPLEXITY);
-        if (v != 0 && bayan_json_v_is_str(v) == 1) { task_complexity = bayan_json_v_str(v); }
-    }
+    var v = _agnosai_scoring_ask(task, AGN_JK_COMPLEXITY);
+    if (v != 0 && bayan_json_v_is_str(v) == 1) { task_complexity = bayan_json_v_str(v); }
 
     var agent_level = agnosai_complexity_level(agnosai_agent_complexity(agent));
     var task_level = agnosai_complexity_level(task_complexity);
@@ -226,11 +235,8 @@ fn agnosai_complexity_score(agent, task): i64 {
 # GPU is not penalised for a task that does not need one.
 fn agnosai_gpu_score(agent, task): i64 {
     var gpu_required = 0;
-    var ctx = agnosai_task_context(task);
-    if (ctx != 0) {
-        var v = map_get(ctx, AGN_JK_GPU_REQUIRED);
-        if (v != 0 && bayan_json_v_is_bool(v) == 1) { gpu_required = bayan_json_v_bool(v); }
-    }
+    var v = _agnosai_scoring_ask(task, AGN_JK_GPU_REQUIRED);
+    if (v != 0 && bayan_json_v_is_bool(v) == 1) { gpu_required = bayan_json_v_bool(v); }
     if (gpu_required == 0) { return f64_from(1); }
 
     if (agnosai_agent_gpu_required(agent) == 1) { return f64_from(1); }
@@ -249,9 +255,7 @@ fn agnosai_gpu_score(agent, task): i64 {
 # own prefix: "quality\u0000x" matched an agent in "quality". The oracle's
 # `eq_ignore_ascii_case` compares the whole string, as this now does.
 fn agnosai_domain_score(agent, task): i64 {
-    var ctx = agnosai_task_context(task);
-    if (ctx == 0) { return f64_from(1); }
-    var v = map_get(ctx, AGN_JK_DOMAIN);
+    var v = _agnosai_scoring_ask(task, AGN_JK_DOMAIN);
     if (v == 0 || bayan_json_v_is_str(v) == 0) { return f64_from(1); }
 
     var agent_domain = agnosai_agent_domain(agent);
@@ -271,7 +275,17 @@ fn _agnosai_scoring_member(v, name_of, n): i64 {
     return 0 - 1;
 }
 
-# Personality fit, 0.0 to 1.0: how high the agent's profile stands in what the task's context asks for.
+# The trait `v` names, a `BHV_TRAIT_KIND_*`, or -1 for a name bhava does not have. In any case.
+fn _agnosai_scoring_trait(v): i64 {
+    return _agnosai_scoring_member(v, &bhv_trait_kind_str, AGN_PERSONALITY_TRAITS);
+}
+
+# The group of traits `v` names, or -1 for a name bhava does not have. In any case.
+fn _agnosai_scoring_group(v): i64 {
+    return _agnosai_scoring_member(v, &bhv_trait_group_str, BHV_TRAIT_GROUP_COUNT);
+}
+
+# Personality fit, 0.0 to 1.0: how high the agent's profile stands in what the task asks for.
 # `personality_trait` names one trait (`precision`, `risk_tolerance`), `personality_group` a group of them
 # (`social`, `cognitive`, `behavioral`, `professional`), whose average it takes. A trait wins over a
 # group. Lowest is 0.0, Balanced 0.5, Highest 1.0.
@@ -284,19 +298,16 @@ fn agnosai_personality_score(agent, task): i64 {
     var half = f64_div(f64_from(1), f64_from(2));
     var profile = agnosai_agent_personality(agent);
     if (profile == 0) { return half; }
-    var ctx = agnosai_task_context(task);
-    if (ctx == 0) { return half; }
 
     var kinds: i64[4];
     var n = 0;
-    var kind = _agnosai_scoring_member(map_get(ctx, AGN_JK_PERSONALITY_TRAIT), &bhv_trait_kind_str,
-      AGN_PERSONALITY_TRAITS);
+    var kind = _agnosai_scoring_trait(_agnosai_scoring_ask(task, AGN_JK_PERSONALITY_TRAIT));
     if (kind >= 0) {
         kinds[0] = kind;
         n = 1;
     } else {
-        n = bhv_trait_group_traits(_agnosai_scoring_member(map_get(ctx, AGN_JK_PERSONALITY_GROUP),
-            &bhv_trait_group_str, BHV_TRAIT_GROUP_COUNT), &kinds);
+        n = bhv_trait_group_traits(_agnosai_scoring_group(_agnosai_scoring_ask(task, AGN_JK_PERSONALITY_GROUP)),
+          &kinds);
     }
     if (n == 0) { return half; }
 
@@ -460,7 +471,7 @@ enum AgnosaiSelectionOff {
 # The explanation's own keys, minted once at startup. Every candidate in a
 # rendered explanation reaches nine of them, so a per-call `str_from_a` would be
 # one allocation per key per candidate — the `core/json.cyr` hoisting criterion.
-# `complexity` and `domain` reuse the scorer's context keys above, and
+# `complexity` and `domain` reuse the scorer's task keys above, and
 # `agent_key` is `core/json.cyr`'s.
 var AGN_JK_INDEX = str_from("index");
 var AGN_JK_TOTAL = str_from("total");
@@ -485,8 +496,8 @@ var AGN_JK_UNMEASURED = str_from("unmeasured");
 # invariant.
 #
 # ⚠ **This is a recomputation, not a record.** It is exact only while selection
-# is a pure function of the roster and the task, which it is today: nothing
-# writes a task's context or an agent definition once a crew is built. The module
+# is a pure function of the roster and the task, which it is today: nothing writes a
+# task's hints or context, or an agent definition, once a crew is built. The module
 # header names the changes that would break that.
 #
 # An empty roster gives an empty vec. Answers 0 when `a` is exhausted, rather

@@ -69,7 +69,10 @@ var _T_CLOSE_AFTER = 0;
 var _T_HANG_AFTER = 0;
 var _T_ACCEPTS = 0;
 var _T_SEEN = 0;
-var _T_ENDED = 0;
+var _T_ENDED[64];
+# Which call of `_t_serve` this is. A connection is counted as ended in the one it was accepted in: the server sees
+# one go some time after its client has, and a late one was counted in the next (2.8.0).
+var _T_ROUND = 0;
 
 var _T_KEEP = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 var _T_CLOSES = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
@@ -78,7 +81,9 @@ var _T_CHUNKED = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r
 
 # ⚠ `sys_read` and `sys_write`, and not `sock_recv`: its `Ok` is 16 B on the global heap per request,
 # which is what `_t_http_cost` is measuring the client for.
-fn _t_conn(cfd): i64 {
+fn _t_conn(arg): i64 {
+    var cfd = arg & 0xFFFFFFFF;
+    var round = arg >> 32;
     var buf[2048];
     var served = 0;
     while (sys_read(cfd, &buf, 2048) > 0) {
@@ -91,7 +96,7 @@ fn _t_conn(cfd): i64 {
         if (_T_CLOSE_AFTER != 0 && served >= _T_CLOSE_AFTER) { break; }
     }
     sock_close(cfd);
-    atomic_fetch_add(&_T_ENDED, 1);
+    atomic_fetch_add(&_T_ENDED + round * 8, 1);
     return 0;
 }
 
@@ -100,7 +105,7 @@ fn _t_server(arg): i64 {
         var at, cfd = sock_accept(_T_LFD);
         if (is_err_result(at) == 0) {
             atomic_fetch_add(&_T_ACCEPTS, 1);
-            thread_create_detached(&_t_conn, cfd);
+            thread_create_detached(&_t_conn, cfd | (_T_ROUND << 32));
         }
     }
     return 0;
@@ -139,7 +144,7 @@ fn _t_serve(answer, close_after): i64 {
     _T_HANG_AFTER = 0;
     atomic_store(&_T_ACCEPTS, 0);
     atomic_store(&_T_SEEN, 0);
-    atomic_store(&_T_ENDED, 0);
+    _T_ROUND = _T_ROUND + 1;
     return 0;
 }
 
@@ -153,8 +158,8 @@ fn _t_http_run(budget): i64 {
 
 # Wait up to a second for the server to have seen `n` connections end.
 fn _t_await_ended(n): i64 {
-    for (var i = 0; i < 1000 && atomic_load(&_T_ENDED) < n; i = i + 1) { sleep_ms(1); }
-    return atomic_load(&_T_ENDED);
+    for (var i = 0; i < 1000 && atomic_load(&_T_ENDED + _T_ROUND * 8) < n; i = i + 1) { sleep_ms(1); }
+    return atomic_load(&_T_ENDED + _T_ROUND * 8);
 }
 
 fn _t_status(w, code): i64 {

@@ -56,7 +56,8 @@ never drops it.** `src/personality.cyr` is the whole of that.
 - Selection is still a pure function of the roster and the task, so an explanation is still recomputed exactly. It would
   not be if a personality had a mood that changed during a run, which is why the rest of bhava stays out of scope.
 - **A task in a REST crew request has no `context`**, as it had none in the Rust line, so a personality is scored only for a
-  crew built through the library. The prompt and the temperature apply to both.
+  crew built through the library. The prompt and the temperature apply to both. *Closed in 2.8.0: a task in a request says it
+  with `personality_trait` or `personality_group` ([ADR 044](044-a-tasks-hints-rank-its-agents-and-the-model-is-not-shown-them.md)).*
 - A profile from `agnosai_agent_personality` is for reading. Giving it to bhava's `drop`, `set_name` or
   `set_description` would free a block the freelist does not own. `agnosai_agent_with_personality` copies, so a
   consumer keeps its own and drops it.

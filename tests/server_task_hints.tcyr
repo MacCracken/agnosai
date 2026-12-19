@@ -1,0 +1,382 @@
+# =========================================================================
+# server_task_hints.tcyr — a task in a crew request says what it needs of an agent (2.8.0, ADR 044).
+#
+# No oracle: a task of the Rust line's request could say nothing. Through `POST /api/v1/crews`:
+#
+#   * each hint changes who the task goes to, in every process mode, and a null or a neutral one does not;
+#   * a hint ranks and does not gate: a tool no agent holds still leaves the task with one;
+#   * each wrong value is a 422 that runs nothing;
+#   * the model is never shown one: the request a hinted task sends is the bare task's, byte for byte.
+#
+# The route answers without saying which agent ran a task, so who did is read from the crew's log
+# (ADR 036), where every `task_started` names its agent in every mode.
+#
+# Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
+# =========================================================================
+
+include "src/units.cyr"
+include "src/arena_pool.cyr"
+include "src/order.cyr"
+include "src/id.cyr"
+include "src/strcase.cyr"
+include "src/telemetry/mod.cyr"
+include "src/core/mod.cyr"
+include "src/learning/mod.cyr"
+include "src/llm/mod.cyr"
+include "src/server/ssrf.cyr"
+include "src/server/prompt_guard.cyr"
+include "src/server/output_filter.cyr"
+include "src/server/prometheus.cyr"
+include "src/server/auth.cyr"
+include "src/guarded_fetch.cyr"
+include "src/chan_lossy.cyr"
+include "src/server/sse.cyr"
+include "src/sandbox/mod.cyr"
+include "src/tools/mod.cyr"
+include "src/orchestrator/mod.cyr"
+include "src/server/state.cyr"
+include "src/server/routes/mod.cyr"
+include "src/server/routes/crews.cyr"
+include "tests/test_helpers.cyr"
+include "tests/test_tmp.cyr"
+
+var _t_store = 0;
+var _t_orch = 0;
+var _t_state = 0;
+
+fn _t_setup(): i64 {
+    _t_store = agnosai_state_store_new(str_from(_tt_tmp_path("hints", "")));
+    _t_orch = agnosai_orchestrator_new(0);
+    agnosai_orchestrator_with_state_store(_t_orch, _t_store);
+    _t_state = agnosai_app_state_new(_t_orch, agnosai_tool_registry_new(), agnosai_auth_config_new(),
+      agnosai_event_bus_new(), agnosai_audit_chain_new(), agnosai_approval_gate_new());
+    return 0;
+}
+
+# One agent of the roster, `extra` being the rest of its members.
+fn _t_agent_json(sb, key, extra): i64 {
+    str_builder_add_cstr(sb, "{\"agent_key\":\"");
+    str_builder_add_cstr(sb, key);
+    str_builder_add_cstr(sb, "\",\"name\":\"n\",\"role\":\"r\",\"goal\":\"g\"");
+    str_builder_add_cstr(sb, extra);
+    str_builder_add_cstr(sb, "}");
+    return 0;
+}
+
+# The members of an agent with those traits, in the domain the rest are in.
+fn _t_person(traits): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, ",\"domain\":\"general\",\"personality\":{\"name\":\"p\",\"traits\":{");
+    str_builder_add_cstr(sb, traits);
+    str_builder_add_cstr(sb, "}}");
+    return str_cstr(str_builder_build(sb));
+}
+
+# Seven agents, each the best for one thing. `plain` is first and no worse than any other for a task
+# that asks for nothing, so it is who such a task goes to.
+fn _t_roster_json(sb): i64 {
+    _t_agent_json(sb, "plain", ",\"domain\":\"general\"");
+    str_builder_add_cstr(sb, ",");
+    _t_agent_json(sb, "tooled", ",\"domain\":\"general\",\"tools\":[\"k6\"]");
+    str_builder_add_cstr(sb, ",");
+    _t_agent_json(sb, "hard", ",\"domain\":\"general\",\"complexity\":\"high\"");
+    str_builder_add_cstr(sb, ",");
+    _t_agent_json(sb, "expert", ",\"domain\":\"security\"");
+    str_builder_add_cstr(sb, ",");
+    _t_agent_json(sb, "driver", ",\"domain\":\"general\",\"gpu_required\":true");
+    str_builder_add_cstr(sb, ",");
+    _t_agent_json(sb, "exact", _t_person("\"Precision\":\"Highest\""));
+    str_builder_add_cstr(sb, ",");
+    _t_agent_json(sb, "kind", _t_person("\"Warmth\":\"Highest\",\"Empathy\":\"Highest\""));
+    return 0;
+}
+
+# A crew of that roster with one task for each of `h0` and `h1` (0 for no second), each its hints as
+# JSON members with a leading comma, or "". `mode` is the rest of the request, with a leading comma.
+fn _t_crew_json(h0, h1, mode): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"name\":\"hinted\",\"agents\":[");
+    _t_roster_json(sb);
+    str_builder_add_cstr(sb, "],\"tasks\":[{\"description\":\"first\"");
+    str_builder_add_cstr(sb, h0);
+    str_builder_add_cstr(sb, "}");
+    if (h1 != 0) {
+        str_builder_add_cstr(sb, ",{\"description\":\"second\"");
+        str_builder_add_cstr(sb, h1);
+        str_builder_add_cstr(sb, "}");
+    }
+    str_builder_add_cstr(sb, "]");
+    str_builder_add_cstr(sb, mode);
+    str_builder_add_cstr(sb, "}");
+    return str_builder_build(sb);
+}
+
+# The agent that started the task described `want`, in crew `id`'s log, or 0.
+fn _t_agent_in_log(id: Str, want): i64 {
+    var bytes = 0;
+    var len = 0;
+    if (agnosai_state_store_read_log(_t_store, id, &bytes, &len) != 0) { return 0; }
+    if (bytes == AGNOSAI_STATE_ABSENT) { return 0; }
+    var start = 0;
+    for (var i = 0; i < len; i = i + 1) {
+        if (load8(bytes + i) == 10) {
+            var line = bayan_json_v_parse_buf(bytes + start, i - start);
+            start = i + 1;
+            var ev = bayan_json_v_obj_get_by_cstr(line, "event");
+            if (ev != 0 && str_eq_cstr(bayan_json_v_str(ev), "task_started") == 1) {
+                var d = bayan_json_v_obj_get_by_cstr(line, "data");
+                if (str_eq_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(d, "description")), want) == 1) {
+                    return bayan_json_v_str(bayan_json_v_obj_get_by_cstr(d, "agent"));
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+# Post the crew. Its id, or 0 when it was not a completed crew.
+fn _t_post(body: Str): i64 {
+    var r = agnosai_route_create_crew(_t_state, body);
+    if (agnosai_route_status(r) != HTTP_OK) { return 0; }
+    var b = agnosai_route_body(r);
+    if (str_eq_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(b, "status")), "completed") == 0) { return 0; }
+    return bayan_json_v_str(bayan_json_v_obj_get_by_cstr(b, "crew_id"));
+}
+
+# Assert that a task with `hints` goes to `want`.
+fn _t_goes(hints, want, name): i64 {
+    var id = _t_post(_t_crew_json(hints, 0, ""));
+    assert(id != 0, name);
+    if (id == 0) { return 0; }
+    var got = _t_agent_in_log(id, "first");
+    assert(got != 0 && str_eq_cstr(got, want) == 1, name);
+    return 0;
+}
+
+# ── each hint changes who is picked ────────────────────────────────────────
+
+fn test_each_hint_picks(): i64 {
+    test_group("each hint changes who the task goes to");
+    _t_goes("", "plain", "a task that asks for nothing goes to the first of the best");
+    _t_goes(",\"required_tools\":[\"k6\"]", "tooled", "required_tools: the agent that holds it");
+    _t_goes(",\"complexity\":\"high\"", "hard", "complexity: the agent of that level");
+    _t_goes(",\"complexity\":\"low\"", "plain", "or the nearest to it, when no agent is");
+    _t_goes(",\"domain\":\"security\"", "expert", "domain: the agent in it");
+    _t_goes(",\"domain\":\"SECURITY\"", "expert", "in any case");
+    _t_goes(",\"gpu_required\":true", "driver", "gpu_required: the agent with one");
+    _t_goes(",\"personality_trait\":\"precision\"", "exact", "personality_trait: the agent highest in it");
+    _t_goes(",\"personality_trait\":\"Precision\"", "exact", "in any case, as the scorer compares them");
+    _t_goes(",\"personality_group\":\"social\"", "kind", "personality_group: the agent highest across it");
+    _t_goes(",\"personality_trait\":\"precision\",\"personality_group\":\"social\"", "exact",
+      "and a trait wins over a group");
+    return 0;
+}
+
+fn test_asking_for_nothing(): i64 {
+    test_group("a hint that asks for nothing changes nothing");
+    _t_goes(",\"required_tools\":null,\"complexity\":null,\"domain\":null", "plain", "a null is an absent hint");
+    _t_goes(",\"gpu_required\":null,\"personality_trait\":null,\"personality_group\":null", "plain", "all six of them");
+    _t_goes(",\"required_tools\":[]", "plain", "an empty tool list asks for none");
+    _t_goes(",\"complexity\":\"medium\"", "plain", "medium is what a task is without the hint");
+    _t_goes(",\"gpu_required\":false", "plain", "and false asks for no GPU");
+    return 0;
+}
+
+# The weights are what decides between two hints that want different agents: tools are worth 0.35 and a
+# domain 0.15.
+fn test_hints_rank(): i64 {
+    test_group("hints rank, and do not gate");
+    _t_goes(",\"required_tools\":[\"nobody_holds_this\"]", "plain",
+      "a tool no agent holds costs them all the same, and the task still runs");
+    _t_goes(",\"required_tools\":[\"k6\"],\"domain\":\"security\"", "tooled",
+      "two hints no one agent meets go to the one that meets the heavier");
+    return 0;
+}
+
+fn test_every_mode(): i64 {
+    test_group("in every process mode");
+    var sec = ",\"domain\":\"security\"";
+    var gpu = ",\"gpu_required\":true";
+    var modes: i64[3];
+    modes[0] = ",\"process\":\"sequential\"";
+    modes[1] = ",\"process\":\"parallel\"";
+    modes[2] = ",\"process\":\"dag\"";
+    for (var i = 0; i < 3; i = i + 1) {
+        var id = _t_post(_t_crew_json(sec, gpu, modes[i]));
+        assert(id != 0, modes[i]);
+        assert(str_eq_cstr(_t_agent_in_log(id, "first"), "expert") == 1, "the first task to the one that fits it");
+        assert(str_eq_cstr(_t_agent_in_log(id, "second"), "driver") == 1, "the second to another");
+    }
+    # A manager picks its workers by the same scorer, and is never one of them: the task that asks for
+    # `exact`, the manager, goes to the first of the rest.
+    var managed = _t_post(_t_crew_json(sec, ",\"personality_trait\":\"precision\"",
+        ",\"process\":\"hierarchical\",\"manager\":\"exact\""));
+    assert(managed != 0, "a managed crew runs");
+    assert(str_eq_cstr(_t_agent_in_log(managed, "first"), "expert") == 1, "a manager assigns by the hints too");
+    assert(str_eq_cstr(_t_agent_in_log(managed, "second"), "plain") == 1, "among its workers only");
+    return 0;
+}
+
+# ── what is refused ────────────────────────────────────────────────────────
+
+fn _t_status_of(hints): i64 {
+    return agnosai_route_status(agnosai_route_create_crew(_t_state, _t_crew_json(hints, 0, "")));
+}
+
+fn _t_refused(hints, name): i64 {
+    var before = agnosai_orchestrator_crew_count(_t_orch);
+    assert_eq(_t_status_of(hints), AGNOSAI_HTTP_UNPROCESSABLE, name);
+    assert_eq(agnosai_orchestrator_crew_count(_t_orch), before, "and no crew is made of it");
+    return 0;
+}
+
+# `n` of the letter a, in quotes.
+fn _t_quoted(sb, n): i64 {
+    str_builder_add_cstr(sb, "\"");
+    for (var i = 0; i < n; i = i + 1) { str_builder_add_cstr(sb, "a"); }
+    str_builder_add_cstr(sb, "\"");
+    return 0;
+}
+
+# `,"domain":"aaa…"`, `n` long.
+fn _t_domain_of(n): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, ",\"domain\":");
+    _t_quoted(sb, n);
+    return str_cstr(str_builder_build(sb));
+}
+
+# `,"required_tools":["aaa…", …]`, `count` of them `n` long.
+fn _t_tools_of(count, n): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, ",\"required_tools\":[");
+    for (var i = 0; i < count; i = i + 1) {
+        if (i > 0) { str_builder_add_cstr(sb, ","); }
+        _t_quoted(sb, n);
+    }
+    str_builder_add_cstr(sb, "]");
+    return str_cstr(str_builder_build(sb));
+}
+
+fn test_refusals(): i64 {
+    test_group("each wrong value is a 422 that runs nothing");
+    _t_refused(",\"required_tools\":\"k6\"", "required_tools: a string is not a list");
+    _t_refused(",\"required_tools\":{\"k6\":true}", "nor is an object");
+    _t_refused(",\"required_tools\":[\"k6\",7]", "every one must be a string");
+    _t_refused(",\"required_tools\":[\"k6\",null]", "null too");
+    _t_refused(",\"required_tools\":[\"k6\",\"\"]", "and not an empty one");
+    _t_refused(",\"complexity\":\"extreme\"", "complexity: a level there is not");
+    _t_refused(",\"complexity\":\"High\"", "levels are lower case, as a priority is");
+    _t_refused(",\"complexity\":\"\"", "an empty one");
+    _t_refused(",\"complexity\":3", "a number");
+    _t_refused(",\"domain\":7", "domain: a number");
+    _t_refused(",\"domain\":\"\"", "an empty one");
+    _t_refused(",\"domain\":[\"security\"]", "a list");
+    _t_refused(",\"gpu_required\":\"true\"", "gpu_required: a string");
+    _t_refused(",\"gpu_required\":1", "a number");
+    _t_refused(",\"personality_trait\":\"charm\"", "personality_trait: one bhava does not have");
+    _t_refused(",\"personality_trait\":\"social\"", "a group is not a trait");
+    _t_refused(",\"personality_trait\":\"\"", "an empty one");
+    _t_refused(",\"personality_trait\":3", "a number");
+    _t_refused(",\"personality_group\":\"nice\"", "personality_group: one bhava does not have");
+    _t_refused(",\"personality_group\":\"warmth\"", "a trait is not a group");
+    _t_refused(",\"personality_group\":[\"social\"]", "a list");
+    _t_refused(",\"context\":{\"domain\":\"security\"}", "and there is no free context to put one in");
+    _t_refused(",\"require_tools\":[\"k6\"]", "so a misspelt member is refused, not ignored");
+    return 0;
+}
+
+fn test_limits(): i64 {
+    test_group("the limits, at and past each");
+    assert_eq(AGNOSAI_CREW_MAX_REQUIRED_TOOLS, 64, "64 tools");
+    assert_eq(AGNOSAI_CREW_MAX_TOOL_NAME_LEN, 256, "of 256 bytes each");
+    assert_eq(_t_status_of(_t_tools_of(64, 256)), HTTP_OK, "64 names of 256 bytes are taken");
+    _t_refused(_t_tools_of(65, 4), "65 names are not");
+    _t_refused(_t_tools_of(1, 257), "nor is one of 257 bytes");
+    assert_eq(_t_status_of(_t_domain_of(AGNOSAI_CREW_MAX_STRING_LEN)), HTTP_OK, "a domain of 10,000 bytes is taken");
+    _t_refused(_t_domain_of(AGNOSAI_CREW_MAX_STRING_LEN + 1), "and one of 10,001 is not");
+    return 0;
+}
+
+# ── the model is not shown one ─────────────────────────────────────────────
+
+# All six, as members of a task.
+fn _t_all(): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, ",\"required_tools\":[\"k6\"],\"complexity\":\"high\",\"domain\":\"security\",");
+    str_builder_add_cstr(sb, "\"gpu_required\":true,\"personality_trait\":\"precision\",");
+    str_builder_add_cstr(sb, "\"personality_group\":\"social\"");
+    return str_cstr(str_builder_build(sb));
+}
+
+# The task a request's `hints` become, through the route's own reader and builder.
+fn _t_task_of(hints): i64 {
+    var body = _t_crew_json(hints, 0, "");
+    var req = agnosai_crew_req_from_value(bayan_json_v_parse_buf(str_data(body), str_len(body)));
+    return vec_get(agnosai_crew_tasks(_agnosai_route_build_spec(req)), 0);
+}
+
+fn test_not_in_the_prompt(): i64 {
+    test_group("the model is never shown a hint");
+    var agent = agnosai_agent_new(str_from("a"), str_from("r"), str_from("g"));
+    var bare = _t_task_of("");
+    var hinted = _t_task_of(_t_all());
+    assert_eq(agnosai_task_hints(bare), 0, "a task with none has none");
+    assert_eq(map_size(agnosai_task_hints(hinted)), 6, "and one with all six has six");
+    assert_eq(map_size(agnosai_task_context(hinted)), 0, "which are not its context");
+    var model = str_from("m");
+    var plain = agnosai_inference_request_to_json(_agnosai_crew_build_request(bare, agent, model, 0));
+    var with = agnosai_inference_request_to_json(_agnosai_crew_build_request(hinted, agent, model, 0));
+    assert(str_eq(plain, with) == 1, "so the request it sends is the bare task's, byte for byte");
+    assert_eq(str_contains_cstr(with, "I have the context"), 0, "with no context turn in it");
+
+    # What the route did not do before, and does not now: the same words as a context are shown.
+    var ctx = _t_task_of("");
+    agnosai_task_with_context(ctx, str_from("domain"), bayan_json_v_str_new(str_from("security")));
+    assert(str_contains_cstr(agnosai_inference_request_to_json(_agnosai_crew_build_request(ctx, agent, model, 0)),
+        "I have the context") == 1, "where a context, which only the library can give, still is");
+    return 0;
+}
+
+# ── whose memory ───────────────────────────────────────────────────────────
+
+# The request is read from the request's arena into the crew's, so a hint must not point into the body.
+fn test_hints_are_copies(): i64 {
+    test_group("a hint is the crew's own");
+    var ra = arena_allocator(262144);
+    var body = _t_crew_json(_t_all(), 0, "");
+    var req = agnosai_crew_req_from_value(bayan_json_v_parse_buf_a(ra, str_data(body), str_len(body)));
+    reset_via(ra);
+    var scribble = str_builder_new_a(ra);
+    for (var i = 0; i < 4096; i = i + 1) { str_builder_add_cstr_a(ra, scribble, "ZZZZ"); }
+    str_builder_build_a(ra, scribble);
+
+    var t = vec_get(agnosai_crew_tasks(_agnosai_route_build_spec(req)), 0);
+    var text = bayan_json_v_build(bayan_json_v_obj_get_by_cstr(agnosai_task_to_value(t), "hints"));
+    var want = str_builder_new();
+    str_builder_add_cstr(want, "{\"complexity\":\"high\",\"domain\":\"security\",\"gpu_required\":true,");
+    str_builder_add_cstr(want, "\"personality_group\":\"social\",\"personality_trait\":\"precision\",");
+    str_builder_add_cstr(want, "\"required_tools\":[\"k6\"]}");
+    assert(str_eq(text, str_builder_build(want)) == 1, "all six read back once the body is gone and written over");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    sakshi_set_level(SK_FATAL);
+    _t_setup();
+    test_each_hint_picks();
+    test_asking_for_nothing();
+    test_hints_rank();
+    test_every_mode();
+    test_refusals();
+    test_limits();
+    test_not_in_the_prompt();
+    test_hints_are_copies();
+    _tt_cleanup();
+    return assert_summary();
+}
+
+var f = main();
+if (f > 0) { f = 1; }
+sys_exit_group(f);

@@ -57,7 +57,7 @@ enum AgnosaiProcessKind {
     AGNOSAI_PROCESS_PARALLEL = 3;
 }
 
-# Task heap layout — 104 bytes.
+# Task heap layout — 112 bytes.
 enum AgnosaiTaskOff {
     AGN_TASK_ID = 0;
     AGN_TASK_DESCRIPTION = 8;
@@ -76,7 +76,10 @@ enum AgnosaiTaskOff {
     # What a run hands the task from its dependencies (ADR 034), while it runs, else 0. Not part
     # of its definition, so its JSON never carries it.
     AGN_TASK_HANDOFF = 96;
-    AGN_TASK_SIZE = 104;
+    # What the task asks of the agent it goes to (ADR 044), a map as the context is, or 0 for
+    # nothing. The scorer reads it and the model is never shown it, unlike the context.
+    AGN_TASK_HINTS = 104;
+    AGN_TASK_SIZE = 112;
 }
 
 # TaskResult heap layout — 32 bytes.
@@ -146,6 +149,7 @@ var AGN_JK_CONTEXT = str_from("context");
 var AGN_JK_RISK = str_from("risk");
 var AGN_JK_OUTPUT_SCHEMA = str_from("output_schema");
 var AGN_JK_EDGES = str_from("edges");
+var AGN_JK_HINTS = str_from("hints");
 
 # The snake_case wire spelling of a risk level.
 #
@@ -370,6 +374,7 @@ fn agnosai_task_new_a(a, description: Str): i64 {
     store64(t + AGN_TASK_MAX_TOKENS, AGNOSAI_NO_LIMIT);
     store64(t + AGN_TASK_MAX_COST, AGNOSAI_NO_LIMIT);
     store64(t + AGN_TASK_HANDOFF, 0);
+    store64(t + AGN_TASK_HINTS, 0);
     return t;
 }
 
@@ -462,6 +467,41 @@ fn agnosai_task_with_context(t, key: Str, value): i64 {
 fn agnosai_task_with_context_a(a, t, key: Str, value): i64 {
     map_set_a(a, load64(t + AGN_TASK_CONTEXT), str_clone_a(a, key), value);
     return t;
+}
+
+# Say what the task asks of the agent it goes to (ADR 044): one of `required_tools`, `complexity`,
+# `domain`, `gpu_required`, `personality_trait` and `personality_group`, as a bayan JSON value of the
+# type the scorer reads. Returns the task.
+#
+# A hint ranks the crew's agents and does nothing else. The model never sees it, where a context
+# value under the same key is scored the same and goes into the prompt as well. With both, the hint
+# is the one scored. As with a context value, one the scorer cannot read asks for nothing, and
+# `value` is kept as it is, so it must live as long as the task.
+fn agnosai_task_with_hint(t, key: Str, value): i64 {
+    return agnosai_task_with_hint_a(default_alloc(), t, key, value);
+}
+
+# `agnosai_task_with_hint`, for a task built in allocator `a`.
+fn agnosai_task_with_hint_a(a, t, key: Str, value): i64 {
+    var hints = load64(t + AGN_TASK_HINTS);
+    if (hints == 0) {
+        hints = map_new_str_a(a);
+        store64(t + AGN_TASK_HINTS, hints);
+    }
+    map_set_a(a, hints, str_clone_a(a, key), value);
+    return t;
+}
+
+# Give the task all its hints at once: a Str-keyed map of bayan JSON values, kept as it is, or 0 for
+# none. Returns the task.
+fn agnosai_task_with_hints(t, hints): i64 {
+    store64(t + AGN_TASK_HINTS, hints);
+    return t;
+}
+
+# What the task asks of its agent, as a Str-keyed map, or 0 when it asks for nothing.
+fn agnosai_task_hints(t): i64 {
+    return load64(t + AGN_TASK_HINTS);
 }
 
 # Unique task identifier.
@@ -559,6 +599,10 @@ fn agnosai_task_to_value_a(a, t): i64 {
     var budget = agnosai_spend_limits_to_value_a(a, load64(t + AGN_TASK_MAX_TOKENS),
       load64(t + AGN_TASK_MAX_COST));
     if (budget != 0) { bayan_json_v_obj_set_a(a, obj, str_from_a(a, "budget"), budget); }
+    # And its hints, only when it has some (ADR 044). A crew's log carries them, so a crew that
+    # resumes picks the agents it picked.
+    var hints = load64(t + AGN_TASK_HINTS);
+    if (hints != 0) { bayan_json_v_obj_set_a(a, obj, AGN_JK_HINTS, _agnosai_map_to_value_a(a, hints)); }
     return obj;
 }
 
@@ -648,6 +692,14 @@ fn agnosai_task_from_value(v): i64 {
     if (agnosai_spend_limits_from_value(bayan_json_v_obj_get_by_cstr(v, "budget"), &lim) == 0) { return 0; }
     store64(t + AGN_TASK_MAX_TOKENS, load64(&lim));
     store64(t + AGN_TASK_MAX_COST, load64(&lim + 8));
+
+    # Hints that are no object are an error for the same reason: a task that asked for an agent
+    # would go to whichever came first.
+    var hv = bayan_json_v_obj_get_by_cstr(v, "hints");
+    if (hv != 0 && bayan_json_v_is_null(hv) == 0) {
+        if (bayan_json_v_is_obj(hv) == 0) { return 0; }
+        store64(t + AGN_TASK_HINTS, _agnosai_map_from_value(hv));
+    }
     return t;
 }
 

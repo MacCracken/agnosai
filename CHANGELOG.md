@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.0] — 2026-12-19
+
+A task in a crew request says what it needs of an agent. Before, only a crew built through the library could, and one posted
+over HTTP went by its agents alone.
+
+### Added
+
+- **Six hints on a task in `POST /api/v1/crews`**, each optional: `required_tools`, `complexity`, `domain`, `gpu_required`,
+  `personality_trait` and `personality_group`. They are what the scorer weighs each agent by, in every process mode, a
+  manager's pick of its workers included. ⚠ **They rank the agents and refuse none**: a task whose `required_tools` no agent
+  holds still runs, on the one that fits best otherwise. A value that is not one refuses the request, 422, before anything
+  runs: a wrong type, an unknown level, trait or group, an empty string, more than 64 tools, a tool name past 256 bytes or a
+  domain past 10,000. See [ADR 044](docs/adr/044-a-tasks-hints-rank-its-agents-and-the-model-is-not-shown-them.md).
+- **The model is not shown a hint.** The request a task sends is the one it sends with none, byte for byte, so it costs no
+  tokens and hoosh's cached answers still match.
+- **`agnosai_task_with_hint(t, key, value)`** does the same in the library, with `agnosai_task_with_hint_a` for a task in an
+  allocator, `agnosai_task_with_hints` and `agnosai_task_hints`. The same names in a task's context are scored as they were,
+  and still go into its prompt. When a task has both, the hint is scored.
+- **A task's JSON has a `hints` object when it has some**, and no new member otherwise. A crew's log is made of it, so a crew
+  that resumes picks the agents it would have.
+
+### Performance
+
+Against 2.7.4, the two run in turn on a quiet machine:
+
+- **A task that asks for nothing is scored faster**, as its empty context is no longer looked in: `score_agent_no_context`,
+  289 → 165 ns (−43%). That is every task posted over HTTP without hints.
+- A task that asks through its context costs a little more to score, as its hints are looked for first:
+  `score_agent_rich_context` 860 → 897 ns (+4%), `score_agent_gpu_required` 328 → 358 (+9%),
+  `score_agent_personality_group` 638 → 689 (+8%). Ranking 100 to 1,000 agents is within 2%. Asking through hints costs what
+  a context does: `score_agent_rich_hints`, 884 ns.
+
 ## [2.7.4] — 2026-12-19
 
 What the 2.7.x line had left over: memory a load test kept, two checks that read a text many times over, and names that

@@ -100,8 +100,70 @@ fn _t_budget_wire(): i64 {
     return 0;
 }
 
+# A task's JSON with id `id` and `hints` as given, parsed.
+fn _t_with_hints(id: Str, hints): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"id\":\"");
+    str_builder_add(sb, id);
+    str_builder_add_cstr(sb, "\",\"description\":\"d\",\"hints\":");
+    str_builder_add_cstr(sb, hints);
+    str_builder_add_cstr(sb, "}");
+    return _t_parse_cstr(str_cstr(str_builder_build(sb)));
+}
+
+fn _t_hints(): i64 {
+    test_group("what a task asks of its agent (ADR 044)");
+    var t = agnosai_task_new(str_from("h"));
+    assert_eq(agnosai_task_hints(t), 0, "a task asks for nothing");
+    assert_eq(bayan_json_v_obj_get_by_cstr(agnosai_task_to_value(t), "hints"), 0,
+      "and its JSON has no hints key, so a task without reads as it did");
+
+    var key = str_clone(str_from("domain"));
+    assert_eq(agnosai_task_with_hint(t, key, bayan_json_v_str_new(str_from("qa"))), t, "with_hint answers the task");
+    store8(str_data(key), 88);
+    assert(map_get(agnosai_task_hints(t), str_from("domain")) != 0, "its key is the task's own copy");
+    agnosai_task_with_hint(t, str_from("gpu_required"), bayan_json_v_bool_new(1));
+    agnosai_task_with_hint(t, str_from("domain"), bayan_json_v_str_new(str_from("security")));
+    assert_eq(map_size(agnosai_task_hints(t)), 2, "a hint said twice is one hint");
+    assert(str_eq_cstr(bayan_json_v_str(map_get(agnosai_task_hints(t), str_from("domain"))), "security") == 1,
+      "the one said last");
+    assert_eq(map_size(agnosai_task_context(t)), 0, "and none of them is in its context");
+
+    var v = agnosai_task_to_value(t);
+    _t_assert_json(bayan_json_v_obj_get_by_cstr(v, "hints"), "{\"domain\":\"security\",\"gpu_required\":true}",
+      "its JSON has them, in order");
+    var back = agnosai_task_from_value(v);
+    assert_eq(map_size(agnosai_task_hints(back)), 2, "and they read back");
+    assert_eq(bayan_json_v_bool(map_get(agnosai_task_hints(back), str_from("gpu_required"))), 1, "as they were");
+    assert_eq(map_size(agnosai_task_context(back)), 0, "still not as its context");
+
+    var id = agnosai_task_id(t);
+    assert_eq(agnosai_task_from_value(_t_with_hints(id, "[\"domain\"]")), 0, "hints that are no object are refused");
+    assert_eq(agnosai_task_from_value(_t_with_hints(id, "\"qa\"")), 0, "not dropped");
+    var none = agnosai_task_from_value(_t_with_hints(id, "null"));
+    assert(none != 0, "null hints are none");
+    if (none != 0) { assert_eq(agnosai_task_hints(none), 0, "and not an empty map"); }
+
+    var all = map_new_str();
+    map_set(all, str_from("complexity"), bayan_json_v_str_new(str_from("high")));
+    assert_eq(agnosai_task_with_hints(t, all), t, "with_hints answers the task");
+    assert_eq(agnosai_task_hints(t), all, "and takes the map as it is, in place of what it had");
+    assert_eq(agnosai_task_hints(agnosai_task_with_hints(t, 0)), 0, "0 takes them all back");
+
+    var a = arena_allocator(65536);
+    var at = agnosai_task_new_a(a, str_from_a(a, "h"));
+    var k = str_from("domain");
+    var val = bayan_json_v_str_new(str_from("qa"));
+    var before = alloc_used();
+    agnosai_task_with_hint_a(a, at, k, val);
+    assert_eq(alloc_used() - before, 0, "a task in an arena keeps its hints there");
+    assert_eq(map_get(agnosai_task_hints(at), k), val, "the value as it was given");
+    return 0;
+}
+
 fn main() {
     alloc_init();
+    _t_hints();
 
     test_group("core_task");
 

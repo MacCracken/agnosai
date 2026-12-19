@@ -362,6 +362,39 @@ fn test_dag_and_parallel(): i64 {
     return 0;
 }
 
+# The agent that answered result `i`.
+fn _t_by(state, i): i64 {
+    var res = vec_get(agnosai_crew_state_results(state), i);
+    return bayan_json_v_str(map_get(agnosai_task_result_metadata(res), str_from("agent")));
+}
+
+# A crew's log keeps what each task asked of its agent, so a resume picks whom the run would have (ADR 044).
+fn test_hints(): i64 {
+    _t_reset();
+    var store = _t_store();
+    var spec = _t_spec("hinted", 3, agnosai_process_sequential(), 0);
+    var first = vec_get(agnosai_crew_agents(spec), 0);
+    agnosai_agent_with_domain(first, str_from("general"));
+    var qa = agnosai_agent_new(str_from("qa-agent"), str_from("tester"), str_from("test things"));
+    agnosai_agent_with_domain(qa, str_from("qa"));
+    vec_push(agnosai_crew_agents(spec), qa);
+    agnosai_task_with_hint(vec_get(agnosai_crew_tasks(spec), 2), str_from("domain"),
+      bayan_json_v_str_new(str_from("qa")));
+    var id = agnosai_crew_id(spec);
+    var ran = _t_first_run(store, spec, 0, 0);
+    assert(str_eq_cstr(_t_by(ran, 1), "worker") == 1, "a task that asks for nothing goes to the first agent");
+    assert(str_eq_cstr(_t_by(ran, 2), "qa-agent") == 1, "and the one that asks for a domain to the agent in it");
+    _t_stop_after(store, id, "\"event\":\"task_completed\"", 1);
+
+    var st: i64[1];
+    _t_resume(store, id, 0, 0, &st);
+    assert_eq(agnosai_crew_state_status(load64(&st)), AGNOSAI_CREW_COMPLETED, "cut back and resumed, it completes");
+    assert(str_eq_cstr(_t_by(load64(&st), 1), "worker") == 1, "with the same agent for the one");
+    assert(str_eq_cstr(_t_by(load64(&st), 2), "qa-agent") == 1, "and for the other, from the log alone");
+    agnosai_state_store_remove(store, id);
+    return 0;
+}
+
 fn test_failed_stays_failed(): i64 {
     _t_reset();
     var store = _t_store();
@@ -796,6 +829,7 @@ fn main(): i64 {
     agnosai_model_set_tier_override(AGNOSAI_TIER_PREMIUM, str_from("stub-model"));
     test_sequential();
     test_dag_and_parallel();
+    test_hints();
     test_failed_stays_failed();
     test_answered();
     test_uncertain();

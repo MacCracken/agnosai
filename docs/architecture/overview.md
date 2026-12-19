@@ -144,8 +144,12 @@ Five weighted factors (0.0–1.0 each):
 | Tool coverage | 0.35 | Fraction of required tools the agent provides |
 | Complexity alignment | 0.25 | How well agent/task complexity levels match |
 | Domain match | 0.15 | Domain compatibility |
-| Personality fit | 0.15 | The agent's bhava profile against the trait or group the task's context names; 0.5 without either |
+| Personality fit | 0.15 | The agent's bhava profile against the trait or group the task names; 0.5 without either |
 | GPU match | 0.10 | GPU capability when task requires it |
+
+What a task asks for is in its hints (2.8.0, [ADR 044](../adr/044-a-tasks-hints-rank-its-agents-and-the-model-is-not-shown-them.md)),
+which a task in a crew request gives as members of its own and the model is never shown, or in its context, which is also the
+start of its prompt. The hint is the one scored when both have it.
 
 The total is the weighted sum in the order tool, complexity, GPU, domain,
 personality (`_agnosai_score_fold`), clamped to 0..1. A perfectly matched agent

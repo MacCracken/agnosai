@@ -284,7 +284,9 @@ Create and execute a crew. The server assembles the crew from the provided agent
     {
       "description": "Scan all dependencies for known CVEs",
       "expected_output": "List of vulnerabilities with severity ratings",
-      "priority": "high"
+      "priority": "high",
+      "required_tools": ["security_audit"],
+      "domain": "security"
     },
     {
       "description": "Generate executive summary of findings",
@@ -318,6 +320,19 @@ Create and execute a crew. The server assembles the crew from the provided agent
 | `dependencies` | array of int | no | Indices into the tasks array indicating which tasks must complete first. Since 2.4.2 a task in a `dag` or `sequential` crew is handed each one's answer, as data, in its request ([ADR 034](../adr/034-a-dependent-task-is-handed-its-dependencies-answers.md)); a `parallel` crew hands none |
 | `risk` | string | no | `"low"` (default), `"medium"` or `"high"`. A `high` task's answer waits for a reviewer on `/api/v1/approvals` (2.4.0; the Rust line had no such field) |
 | `budget` | object | no | The task's own, in the crew's shape. Reaching it fails this task, and its crew runs on (2.4.1) |
+| `required_tools` | array of string | no | Hint: the tools its agent should hold. At most 64, each 1 to 256 bytes |
+| `complexity` | string | no | Hint: the level its agent should be, `"low"`, `"medium"` or `"high"`. A task without counts as `"medium"` |
+| `domain` | string | no | Hint: the domain its agent should be in, compared in any case. 1 to 10,000 bytes |
+| `gpu_required` | bool | no | Hint: whether its agent should have a GPU |
+| `personality_trait` | string | no | Hint: the trait its agent should be high in, in any case: `formality`, `humor`, `verbosity`, `directness`, `warmth`, `empathy`, `patience`, `confidence`, `creativity`, `risk_tolerance`, `curiosity`, `skepticism`, `autonomy`, `pedagogy` or `precision` |
+| `personality_group` | string | no | Hint: the traits its agent should be high in, on average: `social`, `cognitive`, `behavioral` or `professional`. A `personality_trait` wins over it |
+
+**The six hints say which agent a task should go to** (2.8.0,
+[ADR 044](../adr/044-a-tasks-hints-rank-its-agents-and-the-model-is-not-shown-them.md)). They are weighed as
+[*Agent Scoring and Assignment*](crew-patterns.md#agent-scoring-and-assignment) says, and a tie goes to the agent earlier in
+`agents`. ⚠ **They rank the agents and refuse none**: a task whose `required_tools` no agent holds still runs, on the agent
+that fits best otherwise. To keep a task from an agent, leave that agent out of the crew. The model is not shown them. Null is
+the same as leaving one out, and any value not described above is a 422 that runs nothing.
 
 **Agent definition fields:**
 

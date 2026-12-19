@@ -58,6 +58,82 @@ fn _t_task(ctx_src): i64 {
     return t;
 }
 
+# `t`'s context as its hints, and no context: the same asks, the way the model is not shown (ADR 044).
+fn _t_hinted(t): i64 {
+    return agnosai_task_with_hints(agnosai_task_new(str_from("test task")), agnosai_task_context(t));
+}
+
+# Every component, and the total, of each agent in `roster` against `t` and against the same asks as
+# hints: how many differ, bit for bit.
+fn _t_hints_differ(roster, t): i64 {
+    var h = _t_hinted(t);
+    var x = agnosai_explain_selection_a(default_alloc(), roster, t);
+    var y = agnosai_explain_selection_a(default_alloc(), roster, h);
+    var bad = 0;
+    for (var i = 0; i < vec_len(x); i = i + 1) {
+        for (var off = 0; off < AGN_SEL_SIZE; off = off + 8) {
+            if (load64(vec_get(x, i) + off) != load64(vec_get(y, i) + off)) { bad = bad + 1; }
+        }
+    }
+    return bad;
+}
+
+# A profile with `kind` at its highest.
+fn _t_person(a, kind): i64 {
+    var p: BhvPersonalityProfile;
+    bhv_personality_profile_new(&p, "p", 1);
+    bhv_personality_profile_set_trait(&p, kind, BHV_TRAIT_LEVEL_HIGHEST);
+    agnosai_agent_with_personality(a, &p);
+    bhv_personality_profile_drop(&p);
+    return a;
+}
+
+fn _t_hints_suite(): i64 {
+    test_group("a hint is scored as a context value is (ADR 044)");
+    var roster = vec_new();
+    vec_push(roster, _t_agent(_t_tools("lint", "test"), "medium", "quality"));
+    vec_push(roster, _t_agent(_t_tools("lint", 0), "high", "devops"));
+    vec_push(roster, agnosai_agent_with_gpu(_t_agent(0, "low", 0), 1, 0, 0));
+    vec_push(roster, _t_person(_t_agent(0, "medium", 0), BHV_TRAIT_KIND_PRECISION));
+    vec_push(roster, _t_person(_t_agent(0, "medium", 0), BHV_TRAIT_KIND_WARMTH));
+
+    var asks: i64[9];
+    asks[0] = "{}";
+    asks[1] = "{\"required_tools\":[\"lint\",\"test\"]}";
+    asks[2] = "{\"complexity\":\"high\"}";
+    asks[3] = "{\"domain\":\"quality\"}";
+    asks[4] = "{\"gpu_required\":true}";
+    asks[5] = "{\"personality_trait\":\"precision\"}";
+    asks[6] = "{\"personality_group\":\"social\"}";
+    asks[7] = "{\"required_tools\":[\"lint\",7],\"complexity\":9,\"domain\":true,\"gpu_required\":\"yes\"}";
+    asks[8] = "{\"complexity\":\"low\",\"domain\":\"DEVOPS\",\"personality_trait\":\"warmth\"}";
+    for (var i = 0; i < 9; i = i + 1) {
+        assert_eq(_t_hints_differ(roster, _t_task(asks[i])), 0, asks[i]);
+    }
+
+    # Both: the hint is the one scored, key by key, and the context fills in the rest.
+    var both = _t_task("{\"domain\":\"devops\",\"complexity\":\"high\"}");
+    agnosai_task_with_hint(both, str_from("domain"), bayan_json_v_str_new(str_from("quality")));
+    var only = _t_task("{\"domain\":\"quality\",\"complexity\":\"high\"}");
+    for (var j = 0; j < vec_len(roster); j = j + 1) {
+        assert_eq(agnosai_score_agent(vec_get(roster, j), both), agnosai_score_agent(vec_get(roster, j), only),
+          "a hint is scored before a context value of the same name, which still fills in the others");
+    }
+    # One the scorer cannot read is not looked past: it asks for nothing, as it does in a context.
+    var odd = _t_task("{\"gpu_required\":true}");
+    agnosai_task_with_hint(odd, str_from("gpu_required"), bayan_json_v_str_new(str_from("no")));
+    assert_eq(agnosai_gpu_score(vec_get(roster, 0), odd), f64_from(1), "a hint it cannot read asks for nothing");
+
+    var t = _t_hinted(_t_task(asks[8]));
+    var before = alloc_used();
+    agnosai_complexity_score(vec_get(roster, 0), t);
+    agnosai_domain_score(vec_get(roster, 0), t);
+    agnosai_gpu_score(vec_get(roster, 0), t);
+    agnosai_personality_score(vec_get(roster, 4), t);
+    assert_eq(alloc_used() - before, 0, "and scoring one allocates nothing");
+    return 0;
+}
+
 # The oracle's expected_score(tool, complexity, gpu, domain), with personality
 # pinned at the neutral 0.5 the oracle's own helper hardcodes.
 fn _t_expected(tool, complexity, gpu, domain): i64 {
@@ -645,6 +721,7 @@ fn main() {
     sweeps = sweeps + _t_sel_failures(2, 0, 0, 0, 0, "rendering the scorer");
     assert_eq(sweeps, 0, "no exhausted allocation, anywhere, yields a partial explanation");
 
+    _t_hints_suite();
     return assert_summary();
 }
 

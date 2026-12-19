@@ -6,7 +6,8 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.7.4 (2026-12-19).** The 2.7.x line is done: nothing of the Rust line is left to port, and `rust-old/` is gone.
+**Status as of 2.8.0 (2026-12-19).** No release is planned after it. What is left waits on another project, or on a decision of the
+user's.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
 given a number: it is listed under [*Waiting on another project*](#waiting-on-another-project), with its filed issue,
@@ -47,9 +48,8 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 ## Releases
 
-| Release | What it does |
-|---|---|
-| **2.8.0** | A task in a crew request says what it needs of an agent |
+None is planned. The next takes the first of [*Waiting on another project*](#waiting-on-another-project) to ship, or what the
+user adds.
 
 ### 2.3.x — the tool-calling harness (agnostic's M6 waits on this line)
 
@@ -148,40 +148,9 @@ can leave; and the presets are embedded by the toolchain. The line is done.
 
 ### 2.8.x — what a crew request can ask for
 
-#### 2.8.0 — a task says what it needs of an agent
-
-**The gap.** agnosai gives each task to the agent that scores best on five factors: tools, complexity, domain, a GPU and,
-since 2.7.0, a personality. What a task needs of each is read from its context. A task in `POST /api/v1/crews` has no
-way to say any of it, as the Rust line's had none, so a crew posted over HTTP is picked for by its agents alone, and on a
-tie the earliest in the roster wins. Only a crew built through the library can ask. Found at 2.7.0, and asked for by the
-user on 2026-12-19. It is a minor release, as it adds to the wire. Nothing blocks it, and the
-user keeps it after the 2.7.x releases (the same day).
-
-- **Named members on the task, not a free `context`.** Each is optional, and they carry the names the scorer reads, four of
-  which agnostic's own request already uses (`src/engine/request.cyr`):
-
-  | Member | Type | Refused, 422, when |
-  |---|---|---|
-  | `required_tools` | array of string | it is not one, or is over a limit on its count and on each name's length |
-  | `complexity` | string | it is not `low`, `medium` or `high`. The scorer itself takes any other word as `medium` |
-  | `domain` | string | it is not a string, or is over `AGNOSAI_CREW_MAX_STRING_LEN` |
-  | `gpu_required` | bool | it is not a bool |
-  | `personality_trait`, `personality_group` | string | bhava has no such trait or group. The scorer itself ignores one |
-
-  A free map would take a misspelt key in silence, and let a caller put anything in the task's prompt by a second door.
-- **They rank, and do not gate.** A tool that no agent in the crew holds costs every agent the same, and the task still
-  runs. The documentation has to say so, as `required_tools` reads like a promise.
-- **⚠ The model will see them.** `_agnosai_crew_build_request` renders a task's whole context into its prompt, and that
-  request is also hoosh's cache key. agnostic took that knowingly (its ADR 0017). The ADR here decides whether a hint is
-  shown to the model or only scored. Either way, **a task with none must send the prompt it sends today, byte for byte**.
-- **What needs no change, and needs a test.** A hierarchical crew's manager picks its workers with the same scorer. The crew
-  log keeps a task's context, so a resumed crew must pick the same agents. An A2A task runs a crew with no agents, and
-  the `delegate` tool a crew of one, so neither has anything to choose.
-- **Tests.** Through the route: each member changes who is picked, each wrong value is a 422 that runs nothing, and a crew
-  with hints still keeps 0 B on the global heap. A benchmark row for a crew posted with them, beside
-  `rest_post_crew_2_tasks`.
-- **Text that says only the library can ask:** `docs/guides/crew-patterns.md` and ADR 043's consequences. The task's table
-  in `docs/guides/api-reference.md` gains the members.
+2.8.0 let a task in `POST /api/v1/crews` say what it needs of an agent, as six hints the scorer weighs and the model is not
+shown ([ADR 044](../adr/044-a-tasks-hints-rank-its-agents-and-the-model-is-not-shown-them.md)). agnostic can forward its own
+four with `agnosai_task_with_hint` once it re-pins, and its prompts then lose the turn the hints take up today.
 
 ## Waiting on another project
 

@@ -2,9 +2,28 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-19 (the 2.7.4 release gate).
+> Last refreshed: 2026-12-19 (the 2.8.0 release gate).
 
-## Now — 2.7.4
+## Now — 2.8.0
+
+| | |
+|---|---|
+| **version** | **2.8.0** (cut 2026-12-19, `version-bump.sh`'s UTC date): a task in a crew request says what it needs of an agent, as six hints the scorer weighs and the model is never shown ([ADR 044](../adr/044-a-tasks-hints-rank-its-agents-and-the-model-is-not-shown-them.md)) |
+| **cyrius pin** | **6.7.18**, unchanged |
+| **tests** | **125 suites, 14,905 assertions, 0 failed** under `CYRIUS_DCE=1`, with the 6.7.18 toolchain first on `PATH`. 2.7.4's read 14,749. New: `server_task_hints` (111), which posts crews to the route and reads who started each task from their logs. **47 mutants, all killed**, one of them only once a test was added for it (a `complexity` of `low`, which nothing had sent). ⚠ **Two older tests could fail on a busy machine, and did here**, at a load of about 45. `orch_caps`, from 2.4.1, submitted two crews and took their order in the queue for granted, where each joins it from its own thread: 17 of 45 runs failed, then none of 45. `tools_builtin_load_testing`, from 2.7.4, counted a connection that ended late in the next section's count: 2 of 25, then none of 25. Both tests were wrong and are corrected, and `src/semaphore.cyr`'s header no longer says that a crew submitted earlier runs earlier |
+| **coverage** | **100%**: 120/120 files, 2,220/2,220 fns named by a test (gate `--min 80`), from 2,215. The five are `agnosai_task_with_hint`, its `_a`, `agnosai_task_with_hints`, `agnosai_task_hints` and `agnosai_task_req_hints` |
+| **dist** | `dist/agnosai.cyr` 56,418 lines + `dist/agnosai-guard.cyr` 1,340, both v2.8.0, by `wc -l` (2.7.4's read 56,265 and 1,340). 129 modules |
+| **binary** | `build/agnosai` **3,518,032 B** (2.7.4: 3,513,888). aarch64 **8,309,768 B** (8,309,712), not compacted, built and not started. The native binary, against a stub gateway, passed 15 live checks of the hints, among them that six hints change no byte of what the gateway is sent, that both guides' examples run, and that a crew killed in its first task resumes with the second's hint; and 2.7.0's 13 again |
+| **deps** | Unchanged from 2.7.4 |
+| **lock** | `cyrius.lock` unchanged: 120 files, 9 commit pins |
+| **gates** | `check-symbols.sh`: 4,083 top-level definitions across 130 files, no duplicates, all prefixed. `check-clean.sh`: fmt and lint 278 files, doc 131, doctest, vet, deny, `deps --verify` 120, lib snapshot 113, no `lib/` line citations, presets, log lengths 277, dist matches src. Fuzz 4/4. CI replica (ubuntu:26.04, wasmtime 47.0.3, fresh user, all 9 pins from GitHub, `--network host`): **every `ci.yml` step passed**, 125 suites, 14,753 assertions, 0 failed, coverage 2,220/2,220, the example, fuzz 4/4 and `cyrius bench`, 22 files. A first run of it is what found the `orch_caps` failure |
+| **benchmarks** | Against 2.7.4, run in turn on a quiet machine: `score_agent_no_context` 289 → 165 ns, `score_agent_rich_context` 860 → 897, `score_agent_gpu_required` 328 → 358, `score_agent_personality_group` 638 → 689, and `rank_agents_varied_100` to `_1000` within 2%. Two new rows: `score_agent_rich_hints` (884 ns) and `rest_create_crew_2_tasks_hints`. ⚠ **No rows for 2.8.0 in `bench-history.csv` yet**: other projects have kept the machine at a load of 20 to 50 since the release was built |
+| **memory** | A crew posted with hints leaves 0 B on the global heap (`tests/orch_crew_arena.tcyr`, 200 crews after 1,100 to warm), as one without does. Otherwise as 2.7.4's: a server at rest reads 243 MB where huge pages are always on |
+| **build warnings** | Unchanged from 2.7.4 |
+| **consumer** | Not re-run. agnostic pins 2.3.7. It forwards four hints through the context (its ADR 0017), which still works, and can move to `agnosai_task_with_hint` when it re-pins |
+| **upstream filings** | Unchanged from 2.7.4: three not committed, bote (MCP client) and hoosh (`temperature`), both left until cyrius 6.7 closes, and cyrius (a thread's stack with no `MAP_STACK`), which the user is taking into 6.7.23 |
+
+### 2.7.4 — the release (2026-12-19)
 
 | | |
 |---|---|
