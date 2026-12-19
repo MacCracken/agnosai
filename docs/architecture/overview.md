@@ -62,6 +62,10 @@ stops (ADR 041).
 an agent. The four GenAI operations keep their own record in `telemetry/genai`, and `telemetry/otlp` encodes both
 (ADR 042).
 
+2.7.0 added `personality`, between an agent and bhava's profile: it reads one from a parsed body, copies it into the
+agent's allocator and writes it. What a personality does is in `orchestrator/crew_runner`, the prompt and the temperature,
+and in `orchestrator/scoring` (ADR 043).
+
 ⚠ The `[feature: …]` markers describe **`rust-old/`'s `Cargo.toml`**, which is
 useful when reading the oracle. They are **not** the Cyrius port's scope: the
 port builds every module unconditionally, because a cargo feature gate is not a
@@ -139,12 +143,13 @@ Five weighted factors (0.0–1.0 each):
 | Tool coverage | 0.35 | Fraction of required tools the agent provides |
 | Complexity alignment | 0.25 | How well agent/task complexity levels match |
 | Domain match | 0.15 | Domain compatibility |
-| Personality fit | 0.15 | Neutral 0.5 for every agent until bhava is ported (reported as `unmeasured`) |
+| Personality fit | 0.15 | The agent's bhava profile against the trait or group the task's context names; 0.5 without either |
 | GPU match | 0.10 | GPU capability when task requires it |
 
 The total is the weighted sum in the order tool, complexity, GPU, domain,
 personality (`_agnosai_score_fold`), clamped to 0..1. A perfectly matched agent
-scores 0.925, not 1.0, because personality contributes only its neutral half.
+scores 0.925, not 1.0, unless its personality fits what the task asks of one too
+(2.7.0, ADR 043).
 
 #### Explaining a selection
 
@@ -153,7 +158,7 @@ its five component scores, in the runner's rank order, so entry 0 is exactly the
 agent the crew runner assigns. `agnosai_selection_to_value_a` renders that as
 JSON (`winner`, `candidate_count`, `candidates[]` with `index`, `agent_key`,
 `total` and `scores`), and `agnosai_selection_scorer_to_value_a` renders the
-weights and `unmeasured: ["personality"]`. All three allocate in the caller's
+weights and `unmeasured`, empty since 2.7.0. All three allocate in the caller's
 allocator only. agnosai renders the JSON so consumers do not hardcode factor names.
 
 It is a library call (roadmap F7), and no route serves it. The explanation is
@@ -161,7 +166,7 @@ It is a library call (roadmap F7), and no route serves it. The explanation is
 is exact only while selection is a pure function of those two. A hierarchical
 crew keeps it one (2.4.3, ADR 035): its run ranks the workers
 `agnosai_hierarchical_workers_a` returns, so the explanation over those is exact.
-Learning-driven selection or a stateful bhava personality would end that, and
+Learning-driven selection or a personality whose mood changed would end that, and
 would have to record the choice on the run instead. agnostic is to
 surface the explanation on its plan route (`?explain=selection`) when it re-pins.
 

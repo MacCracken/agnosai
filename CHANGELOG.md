@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.0] — 2026-12-19
+
+An agent's personality, on [bhava](https://github.com/MacCracken/bhava) 3.1.3
+([ADR 043](docs/adr/043-an-agents-personality-is-bhavas-copied-and-capped.md)). It was the one part of the Rust line still to
+come, so the port is done.
+
+### ⚠ Behaviour changes
+
+- **An agent's `personality` is read, and one that is not a profile refuses the agent**: 422 from `POST /api/v1/crews` and
+  `POST /api/v1/agents/definitions`. Through 2.6.2 any value was accepted and ignored. A body that has been sending one
+  will now find it heard or refused. `null`, or no such member, is as it was.
+- **A crew spec read from JSON with an agent or a task it cannot read is refused** (`agnosai_crew_from_json`,
+  `agnosai_crew_from_value`). It was kept without them, and ran, and said nothing.
+- **The scorer's `unmeasured` is `[]`**, where it listed `personality`. A perfect match can score 1.0, where 0.925 was the
+  most.
+
+### Added
+
+- **`personality`** on an agent: `name`, `description` and `traits`, a map of trait to level such as
+  `{"Precision": "Highest"}`. In requests, definitions, presets, YAML, packages, crew specs and the crew log, so a crew that
+  resumes keeps it.
+- **agent**: `agnosai_agent_with_personality`, its `_a` form, and `agnosai_agent_personality`. The profile is copied into the
+  agent's allocator, so the caller's own stays the caller's to drop.
+- **`src/personality.cyr`** (new, port-local): `agnosai_personality_read`, `agnosai_personality_copy_a` and
+  `agnosai_personality_to_value_a`. Reading allocates nothing, so a refused one costs nothing.
+- **crew_runner**: a `## Personality` section in the system prompt, and in MCP's `prompts/get`, which renders the same one.
+  Only bhava's fixed sentences are in it, never the profile's name or description. The temperature moves from 0.7 with the
+  agent's traits, between 0.15 and 1.0.
+- **scoring**: `agnosai_personality_score` measures an agent's profile against the `personality_trait` or
+  `personality_group` in a task's context. It stays 0.5 for an agent with no profile and a task that asks for neither.
+- **`[deps.bhava]`** at 3.1.3. A consumer's `cyrius deps` resolves it from agnosai's manifest, as it does majra and kavach.
+- **`tests/personality.tcyr`** (new), and five benchmark rows, at the ends of `benches/core.bcyr` and `benches/orch.bcyr`.
+
+### Fixed
+
+- **`fuzz/crew_request.fcyr` had never fuzzed a task.** The task in its seed had no `id`, so the reader left it out and kept
+  the spec. The reader refuses such a spec now, which failed the harness and showed it. The seed is whole, the harness
+  checks that it is, and the agents in both seeds have a personality.
+
+### Performance
+
+Against 2.6.2, interleaved, the best of each side's eight rounds, in a probe of the rows this could touch, with other
+projects' work on the machine.
+
+- **An agent with no personality costs what it did**: median +0.8% across 13 rows, all within 5%. `score_agent_no_context`
+  331 → 335 ns, `crew_build_system_prompt` 1.41 → 1.39 µs, `agent_from_json` 12.9 → 13.1 µs,
+  `run_crew_10_tasks_sequential` 351 → 342 µs.
+- New rows: `score_agent_personality_trait` 1.11 µs, `score_agent_personality_group` 803 ns,
+  `crew_build_system_prompt_personality` 3.18 µs, `agent_from_json_personality` 7.22 µs, `agent_to_json_personality`
+  21.6 µs, as it writes all fifteen traits.
+
 ## [2.6.2] — 2026-12-18
 
 The tracing export, finished: every request a guarded route answers is a span, with its crew, the pick of each agent,

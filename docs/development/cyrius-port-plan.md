@@ -293,10 +293,10 @@ until then, do not "fix" the empty array.
 every benchmark, every build target. **Wire parity is the bar**, judged against
 `rust-old/`.
 
-**One carve-out, and it is a dependency fact rather than a scope call:**
-**bhava / `personality`** — bhava has not been ported to Cyrius yet
-(`~/Repos/bhava` is still a Rust tree), so there is nothing to depend on. The
-wire keeps emitting `null`, which is what the default Rust build emits.
+**One carve-out, closed at 2.7.0:** **bhava / `personality`**. bhava had no Cyrius
+port to depend on, so the wire emitted `null`, as the default Rust build did. bhava
+3.1.3 is that port, and `personality` came over on it
+([ADR 043](../adr/043-an-agents-personality-is-bhavas-copied-and-capped.md)).
 
 > ### ⚠ The old exclusion list was self-issued, and three of its four rows were
 > ### factually wrong — corrected 2026-08-07
@@ -377,5 +377,5 @@ included later (last-definition-wins, silently). Real modules **are** includable
 ## Open questions (need a decision before the bites they gate)
 
 1. ~~**Money representation**~~ — ✅ **DECIDED 2026-07-28: integer micro-USD** (user, following hoosh pricing.cyr:6-9). Exact, wire round-trip compatible, no f64 accumulation drift across a crew's cost path. The known cost: serialization is textually `0.002500` where serde emitted `0.0025` — numerically equal, so any JSON-number consumer is unaffected; only a byte-exact string diff would notice. Applies to core BITE 8 and every downstream cost path.
-2. ~~**`"personality": null`**~~ — ✅ **DECIDED, and not an open question. Do not re-raise.** bhava is **coming**, merely not ported to Cyrius yet, so `personality` stays unported and the wire **keeps emitting `null`** — the default Rust build's bytes. **DEFER, never DROP.** Revisit only when bhava lands in Cyrius.
+2. ~~**`"personality": null`**~~ — ✅ **DONE at 2.7.0** (ADR 043). It was deferred, never dropped, until bhava landed in Cyrius. An agent with no personality still says `null`, the default Rust build's bytes.
 3. **Drop the ~20 zero-consumer hoosh re-exports** (src/llm/mod.rs) as a v2.0.0 Breaking change — and with them `inference_queue.rs`, `genai.rs`, and router's `suggest_quantization`/`estimate_model_memory` (all zero-consumer)?

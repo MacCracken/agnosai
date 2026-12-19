@@ -238,10 +238,10 @@ For every task, the orchestrator scores each available agent and assigns the bes
 | Tool coverage | 0.35 | Fraction of `required_tools` the agent provides |
 | Complexity alignment | 0.25 | How well agent complexity matches task complexity (`1 - abs(diff) / 3` over low/medium/high; a task with none counts as `medium`) |
 | Domain match | 0.15 | Whether agent and task share the same domain (case-insensitive; either side unset matches) |
-| Personality fit | 0.15 | Always the neutral 0.5 until bhava is ported; reported as `unmeasured` |
+| Personality fit | 0.15 | How high the agent's personality stands in the trait or the group of traits the task asks for; a neutral 0.5 when the agent has none or the task asks for nothing |
 | GPU match | 0.10 | Whether the agent has GPU capability when the task requires it |
 
-Scores range from 0.0 to 1.0, and because personality is fixed at 0.5 the best possible score is 0.925. The agent with the highest score is assigned; on a tie, the one earlier in the roster.
+Scores range from 0.0 to 1.0. With no personality in it, the best possible score is 0.925. The agent with the highest score is assigned; on a tie, the one earlier in the roster.
 
 ```cyr
 # Task context controls what the scorer looks for.
@@ -253,7 +253,11 @@ agnosai_task_with_context(task, str_from("required_tools"), tools);
 agnosai_task_with_context(task, str_from("complexity"), bayan_json_v_str_new(str_from("high")));
 agnosai_task_with_context(task, str_from("domain"), bayan_json_v_str_new(str_from("security")));
 agnosai_task_with_context(task, str_from("gpu_required"), bayan_json_v_bool_new(0));
+agnosai_task_with_context(task, str_from("personality_trait"), bayan_json_v_str_new(str_from("precision")));
 ```
+
+⚠ **This is the library's.** A task in a REST crew request has no `context` member, so a crew posted over HTTP is
+scored on its agents alone.
 
 ⚠ **Context keys are cloned on insert**, so the map owns them — but the tree you
 hand it is stored by reference. Do not build a context value in an arena that is
@@ -281,13 +285,44 @@ var tool = agnosai_selection_tool_coverage(best);   # f64 bits; also _complexity
 #           "candidates": [{"index", "agent_key", "total", "scores": {...}}]}
 # The last argument caps the candidates (0 renders all of them).
 var why = agnosai_selection_to_value_a(a, explained, agents, 10);
-# {"weights": {...}, "unmeasured": ["personality"]}
+# {"weights": {...}, "unmeasured": []}
 var scorer = agnosai_selection_scorer_to_value_a(a);
 ```
 
 The explanation is recomputed from the roster and the task, not recorded during the
 run. It names the agent the runner used because selection depends on nothing else
 today.
+
+### An agent's personality
+
+Since 2.7.0 an agent can have a personality, a [bhava](https://github.com/MacCracken/bhava) profile of fifteen traits,
+each at one of five levels ([ADR 043](../adr/043-an-agents-personality-is-bhavas-copied-and-capped.md)). In a definition or a
+crew request it is a member of the agent:
+
+```json
+{"agent_key": "auditor", "name": "Auditor", "role": "auditor", "goal": "find what is wrong",
+ "personality": {"name": "careful", "traits": {"Precision": "Highest", "Creativity": "Low"}}}
+```
+
+Through the library, build bhava's profile and give the agent a copy:
+
+```cyr
+var p: BhvPersonalityProfile;
+bhv_personality_profile_new(&p, "careful", 7);
+bhv_personality_profile_set_trait(&p, BHV_TRAIT_KIND_PRECISION, BHV_TRAIT_LEVEL_HIGHEST);
+agnosai_agent_with_personality(agent, &p);   # copied into the agent
+bhv_personality_profile_drop(&p);            # yours is still yours to drop
+```
+
+It does three things:
+
+- **The system prompt** gains a `## Personality` section, a fixed sentence for each trait that is not `Balanced`. The
+  profile's name and description are never in it.
+- **The temperature** moves from 0.7. Creativity, curiosity and risk tolerance raise it, precision and confidence lower
+  it, between 0.15 and 1.0.
+- **The score** counts it when the task's context asks: `personality_trait` names one trait (`precision`,
+  `risk_tolerance`), `personality_group` a group (`social`, `cognitive`, `behavioral`, `professional`). A trait wins over a
+  group.
 
 ---
 

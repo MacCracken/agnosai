@@ -174,10 +174,20 @@ fn main() {
       _t_expected(f64_from(1), f64_from(1), f64_from(1), f64_from(1)),
       "a perfectly matched agent scores every factor 1.0");
 
-    # the personality floor means a perfect score is NOT 1.0 — it is
-    # 0.85 + 0.15*0.5 = 0.925 — because bhava is absent
+    # with no personality asked for or had, that factor is its neutral half: 0.85 + 0.15*0.5
     _t_assert_f64(agnosai_score_agent(perfect_agent, perfect_task), _t_ratio(925, 1000),
-      "which is 0.925, not 1.0, since personality contributes its neutral half");
+      "which is 0.925 when no personality is in it");
+    # and with one that is all the task asks for, 1.0 (2.7.0)
+    var keen: BhvPersonalityProfile;
+    bhv_personality_profile_new(&keen, "keen", 4);
+    bhv_personality_profile_set_trait(&keen, BHV_TRAIT_KIND_PRECISION, BHV_TRAIT_LEVEL_HIGHEST);
+    var keen_agent = _t_agent(_t_tools("lint", "test"), "medium", "quality");
+    agnosai_agent_with_personality(keen_agent, &keen);
+    bhv_personality_profile_drop(&keen);
+    var keen_task = _t_task(
+      "{\"required_tools\":[\"lint\",\"test\"],\"complexity\":\"medium\",\"domain\":\"quality\",\
+\"personality_trait\":\"precision\"}");
+    _t_assert_f64(agnosai_score_agent(keen_agent, keen_task), f64_from(1), "and 1.0 when it fits too");
 
     # --- test_no_tools_match ---
     var no_tools = _t_agent(0, "medium", "quality");
@@ -341,9 +351,9 @@ fn main() {
         agnosai_extract_required_tools(_t_task("{\"required_tools\":[\"lint\"]}"))), f64_from(1),
       "an agent carrying tools the task did not ask for still scores full coverage");
 
-    # --- personality is the oracle's None arm ---
+    # --- an agent with no personality ---
     _t_assert_f64(agnosai_personality_score(_t_agent(0, "medium", 0), bare_task),
-      _t_ratio(1, 2), "personality is the neutral 0.5 — bhava defers, so every agent takes None");
+      _t_ratio(1, 2), "is the neutral 0.5");
 
     # --- the score is clamped to 0..1 ---
     var worst = _t_agent(0, "high", "devops");
@@ -574,9 +584,9 @@ fn main() {
       agnosai_weight_personality(), "and personality's");
     var sc_want = str_cat(
       str_from("{\"weights\":{\"tool_coverage\":0.35,\"complexity\":0.25,\"gpu\":0.1,"),
-      str_from("\"domain\":0.15,\"personality\":0.15},\"unmeasured\":[\"personality\"]}"));
+      str_from("\"domain\":0.15,\"personality\":0.15},\"unmeasured\":[]}"));
     assert(str_eq(bayan_json_v_build(sc), sc_want) == 1,
-      "the scorer renders its weights in the fold's order and lists personality as unmeasured");
+      "the scorer renders its weights in the fold's order, and measures them all");
 
     # --- nothing outside the caller's allocator ---
     # Exact: alloc_used sums the global bump's request sizes. This is what bite 1

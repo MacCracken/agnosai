@@ -411,8 +411,13 @@ fn agnosai_crew_to_value(c): i64 {
 }
 
 # Rebuild a crew spec from a bayan JSON value. Returns 0 when the value is not
-# an object or `id` is missing or malformed; every other field is
-# `#[serde(default)]` or required-with-a-default in the oracle.
+# an object, `id` is missing or malformed, or an agent or a task is one it cannot
+# read; every other field is `#[serde(default)]` or required-with-a-default in the
+# oracle.
+#
+# Through 2.6.2 such an agent or task was left out and the rest kept, so a crew ran
+# without it and said nothing. serde refused the spec, and now a misspelt trait
+# makes an agent unreadable (ADR 043), so this does too.
 fn agnosai_crew_from_value(v): i64 {
     if (bayan_json_v_is_obj(v) == 0) { return 0; }
     var id_v = bayan_json_v_obj_get_by_cstr(v, "id");
@@ -431,7 +436,8 @@ fn agnosai_crew_from_value(v): i64 {
         var agents = load64(c + AGN_CREW_AGENTS);
         for (var i = 0; i < bayan_json_v_arr_len(av); i = i + 1) {
             var a = agnosai_agent_from_value(bayan_json_v_arr_get(av, i));
-            if (a != 0) { vec_push(agents, a); }
+            if (a == 0) { return 0; }
+            vec_push(agents, a);
         }
     }
 
@@ -440,7 +446,8 @@ fn agnosai_crew_from_value(v): i64 {
         var tasks = load64(c + AGN_CREW_TASKS);
         for (var j = 0; j < bayan_json_v_arr_len(tv); j = j + 1) {
             var t = agnosai_task_from_value(bayan_json_v_arr_get(tv, j));
-            if (t != 0) { vec_push(tasks, t); }
+            if (t == 0) { return 0; }
+            vec_push(tasks, t);
         }
     }
 

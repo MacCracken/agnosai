@@ -2,9 +2,28 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-18 (the 2.6.2 release gate).
+> Last refreshed: 2026-12-19 (the 2.7.0 release gate).
 
-## Now — 2.6.2
+## Now — 2.7.0
+
+| | |
+|---|---|
+| **version** | **2.7.0** (cut 2026-12-19, `version-bump.sh`'s UTC date): an agent's personality, on bhava (ADR 043), the last of the Rust port. It shapes the agent's system prompt and temperature, and is scored for a task that asks for a trait. One that is not a profile refuses the agent, 422, where any value was ignored; a crew spec with an agent or a task it cannot read is refused, where it was kept without them |
+| **cyrius pin** | **6.7.18**, unchanged |
+| **tests** | **123 suites, 14,426 assertions, 0 failed** under `CYRIUS_DCE=1`, counted from each suite's printed line as well as its exit code, with the 6.7.18 toolchain first on `PATH`. The new suite `personality` (178) checks every trait at every level against bhava's own reader, writer and prompt, the temperature against the Rust line's formula over all 3,125 combinations, that a refusal allocates nothing, and everything that carries an agent: JSON, YAML, presets, packages, crew specs and the crew log. **38 mutants**: 35 killed the first time they ran. Of the 3 that got through, 2 were gaps each closed by a test (a copy whose room runs out at its name, and no description written as an empty one), and 1 a check bayan's own lookup made dead, removed |
+| **coverage** | **99%**: 120/120 files, 2,199/2,209 fns (gate `--min 80`) |
+| **dist** | `dist/agnosai.cyr` 55,975 lines + `dist/agnosai-guard.cyr` 1,115, both v2.7.0, by `wc -l` (2.6.2's read 55,720 and 1,115). Sidecars unchanged. `[lib]` gains `src/personality.cyr`, 129 modules |
+| **binary** | `build/agnosai` **3,472,472 B** (2.6.2: 3,305,600), +5.0%, nearly all of it bhava. aarch64 **8,280,600 B** (7,376,544), +12.3%, not compacted, built and not started. **The native binary, against a stub gateway**, 13 of 13: a crew's request carried the `## Personality` section, neither the profile's name nor its description, and a temperature of 0.4 for a precise agent and 1.0 for the wildest, with 0.7 and no section for one without; one that is no profile was 422 and called no model; a definition with one was 201 with fifteen traits, and `prompts/get` had the section; a crew killed with SIGKILL during its model call was resumed at the next start with its agent's personality; and a SIGTERM exited 0 |
+| **deps** | bhava **3.1.3**, new, the latest tag. The rest unchanged from 2.6.2, and not re-checked against GitHub: the sweep waits for cyrius 6.7 to close (roadmap) |
+| **lock** | `cyrius.lock`: 120 files, 9 commit pins. bhava's are the one file and the one pin added |
+| **gates** | `check-symbols.sh`: 4,038 top-level definitions across 130 files, no duplicates, all prefixed. `check-clean.sh`: fmt and lint 273 files, doc 131, doctest, vet, deny, `deps --verify` 120, lib snapshot 113, generated sources, log lengths 272, dist matches src. Fuzz 4/4. CI replica (ubuntu:26.04, wasmtime 47.0.3, fresh user, all 9 pins from GitHub, `--network host`): 123 suites, 14,272 assertions, 0 failed, coverage 2,199/2,209, the example and `cyrius bench`, and **one step failed, the fuzz harnesses**. `fuzz/crew_request.fcyr`'s seed had a task with no `id`, which the reader had left out of the spec since the harness was written and now refuses, so no sweep had ever read a task. The seeds were made whole, and the steps that touches (toolchain, snapshot, deps, lock, symbols, cleanliness, build, fuzz) **passed in a second fresh container**. Only the two fuzz files changed between the two |
+| **benchmarks** | Interleaved against a 2.6.2 build, with other projects' work on the machine throughout. `core`, `orch` and `rest_crews` whole, five rounds at a load of about 12: median **−0.2%** across 124 rows, 85 within 5%, and rows nothing touched as far out as any. **The rows this could touch, alone**, eight rounds: median **+0.8%** across 13, all within 5%. New rows: `score_agent_personality_trait` 1.11 µs, `_group` 803 ns, `crew_build_system_prompt_personality` 3.18 µs, `agent_from_json_personality` 7.22 µs, `agent_to_json_personality` 21.6 µs. `bench-history.sh` appended 298 rows for 2.7.0 at a load of 9 to 13; both kept-bytes lines read 0 |
+| **memory** | Reading or refusing an agent with a personality keeps nothing outside its allocator, and a refused one nothing at all (`tests/personality.tcyr`). An agent's record is 112 B, from 104; a profile is 40 B and its texts |
+| **build warnings** | Unchanged from 2.6.2: large static data, the DCE note, the two "refusing to overwrite stdlib leaf" lines, and the two `src/tool_loop.cyr` "assigning non-pointer to typed pointer" lines |
+| **consumer** | Not re-run. agnostic pins 2.3.7 and refuses `personality` itself; it resolves bhava from agnosai's manifest once it re-pins |
+| **upstream filings** | Unchanged from 2.6.2: two not committed, bote (MCP client) and hoosh (`temperature`), both left until cyrius 6.7 closes |
+
+### 2.6.2 — the release (2026-12-18)
 
 | | |
 |---|---|

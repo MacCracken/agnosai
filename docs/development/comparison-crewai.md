@@ -90,7 +90,7 @@ Weighted scoring per agent-task pair:
 | Tool coverage | 35% | `|required_tools ∩ agent_tools| / |required_tools|` |
 | Complexity alignment | 25% | How well agent complexity matches task complexity |
 | Domain match | 15% | Domain compatibility |
-| Personality fit | 15% | Neutral 0.5 for every agent until bhava is ported (reported as `unmeasured`) |
+| Personality fit | 15% | The agent's personality against what the task asks of one; 0.5 without either |
 | GPU match | 10% | Hardware capability when task requires it |
 
 `agnosai_explain_selection_a` returns each agent's five component scores beside

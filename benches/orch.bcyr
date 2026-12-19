@@ -824,6 +824,40 @@ fn _b_system_prompt(): i64 {
     return 0;
 }
 
+# `agent` with a personality: three traits off Balanced, as a hand-written one has.
+fn _b_with_personality(agent): i64 {
+    var p: BhvPersonalityProfile;
+    bhv_personality_profile_new(&p, "bench", 5);
+    bhv_personality_profile_set_trait(&p, BHV_TRAIT_KIND_PRECISION, BHV_TRAIT_LEVEL_HIGHEST);
+    bhv_personality_profile_set_trait(&p, BHV_TRAIT_KIND_WARMTH, BHV_TRAIT_LEVEL_HIGH);
+    bhv_personality_profile_set_trait(&p, BHV_TRAIT_KIND_VERBOSITY, BHV_TRAIT_LEVEL_LOW);
+    agnosai_agent_with_personality(agent, &p);
+    bhv_personality_profile_drop(&p);
+    return agent;
+}
+
+# A personality scored for a trait and for a group, and in a prompt (2.7.0, ADR 043). Read against
+# `score_agent_no_context` and `crew_build_system_prompt`.
+fn _b_personality(): i64 {
+    var a = _b_with_personality(_b_scoring_agent(vec_new(), str_from("medium"), 0));
+    var t = agnosai_task_new(str_from("t"));
+    agnosai_task_with_context(t, str_from("personality_trait"), bayan_json_v_str_new(str_from("precision")));
+    _b_score_case(a, t, 300000, "score_agent_personality_trait");
+    var g = agnosai_task_new(str_from("t"));
+    agnosai_task_with_context(g, str_from("personality_group"), bayan_json_v_str_new(str_from("professional")));
+    _b_score_case(a, g, 300000, "score_agent_personality_group");
+
+    var n = 50000;
+    var b = bench_new("crew_build_system_prompt_personality");
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) { _agnosai_crew_build_system_prompt(a); }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
 # The gateway every bench client talks to, already read: three models, so a run measures the
 # selection a task really makes and never a GET.
 fn _b_catalog_get(client, a, path: Str, out_body): i64 {
@@ -2703,6 +2737,7 @@ fn main(): i64 {
     _b_tls_permit("tls_permit_take_give_https", "https://gateway.example/v1/chat/completions");
     _b_tls_permit("tls_permit_take_give_http", "http://127.0.0.1:8088/v1/chat/completions");
     _b_budget_chain();
+    _b_personality();
     return 0;
 }
 

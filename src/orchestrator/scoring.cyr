@@ -10,15 +10,10 @@
 # constants are what runs and what the oracle's own `expected_score` test helper
 # recomputes from, so they are what is ported. The stale rustdoc is not.
 #
-# **Personality always scores 0.5 here.** The oracle reads a bhava
-# `PersonalityProfile` off the agent and maps a trait group or a single trait
-# into 0..1; `core_agent` does not carry that field, because bhava is post-v2 by
-# decision, so every agent takes the oracle's own `else` arm — "no personality →
-# neutral score". This is not an approximation: it is the branch the oracle
-# takes for `personality: None`, which is the only value the default Rust build
-# ever produced, and it is what the oracle's `expected_score` helper hardcodes.
-# When bhava lands, `agnosai_personality_score` is the single function to fill
-# in; nothing else in this module changes.
+# **Personality fit is measured since 2.7.0** (ADR 043): what a task asks of a
+# personality, in its context, against the agent's bhava profile. It is the
+# neutral 0.5 for an agent with no profile and for a task that asks nothing, so
+# neither is worse off for it, and a score is what it was before for both.
 #
 # Scores are f64 bit patterns throughout — the one place in the port where the
 # oracle's arithmetic is genuinely fractional and no integer carrier would be
@@ -85,6 +80,8 @@ var AGN_JK_REQUIRED_TOOLS = str_from("required_tools");
 var AGN_JK_COMPLEXITY = str_from("complexity");
 var AGN_JK_GPU_REQUIRED = str_from("gpu_required");
 var AGN_JK_DOMAIN = str_from("domain");
+var AGN_JK_PERSONALITY_GROUP = str_from("personality_group");
+var AGN_JK_PERSONALITY_TRAIT = str_from("personality_trait");
 
 # Case-insensitive ASCII compare of a Str against a C string — the oracle's
 # `eq_ignore_ascii_case`.
@@ -263,13 +260,49 @@ fn agnosai_domain_score(agent, task): i64 {
     return f64_from(0);
 }
 
-# Personality fit.
+# The member of `n` whose name, as `name_of` gives it, is the string `v` in any case; -1 for none, or
+# for a `v` that is no string.
+fn _agnosai_scoring_member(v, name_of, n): i64 {
+    if (v == 0 || bayan_json_v_is_str(v) == 0) { return 0 - 1; }
+    var s = bayan_json_v_str(v);
+    for (var i = 0; i < n; i = i + 1) {
+        if (_agnosai_scoring_ieq(s, fncall1(name_of, i)) == 1) { return i; }
+    }
+    return 0 - 1;
+}
+
+# Personality fit, 0.0 to 1.0: how high the agent's profile stands in what the task's context asks for.
+# `personality_trait` names one trait (`precision`, `risk_tolerance`), `personality_group` a group of them
+# (`social`, `cognitive`, `behavioral`, `professional`), whose average it takes. A trait wins over a
+# group. Lowest is 0.0, Balanced 0.5, Highest 1.0.
 #
-# Always the oracle's neutral 0.5: see the module header. The bhava-backed
-# `personality_group` / `personality_trait` arms defer with bhava, and this is
-# the single function that changes when it lands.
+# 0.5 for an agent with no personality, a task that asks for neither, and a name bhava does not know.
+#
+# A level is 0 to 4, so the sum over `4 * n` is exact until the one division. The oracle took the
+# average in f32 and widened it.
 fn agnosai_personality_score(agent, task): i64 {
-    return f64_div(f64_from(1), f64_from(2));
+    var half = f64_div(f64_from(1), f64_from(2));
+    var profile = agnosai_agent_personality(agent);
+    if (profile == 0) { return half; }
+    var ctx = agnosai_task_context(task);
+    if (ctx == 0) { return half; }
+
+    var kinds: i64[4];
+    var n = 0;
+    var kind = _agnosai_scoring_member(map_get(ctx, AGN_JK_PERSONALITY_TRAIT), &bhv_trait_kind_str,
+      AGN_PERSONALITY_TRAITS);
+    if (kind >= 0) {
+        kinds[0] = kind;
+        n = 1;
+    } else {
+        n = bhv_trait_group_traits(_agnosai_scoring_member(map_get(ctx, AGN_JK_PERSONALITY_GROUP),
+            &bhv_trait_group_str, BHV_TRAIT_GROUP_COUNT), &kinds);
+    }
+    if (n == 0) { return half; }
+
+    var sum = 0;
+    for (var i = 0; i < n; i = i + 1) { sum = sum + bhv_personality_profile_get_trait(profile, kinds[i]); }
+    return f64_div(f64_from(sum), f64_from(n * BHV_TRAIT_LEVEL_HIGHEST));
 }
 
 # The five component scores folded into one total: weighted, summed, clamped.
@@ -507,8 +540,7 @@ fn agnosai_selection_domain(e): i64 {
     return load64(e + AGN_SEL_DOMAIN);
 }
 
-# An explained entry's personality score, as an f64 bit pattern. Always the
-# neutral 0.5 until bhava is ported; see the module header.
+# An explained entry's personality score, as an f64 bit pattern.
 fn agnosai_selection_personality(e): i64 {
     return load64(e + AGN_SEL_PERSONALITY);
 }
@@ -582,7 +614,7 @@ fn _agnosai_selection_candidate_a(a, e, agents): i64 {
 # `limit`, and `candidate_count` always says how many there were.
 #
 # Agnosai renders this rather than each consumer, so the factor names stay the
-# engine's when they change (bhava's personality is the first expected change).
+# engine's when they change.
 # The floats are the raw f64s, not rounded, so Σ weight × score over the scorer's
 # weights, in the order listed, reproduces `total` exactly.
 #
@@ -620,11 +652,10 @@ fn agnosai_selection_to_value_a(a, explained, agents, limit): i64 {
 # cannot measure yet.
 #
 #     {"weights": {"tool_coverage", "complexity", "gpu", "domain", "personality"},
-#      "unmeasured": ["personality"]}
+#      "unmeasured": []}
 #
-# Personality is scored, at its neutral 0.5, so every total still adds up; it is
-# listed as unmeasured because no agent can score anything else until bhava is
-# ported. 0 when `a` is exhausted.
+# Every factor is measured since 2.7.0, which measured the last, personality. The
+# member stays, as a consumer renders it. 0 when `a` is exhausted.
 fn agnosai_selection_scorer_to_value_a(a): i64 {
     var obj = bayan_json_v_obj_new_a(a);
     if (obj == 0) { return 0; }
@@ -635,9 +666,6 @@ fn agnosai_selection_scorer_to_value_a(a): i64 {
     }
     var unmeasured = bayan_json_v_arr_new_a(a);
     if (unmeasured == 0) { return 0; }
-    var p = bayan_json_v_str_new_a(a, AGN_JK_PERSONALITY);
-    if (p == 0) { return 0; }
-    if (bayan_json_v_arr_push_a(a, unmeasured, p) < 0) { return 0; }
     if (_agnosai_selection_set_a(a, obj, AGN_JK_UNMEASURED, unmeasured) < 0) { return 0; }
     return obj;
 }

@@ -48,16 +48,9 @@
 # algorithm that drift. `run_dag` in bite 16 calls the scheduler's directly.
 # Its tests already live in `tests/orch_scheduler.tcyr` and are not duplicated.
 #
-# **`mood_adjusted_temperature` (crew_runner.rs:985) is not ported yet.** It
-# takes a `bhava::traits::PersonalityProfile`, and bhava has no Cyrius port yet
-# (roadmap B5) — the
-# same reason `src/orchestrator/scoring.cyr`'s personality score is pinned at the
-# oracle's `None` arm. It is unreachable rather than merely unported: nothing
-# can supply a profile, because `AgentDefinition`'s `personality` field is not
-# in the ported struct at all (`src/core/agent.cyr` has no
-# `agnosai_agent_personality`). Porting the arithmetic now would mean writing
-# f64 clamp code that no caller can reach and no test can honestly exercise.
-# When bhava lands, this and `agnosai_personality_score` come back together.
+# **`mood_adjusted_temperature` (crew_runner.rs:985) is `_agnosai_crew_temperature_milli`**
+# (2.7.0, ADR 043), in the port's integer thousandths, which hold every value the
+# oracle's f64 sum takes, and capped at 1.0 where the oracle clamped to 0.1–1.5.
 #
 # ## Three provider vocabularies that are NOT the same list
 #
@@ -207,13 +200,12 @@ fn _agnosai_crew_pick_best_agent_a(a, agents, task, sc): i64 {
 # `You are {name}, a {role}.` produces "a engineer" for a vowel-initial role.
 # That is the oracle's output and it stays; a test pins it so nobody "fixes" it.
 #
-# The oracle has a fifth block after tools: when `agent.personality` is set it
-# appends a single `\n` (not `\n\n`) plus `profile.compose_prompt()`. That block
-# is **unreachable in this port** — bhava is deferred (roadmap.md, *What agnosai
-# is* and D2; port-plan.md:219) and the ported
-# `AgentDefinition` has no personality field — so it is not written here. It is
-# the only part of this function that is not ported, and it comes back with
-# bhava alongside `agnosai_personality_score`.
+# The fifth section, after tools, is the agent's personality (2.7.0, ADR 043): bhava's
+# `## Personality` heading and one sentence for each trait that is not Balanced, and
+# nothing for a profile whose every trait is. **Only bhava's own fixed sentences go in.**
+# A profile's name and description are the caller's text and reach no model. It is
+# separated and ended as every other section is, where the oracle set it off with one
+# `\n` and left one after it.
 fn _agnosai_crew_build_system_prompt(agent): i64 {
     return _agnosai_crew_build_system_prompt_a(default_alloc(), agent);
 }
@@ -250,6 +242,17 @@ fn _agnosai_crew_build_system_prompt_a(a, agent): i64 {
         for (var i = 0; i < vec_len(tools); i = i + 1) {
             if (i > 0) { str_builder_add_cstr_a(a, sb, ", "); }
             str_builder_add_a(a, sb, vec_get(tools, i));
+        }
+    }
+
+    var profile = agnosai_agent_personality(agent);
+    if (profile != 0) {
+        var says: i64[AGN_PERSONALITY_TRAITS];
+        var n = bhv_personality_profile_behavioral_instructions(profile, &says);
+        if (n > 0) { str_builder_add_cstr_a(a, sb, "\n\n## Personality\n"); }
+        for (var i = 0; i < n; i = i + 1) {
+            str_builder_add_cstr_a(a, sb, "\n- ");
+            str_builder_add_cstr_a(a, sb, says[i]);
         }
     }
 
@@ -417,6 +420,32 @@ fn _agnosai_crew_reselect_a(a, client, agent, model: Str, err: Str, tools): Str 
 
 # The oracle's base temperature, in the port's integer thousandths.
 var AGNOSAI_CREW_TEMPERATURE_MILLI = 700;
+
+# The most a personality may raise it to, 1.0 (ADR 043): not every model that takes a temperature takes
+# a higher one.
+var AGNOSAI_CREW_TEMPERATURE_MAX_MILLI = 1000;
+
+# How far `kind` is from Balanced in `profile`, -2 to 2.
+fn _agnosai_crew_lean(profile, kind): i64 {
+    return bhv_personality_profile_get_trait(profile, kind) - BHV_TRAIT_LEVEL_BALANCED;
+}
+
+# The temperature `agent`'s tasks are asked at, in thousandths: the base, moved by its personality.
+# Creativity, curiosity and risk tolerance raise it, precision and confidence lower it, each by so much
+# a level. 150 to 1000; the base with no agent, no personality, or a Balanced one.
+fn _agnosai_crew_temperature_milli(agent): i64 {
+    if (agent == 0) { return AGNOSAI_CREW_TEMPERATURE_MILLI; }
+    var p = agnosai_agent_personality(agent);
+    if (p == 0) { return AGNOSAI_CREW_TEMPERATURE_MILLI; }
+    var t = AGNOSAI_CREW_TEMPERATURE_MILLI;
+    t = t + 75 * _agnosai_crew_lean(p, BHV_TRAIT_KIND_CREATIVITY) + 50 * _agnosai_crew_lean(p,
+      BHV_TRAIT_KIND_CURIOSITY);
+    t = t + 50 * _agnosai_crew_lean(p, BHV_TRAIT_KIND_RISK_TOLERANCE);
+    t = t - 75 * _agnosai_crew_lean(p, BHV_TRAIT_KIND_PRECISION) - 25 * _agnosai_crew_lean(p,
+      BHV_TRAIT_KIND_CONFIDENCE);
+    if (t > AGNOSAI_CREW_TEMPERATURE_MAX_MILLI) { return AGNOSAI_CREW_TEMPERATURE_MAX_MILLI; }
+    return t;
+}
 
 # The temperature a validation retry drops to — the oracle's 0.1.
 var AGNOSAI_CREW_RETRY_TEMPERATURE_MILLI = 100;
@@ -621,9 +650,8 @@ fn _agnosai_crew_user_message_a(a, task): i64 {
 # carries only `messages`, so the fold happens here — system first, then the
 # context preamble pair, then the user turn.
 #
-# Temperature is the flat base: `mood_adjusted_temperature` needs a bhava
-# profile and the ported `AgentDefinition` has no personality field, so the
-# oracle's adjustment arm is unreachable. See the module header.
+# Temperature is the base, moved by the agent's personality
+# (`_agnosai_crew_temperature_milli`). A validation retry then sets its own.
 #
 # `user_msg` of 0 means "derive it from the task"; a validation retry passes the
 # rebuilt prompt instead. Rebuilding the whole request per retry rather than
@@ -722,7 +750,7 @@ fn _agnosai_crew_build_request_a(a, task, agent, model: Str, user_msg: Str): i64
     if (turn == 0) { turn = _agnosai_crew_user_message_a(a, task); }
     agnosai_inference_request_say(req, AGNOSAI_ROLE_USER, turn);
     agnosai_inference_request_with_max_tokens(req, AGNOSAI_CREW_MAX_TOKENS);
-    agnosai_inference_request_with_temperature_milli(req, AGNOSAI_CREW_TEMPERATURE_MILLI);
+    agnosai_inference_request_with_temperature_milli(req, _agnosai_crew_temperature_milli(agent));
     return req;
 }
 

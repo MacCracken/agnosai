@@ -6,7 +6,7 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.6.2 (2026-12-18).** The 2.7.x line was re-planned that day, when bhava's Cyrius port was out.
+**Status as of 2.7.0 (2026-12-19).** Nothing of the Rust line is left to port.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
 given a number: it is listed under [*Waiting on another project*](#waiting-on-another-project), with its filed issue,
@@ -20,9 +20,8 @@ Provider-agnostic agent orchestration in Cyrius: crews, tasks, tools, delegation
 (`rust-old/`), at parity with it and past it. A library with a binary (design principle 5), and every deliberate
 divergence from the Rust line's wire carries an ADR.
 
-**The one carve-out ends at 2.7.0.** An agent's `personality` was the only item the user ever set aside, because bhava
-had no Cyrius port to depend on. bhava 3.1.3 is that port, so 2.7.0 brings `personality` over. Until then the wire
-emits `null`, as the default Rust build did.
+**There is no carve-out.** An agent's `personality` was the only item the user ever set aside, until bhava had a Cyrius
+port, and 2.7.0 brought it over.
 
 ## Design principles
 
@@ -50,7 +49,6 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 | Release | What it does |
 |---|---|
-| **2.7.0** | An agent's personality, on bhava: the last of the Rust port |
 | **2.7.1** | Delete `rust-old/` |
 | **2.7.2** | Tests and benchmarks for what nothing covers yet |
 | **2.7.3** | Benchmark levels that measure the code, not the heap |
@@ -130,62 +128,15 @@ span's ids; and `AGNOSAI_OTEL_INBOUND` says whether a caller's trace is joined, 
 
 ### 2.7.x — the end of the Rust port, then quality
 
-#### 2.7.0 — an agent's personality, on bhava
-
-**What is owed is small.** The Rust line called bhava's `traits` in four places: the agent's field, the system prompt,
-the temperature, and the score. Its `Cargo.toml` also turned on `mood`, `archetype` and `sentiment`, and nothing in the
-tree called them, so none of those is owed.
-
-**bhava 3.1.3 has every call it needs**, on the same cyrius pin (6.7.18). Checked 2026-12-18 by building a copy of
-2.6.1 with `[deps.bhava]` at tag `3.1.3`, `dist/bhava.cyr`: both targets build, no name is defined twice, and no `lib/`
-module is downgraded. It costs 162,656 B of binary (+5.0%; aarch64 +13%), before any agnosai code calls it, and 1 to 2 s
-of CPU per compile. A bundle of bhava's traits alone would save about 49 KB of that and no compile time that could be
-measured, so it is not worth asking for.
-
-- **The agent's field.** `agnosai_agent_with_personality` and `agnosai_agent_personality`; the record grows from 104 to
-  112 bytes. **The profile's name and description must live in the agent's allocator.** bhava allocates them on the
-  freelist and wants them dropped, and an agent in an arena is never dropped, so each would leak. Read the profile,
-  copy its texts into the agent's allocator, and drop bhava's. The two places that copy an agent record
-  (`_agnosai_crew_writer_a`, `agnosai_worker_within_a`) then share it safely.
-- **On the wire.** `personality` is read and written as the Rust line's serde did: `name`, `description`, and `traits`,
-  a map of trait name to level (`{"Warmth": "High"}`), where a trait left out is `Balanced`. Unset stays `null`.
-  ⚠ **A behaviour change:** a malformed one refuses the agent, 422 on the routes, as the Rust line did. Through 2.6.1
-  any `personality` is accepted and ignored, and `tests/core_agent.tcyr` asserts it.
-- **A cap on its size, before bhava reads it.** A 1 MiB hostile profile cost about 70 MB and 180 ms to refuse (measured
-  2026-12-18), and the server takes 10 MiB bodies. A real one is about 400 bytes.
-- **The system prompt.** bhava's `## Personality` block after the tools, at most 1,283 bytes. Only bhava's own fixed
-  sentences go in it: the profile's name and description never reach a model, so they are no injection surface. MCP's
-  `prompts/get` gets the block too, since it renders with the same function. Set it off with a blank line like every
-  other section; the Rust line used a single newline.
-- **The temperature.** In thousandths, from each trait's level (−2 to 2): 700 + 75 creativity + 50 curiosity + 50 risk
-  tolerance − 75 precision − 25 confidence. That equals the Rust line's f64 formula on all 3,125 combinations. It spans
-  0.15 to 1.25, so the Rust line's clamp to 0.1–1.5 could never fire. **Cap it at 1.0 instead** (140 combinations go
-  over), as not every model that takes a temperature takes one above 1.0. ⚠ That is from memory for Anthropic's older
-  models, whose reference no longer lists the parameter: confirm it before the ADR says so. A validation retry keeps
-  its 0.1.
-- **The score.** `agnosai_personality_score` is the one function that changes. It reads `personality_group` (`social`,
-  `cognitive`, `behavioral`, `professional`) and `personality_trait` from a task's context, in any case; a trait wins
-  over a group, and an unknown name is ignored. With no profile, or neither key, it stays 0.5. A perfect match can now
-  score 1.0 where 0.925 was the most, and the scorer's `unmeasured` becomes `[]`, which agnostic renders. Selection is
-  still a pure function of roster and task, so an explanation is still recomputed exactly.
-- **What carries an agent already.** The crew log and its resume, packages and definition files all go through the
-  agent's JSON, so each needs a test rather than code: a crew resumed from its log keeps its agents' personalities, and
-  a log from before 2.7.0 (`null`) still reads.
-- **An ADR** for the refusal, the cap on the profile, the blank line and the 1.0 ceiling, which all differ from 2.6.1 or
-  the Rust line. Benchmarks for a score, a prompt and an agent read with a profile.
-- **The text that says bhava is missing**: the headers of `src/core/agent.cyr`, `src/core/mod.cyr`,
-  `src/orchestrator/mod.cyr`, `scoring.cyr` and `crew_runner.cyr`; `docs/guides/crew-patterns.md` and
-  `api-reference.md`; `docs/architecture/overview.md`; `comparison-crewai.md`, `known-unreachable.md`, `threat-model.md`
-  and `cyrius-port-plan.md`.
-
-**What it gives others.** agnostic refuses `personality` itself today (`src/engine/agentdef.cyr`, "the engine does not
-model it") and can take it once it re-pins; bhava reaches it through agnosai's sidecar, as majra does. bhava's roadmap
-has one open 3.0.0 item, and it is this release.
+2.7.0 brought over an agent's personality, on bhava, the last of the Rust port
+([ADR 043](../adr/043-an-agents-personality-is-bhavas-copied-and-capped.md)): it shapes the agent's system prompt and its
+temperature, and is scored for a task that asks for a trait. agnostic refuses `personality` itself today
+(`src/engine/agentdef.cyr`) and can take it once it re-pins.
 
 #### 2.7.1 — delete `rust-old/`
 
-The user's call is that it goes once every Rust porting item is done (*Settled decisions*). `personality`, at 2.7.0, is
-the only one left, so this follows it. Every Rust spec stays reachable after:
+The user's call is that it goes once every Rust porting item is done (*Settled decisions*). `personality`, the last, shipped
+in 2.7.0. Every Rust spec stays reachable after:
 `git show 2.1.0:rust-old/src/<path>`.
 
 - [ ] `git rm -r rust-old`, then delete the ignored `rust-old/target/` (~13 GB) from disk, which `git rm` leaves.
@@ -273,17 +224,18 @@ request to raise only if a definition file needs one, and it is not owed.
 
 ### When cyrius 6.7 closes: the toolchain, the dependencies, and six fixes to take up
 
-The user's timing (2026-12-18): leave the upstream reports until agnosai has moved to a later cyrius and taken another
-round of dependency updates, when 6.7 closes. In order:
+The user's timing (2026-12-18): all of this waits, the upstream reports with it, until 6.7 is closed out. The sweep is
+then done once; done now, it would be done again two cyrius releases later. In order:
 
-1. Move the cyrius pin from 6.7.18 to the last 6.7 release.
-2. Update the pinned dependencies, each to a release built on the same sigil as that cyrius.
+1. Sweep the dependencies onto the last 6.7 release. What that breaks is reviewed, and repaired in each project's next
+   release.
+2. Move agnosai's pin from 6.7.18 to that cyrius, and take those dependency releases with it.
 3. Check each report again on the result. One that still holds is for the user to commit in its project; one that is
    fixed leaves this file.
 
 **Six of the eight reports are fixed already**, found 2026-12-18 while writing this down: sigil, sandhi and bayan each
 published theirs on 2026-12-07 and archived the report. cyrius 6.7.21 carries all six and 6.7.18 carries none, so they
-arrive with step 1. None has been tried in agnosai. Told this the same day, the user kept the timing: the pin does not
+arrive with step 2. None has been tried in agnosai. Told this the same day, the user kept the timing: the pin does not
 move early for them. What each leaves agnosai to do:
 
 | What agnosai gains | Fixed in | agnosai's half |
@@ -305,6 +257,7 @@ move early for them. What each leaves agnosai to do:
 | **Who owns the MCP client: bote, or agnosai and agnostic?** | Before remote MCP tools | bote's roadmap lists an MCP client as a non-goal (`docs/development/roadmap.md:206`), its own consumer audit lists it as a gap daimon and thoth want (G10), and agnosai and agnostic settled on 2026-10-07 that it is bote's. The bote filing above states all three |
 | **Require hoosh 2.10.2 or newer?** | Any time | It would drop three workarounds for older gateways. `_agnosai_hoosh_detail_a`'s raw scan of an error body that is not JSON. `_AGN_CAT_REREAD_MS`'s ration on re-reading the catalog, which 2.3.3 also applies to a task with tools on a list where nothing takes them: hoosh 2.10.2 holds the catalog's body, so a GET no longer grows its heap. And `_agnosai_model_is_chat`'s twelve words, which on 2.10.2 only repeat what hoosh already did (ADR 030's addendum). ADR 030's price rule stays either way, for models hoosh has no row for. **Since 2.3.8 the floor would be 2.10.3**: a chat call sends `traceparent`, and a gateway before 2.10.3 takes its parent-id as its own span id, repeating the chat span's in one trace (ADR 023's 2.3.8 addendum) |
 | **Make CI's Lockfile step fail on a drifted lock (`cyrius deps --locked`)?** | Any time | `CLAUDE.md` has CI resolve the lock rather than audit a committed one. Since cyrius 6.7.6 a plain local `cyrius deps` writes the same 8-pin lock CI does, so `--locked` would now catch a tag that moved upstream. Adopting it changes the policy that file states |
+| **Should a task in a crew request carry a `context`?** | Any time | The scorer reads what a task needs from its context: tools, complexity, domain, a GPU and, since 2.7.0, a personality's trait or group. The route's task has no such member, and the Rust line's had none, so a crew posted over HTTP is picked for by its agents alone, and the earliest in the roster wins most ties. Only a crew built through the library can ask |
 | **Should the server run crews for tenants?** | Before the server takes requests for more than one party | 2.4.1 gave the orchestrator tenants (ADR 033), and agnostic, which has its own, can name one per crew. The server has none: who a request runs for would have to come from its JWT, which says nothing of a tenant today, and a tenant registry would need configuring. Until then, each server's crews share its per-crew budget and its turns |
 | **Note the 2.1.5 exception in the CHANGELOG, or change its policy line?** | Any time | `CHANGELOG.md:6` claims Semantic Versioning, but 2.1.5 shipped a `### Breaking` section under a patch number (*Settled decisions*) and neither says so |
 
@@ -321,9 +274,8 @@ lives.
 - **`rate_limit` is mounted by default** (2026-08-13). 100 req/s per client key, burst 200; `AGNOSAI_RATE_LIMIT=0`
   restores the oracle's exact wire. The user's reason, verbatim: *"agnosai ships safe-by-default for operators who
   don't read docs; cause most people and even agents TLDR."* [ADR 021](../adr/021-rate-limit-mounted-by-default.md).
-- **`personality` was deferred, never dropped, and is 2.7.0** (recorded 2026-08-07, re-affirmed 2026-08-13; the
-  release set 2026-12-18, the user). It waited on bhava's Cyrius port, which is out. Until 2.7.0 the wire emits `null`.
-  [`cyrius-port-plan.md`](cyrius-port-plan.md) (:297, :380) still says bhava is not ported, and 2.7.0 corrects it.
+- **`personality` was deferred, never dropped, and shipped in 2.7.0** (recorded 2026-08-07, re-affirmed 2026-08-13, the
+  release set 2026-12-18, the user; ADR 043).
 - **`builtin_presets()` stays cold** (2026-08-13). No memoization; the oracle's shape stands
   (`rust-old/src/definitions/loader.rs:122` has no cache either) and no ADR is owed. The user's reason, verbatim:
   *"presets can be cold; as agent might get different instruction sets than presets and seems a waste of speed
@@ -441,7 +393,7 @@ then, in the CHANGELOG, `state.md` and five benchmark headers, means 2.7.2 where
 
 | Code | Now |
 |---|---|
-| B5 | 2.7.0, `personality` |
+| B5 | shipped in 2.7.0, `personality` (ADR 043) |
 | B6 | shipped in 2.4.1, budgets and caps (ADR 033) |
 | B7 | shipped in 2.6.2, the tracing export (ADR 042); its items 8 and 9 in 2.3.0 |
 | B8 | shipped in 2.6.1, server edges (ADR 041); RSA over 4096 bits is *Waiting on another project* |

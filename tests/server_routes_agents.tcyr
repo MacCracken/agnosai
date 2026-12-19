@@ -52,6 +52,34 @@ fn _t_state(): i64 {
       agnosai_approval_gate_new());
 }
 
+# A valid definition body whose `personality` is `p`.
+fn _t_body_with(p): Str {
+    return str_cat(str_cat(str_from(
+          "{\"agent_key\":\"writer\",\"name\":\"Writer\",\"role\":\"author\",\"goal\":\"write\",\"personality\":"),
+        str_from(p)), str_from("}"));
+}
+
+# A definition's personality is stored, answered and listed; one that is not a profile is 422 (2.7.0).
+fn _t_create_with_personality(): i64 {
+    var s = _t_state();
+    var ok = agnosai_route_create_definition(s, _t_body_with("{\"name\":\"Ada\",\"traits\":{\"Humor\":\"Low\"}}"));
+    assert_eq(agnosai_route_status(ok), AGNOSAI_HTTP_CREATED, "a definition with a personality is 201");
+    var pv = bayan_json_v_obj_get_by_cstr(agnosai_route_body(ok), "personality");
+    var tv = bayan_json_v_obj_get_by_cstr(pv, "traits");
+    assert_eq(bayan_json_v_obj_len(tv), 15, "answered with every trait");
+    assert(str_eq_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(tv, "Humor")), "Low") == 1, "the one it named");
+    assert(str_eq_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(tv, "Warmth")), "Balanced") == 1,
+      "and the rest Balanced");
+    var listed = bayan_json_v_arr_get(agnosai_route_body(agnosai_route_list_definitions(s)), 0);
+    assert_eq(bayan_json_v_is_obj(bayan_json_v_obj_get_by_cstr(listed, "personality")), 1, "and listed with it");
+
+    var bad = agnosai_route_create_definition(s, _t_body_with("{\"name\":\"Ada\",\"traits\":{\"Wit\":\"High\"}}"));
+    assert_eq(agnosai_route_status(bad), AGNOSAI_HTTP_UNPROCESSABLE, "a trait nobody has is 422");
+    assert_eq(agnosai_route_status(agnosai_route_create_definition(s, _t_body_with("null"))), AGNOSAI_HTTP_CREATED,
+      "null is none, as it was");
+    return 0;
+}
+
 # A minimal valid definition body — the four fields serde requires.
 fn _t_valid_body(): Str {
     return str_from("{\"agent_key\":\"writer\",\"name\":\"Writer\",\"role\":\"author\",\"goal\":\"write\"}");
@@ -249,6 +277,7 @@ fn _t_rejections_never_store(): i64 {
     agnosai_route_create_definition(s, str_from("{\"not\":\"valid\"}"));
     agnosai_route_create_definition(s, str_from("[]"));
     agnosai_route_create_definition(s, str_from("{\"agent_key\":\"k\"}"));
+    agnosai_route_create_definition(s, _t_body_with("{\"openness\":0.8}"));
     assert(agnosai_app_state_definition_count(s) == 0,
       "no rejected body left anything in the map");
     assert(bayan_json_v_arr_len(agnosai_route_body(agnosai_route_list_definitions(s))) == 0,
@@ -370,6 +399,7 @@ fn main(): i64 {
     _t_create_then_list();
     _t_create_preserves_optional_fields();
     _t_rejections_never_store();
+    _t_create_with_personality();
     _t_agent_constructors_take_an_allocator();
     _t_stored_definition_owns_its_strings();
     _t_create_definition_through_an_arena();

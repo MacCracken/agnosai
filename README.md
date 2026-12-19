@@ -15,7 +15,7 @@ AgnosAI replaces Python/CrewAI orchestration with a compiled Cyrius binary -- re
 | Problem with Python/CrewAI | AgnosAI |
 |---|---|
 | GIL serializes concurrent crews | Real OS threads via the sandhi worker pool |
-| 200+ transitive dependencies | 6 curated Cyrius packages + a pinned stdlib snapshot |
+| 200+ transitive dependencies | 7 curated Cyrius packages + a pinned stdlib snapshot |
 | 1.5 GB container image | <50 MB static binary |
 | 15-30s boot time | <2s to agent-ready |
 | No fleet awareness | Native multi-node distribution |

@@ -4,21 +4,18 @@
 # Origin: rust-old/src/core/agent.rs
 #
 # Port notes (divergences from the Rust shape, all deliberate):
-#   * **`personality` is not ported yet.** It needs bhava, which has no Cyrius
-#     port yet (roadmap B5), so there is no field and no `with_personality`. The
-#     wire form still emits
-#     `"personality": null`, which is exactly what the default Rust build
-#     emitted (bhava is a hard dep there, so the `Option` was always present
-#     and always `None` unless explicitly set). Incoming `personality` is
-#     accepted and ignored. This keeps the default-build wire shape byte-exact
-#     rather than changing the shape — port plan open question 2, resolved the
-#     conservative way; say so if you want the field dropped from the wire.
+#   * **`personality` is bhava's profile** (2.7.0, ADR 043), 0 when unset and then
+#     null on the wire. `src/personality.cyr` reads and writes it, and keeps it in
+#     the agent's allocator. One that is not a profile refuses the agent, as serde
+#     did; through 2.6.2 any value was accepted and ignored.
 #   * `Option<String>` fields are 0 when absent; `gpu_memory_min_mb` uses
 #     AGNOSAI_NO_LIMIT, matching core_resource's convention.
 #   * `from_json` returns 0 rather than a `Result`. The four required fields
 #     (`agent_key`, `name`, `role`, `goal`) are genuinely required — the oracle
 #     has no `#[serde(default)]` on them, so a missing one is a parse failure.
 # =========================================================================
+
+include "src/personality.cyr"
 
 # Runtime state of an agent instance.
 enum AgnosaiAgentState {
@@ -30,7 +27,7 @@ enum AgnosaiAgentState {
     AGNOSAI_AGENT_FAILED = 5;
 }
 
-# AgentDefinition heap layout — 104 bytes.
+# AgentDefinition heap layout — 112 bytes.
 enum AgnosaiAgentDefOff {
     AGN_AGENT_KEY = 0;
     AGN_AGENT_NAME = 8;
@@ -45,7 +42,8 @@ enum AgnosaiAgentDefOff {
     AGN_AGENT_GPU_PREFERRED = 80;
     AGN_AGENT_GPU_MEMORY_MIN_MB = 88;
     AGN_AGENT_HARDWARE = 96;
-    AGN_AGENT_SIZE = 104;
+    AGN_AGENT_PERSONALITY = 104;
+    AGN_AGENT_SIZE = 112;
 }
 
 # The default complexity, interned at load: every agent built shares it, and nothing writes
@@ -104,6 +102,7 @@ fn agnosai_agent_new_a(al, agent_key: Str, role: Str, goal: Str): i64 {
     store64(a + AGN_AGENT_GPU_PREFERRED, 0);
     store64(a + AGN_AGENT_GPU_MEMORY_MIN_MB, AGNOSAI_NO_LIMIT);
     store64(a + AGN_AGENT_HARDWARE, 0);
+    store64(a + AGN_AGENT_PERSONALITY, 0);
     return a;
 }
 
@@ -165,6 +164,26 @@ fn agnosai_agent_with_gpu(a, required, preferred, memory_min_mb): i64 {
     store64(a + AGN_AGENT_GPU_PREFERRED, preferred);
     store64(a + AGN_AGENT_GPU_MEMORY_MIN_MB, memory_min_mb);
     return a;
+}
+
+# Give agent `a` a copy of the bhava profile `profile` in `al`, the agent's own allocator, or take its
+# personality away with 0. Returns the agent, or 0 when `al` is exhausted, with the agent as it was.
+#
+# **`profile` stays the caller's**, to drop when it is done: an agent is never dropped, so it can own
+# nothing that must be (2.7.0, ADR 043).
+fn agnosai_agent_with_personality_a(al, a, profile): i64 {
+    var c = 0;
+    if (profile != 0) {
+        c = agnosai_personality_copy_a(al, profile);
+        if (c == 0) { return 0; }
+    }
+    store64(a + AGN_AGENT_PERSONALITY, c);
+    return a;
+}
+
+# `agnosai_agent_with_personality_a` for an agent on the global heap.
+fn agnosai_agent_with_personality(a, profile): i64 {
+    return agnosai_agent_with_personality_a(default_alloc(), a, profile);
 }
 
 # Unique key identifying this agent type.
@@ -232,6 +251,12 @@ fn agnosai_agent_hardware(a): i64 {
     return load64(a + AGN_AGENT_HARDWARE);
 }
 
+# The agent's personality, a `BhvPersonalityProfile` to read, or 0 when unset. Never bhava's to drop or
+# rename: see `src/personality.cyr`.
+fn agnosai_agent_personality(a): i64 {
+    return load64(a + AGN_AGENT_PERSONALITY);
+}
+
 # The agent's hardware requirement.
 #
 # Prefers the explicit `hardware` field; otherwise falls back to the legacy GPU
@@ -254,7 +279,7 @@ fn agnosai_agent_hardware_requirement(a): i64 {
 }
 
 # The agent definition as a bayan JSON value, fields in declaration order.
-# `personality` is emitted as null — see the module note.
+# `personality` is null when there is none.
 fn agnosai_agent_to_value_a(_al, a): i64 {
     var obj = bayan_json_v_obj_new_a(_al);
     bayan_json_v_obj_set_a(_al, obj, str_from_a(_al, "agent_key"),
@@ -290,7 +315,10 @@ fn agnosai_agent_to_value_a(_al, a): i64 {
     if (hw != 0) { hw_v = agnosai_hw_requirement_to_value_a(_al, hw); }
     bayan_json_v_obj_set_a(_al, obj, str_from_a(_al, "hardware"), hw_v);
 
-    bayan_json_v_obj_set_a(_al, obj, str_from_a(_al, "personality"), bayan_json_v_null_a(_al));
+    var pers = load64(a + AGN_AGENT_PERSONALITY);
+    var pers_v = 0;
+    if (pers == 0) { pers_v = bayan_json_v_null_a(_al); } else { pers_v = agnosai_personality_to_value_a(_al, pers); }
+    bayan_json_v_obj_set_a(_al, obj, str_from_a(_al, "personality"), pers_v);
     return obj;
 }
 
@@ -300,7 +328,8 @@ fn agnosai_agent_to_value(a): i64 {
 }
 
 # Rebuild an agent definition from a bayan JSON value. Returns 0 when the value
-# is not an object or any of the four required fields is missing.
+# is not an object, any of the four required fields is missing, or `personality` is neither null nor a
+# profile (2.7.0). A refused agent allocates nothing in `al`.
 fn agnosai_agent_from_value_a(al, v): i64 {
     if (bayan_json_v_is_obj(v) == 0) { return 0; }
 
@@ -311,6 +340,14 @@ fn agnosai_agent_from_value_a(al, v): i64 {
     if (key_v == 0 || name_v == 0 || role_v == 0 || goal_v == 0) { return 0; }
     if (bayan_json_v_is_str(key_v) == 0 || bayan_json_v_is_str(name_v) == 0) { return 0; }
     if (bayan_json_v_is_str(role_v) == 0 || bayan_json_v_is_str(goal_v) == 0) { return 0; }
+
+    var pers_v = bayan_json_v_obj_get_by_cstr(v, "personality");
+    var has_pers = 0;
+    var pers: BhvPersonalityProfile;
+    if (pers_v != 0 && bayan_json_v_is_null(pers_v) == 0) {
+        if (agnosai_personality_read(pers_v, &pers) == 0) { return 0; }
+        has_pers = 1;
+    }
 
     var a = agnosai_agent_new_a(al, str_clone_a(al, bayan_json_v_str(key_v)),
       str_clone_a(al, bayan_json_v_str(role_v)), str_clone_a(al, bayan_json_v_str(goal_v)));
@@ -355,6 +392,7 @@ fn agnosai_agent_from_value_a(al, v): i64 {
     if (hv != 0 && bayan_json_v_is_obj(hv) == 1) {
         store64(a + AGN_AGENT_HARDWARE, agnosai_hw_requirement_from_value_a(al, hv));
     }
+    if (has_pers == 1) { return agnosai_agent_with_personality_a(al, a, &pers); }
     return a;
 }
 

@@ -1,0 +1,156 @@
+# =========================================================================
+# personality — an agent's personality, read, written and kept (2.7.0, ADR 043).
+#
+# No oracle module: the Rust line let serde derive this on bhava's `PersonalityProfile`. The record,
+# its fifteen traits, their five levels and the names of all of them are bhava's
+# (`BhvPersonalityProfile`); this is the part between it and an agent.
+#
+# **A profile an agent holds lives in the agent's allocator, texts and all, and is never dropped.**
+# bhava keeps a profile's name and description on the freelist and wants them given back with
+# `bhv_personality_profile_drop`, and nothing drops an agent: one in an arena goes with the arena. So
+# what is here copies, and what it hands out is read and never passed to bhava's `drop`, `set_name` or
+# `set_description`, which would free a block the freelist does not own.
+#
+# **The wire form is serde's**: `name`, `description`, which is null when there is none, and `traits`,
+# a map of trait to level, where a trait left out is `Balanced`. It is read from the tree the body was
+# already parsed into, not by bhava's own reader, which would render and parse it a second time, at
+# about 70 bytes of heap a byte for a hostile one.
+#
+# =========================================================================
+
+# The member names it shares with a task and an agent.
+include "src/core/json.cyr"
+
+# How many traits and levels there are, as bhava's.
+enum AgnosaiPersonalitySize {
+    AGN_PERSONALITY_TRAITS = 15;
+    AGN_PERSONALITY_LEVELS = 5;
+}
+
+# The wire name bhava's `write` gives member `i`, without its quotes, on the global heap.
+fn _agnosai_personality_name(write, i): i64 {
+    var sb = str_builder_new();
+    fncall2(write, sb, i);
+    var quoted = str_builder_build(sb);
+    return str_sub(quoted, 1, str_len(quoted) - 2);
+}
+
+# `n` wire names, as a table of Strs.
+fn _agnosai_personality_names(write, n): i64 {
+    var t = alloc(n * 8);
+    for (var i = 0; i < n; i = i + 1) { store64(t + i * 8, _agnosai_personality_name(write, i)); }
+    return t;
+}
+
+# `"Formality"` .. `"Precision"` by `BhvTraitKind`, and `"Lowest"` .. `"Highest"` by `BhvTraitLevel`,
+# minted once at load and only read after. Asked of bhava rather than written here, so there is one list.
+var _AGNOSAI_TRAIT_NAMES = _agnosai_personality_names(&bhv_trait_kind_to_json, AGN_PERSONALITY_TRAITS);
+var _AGNOSAI_LEVEL_NAMES = _agnosai_personality_names(&bhv_trait_level_to_json, AGN_PERSONALITY_LEVELS);
+
+# The index of `s` in a table of `n` names, exactly as spelled, or -1.
+fn _agnosai_personality_index(names, n, s: Str): i64 {
+    for (var i = 0; i < n; i = i + 1) {
+        if (str_eq(load64(names + i * 8), s) == 1) { return i; }
+    }
+    return 0 - 1;
+}
+
+var AGN_JK_TRAITS = str_from("traits");
+
+# Read the profile `v`, a bayan value, into `out`, a record of the caller's. 1, or 0 for one that is
+# not a profile: not an object, no `name` or `traits`, a name or description that is not a string, or a
+# trait or a level bhava does not have. A member it does not know is skipped, as serde skips it.
+#
+# **It allocates nothing**, so a refused agent costs its reader nothing. `out`'s texts are the tree's:
+# copy it with `agnosai_personality_copy_a` before the tree goes.
+fn agnosai_personality_read(v, out: *BhvPersonalityProfile): i64 {
+    # A value that is no object has no member, so it has no name.
+    var nv = bayan_json_v_obj_get_by_cstr(v, "name");
+    if (nv == 0 || bayan_json_v_is_str(nv) == 0) { return 0; }
+    var tv = bayan_json_v_obj_get_by_cstr(v, "traits");
+    if (tv == 0 || bayan_json_v_is_obj(tv) == 0) { return 0; }
+    var dv = bayan_json_v_obj_get_by_cstr(v, "description");
+
+    out.name = str_data(bayan_json_v_str(nv));
+    out.name_len = str_len(bayan_json_v_str(nv));
+    out.description = 0;
+    out.description_len = 0;
+    if (dv != 0 && bayan_json_v_is_null(dv) == 0) {
+        if (bayan_json_v_is_str(dv) == 0) { return 0; }
+        out.description = str_data(bayan_json_v_str(dv));
+        out.description_len = str_len(bayan_json_v_str(dv));
+    }
+
+    out.traits = 0;
+    for (var k = 0; k < AGN_PERSONALITY_TRAITS; k = k + 1) {
+        bhv_personality_profile_set_trait(out, k, BHV_TRAIT_LEVEL_BALANCED);
+    }
+    for (var i = 0; i < bayan_json_v_obj_len(tv); i = i + 1) {
+        var kind = _agnosai_personality_index(_AGNOSAI_TRAIT_NAMES, AGN_PERSONALITY_TRAITS,
+          bayan_json_v_obj_key(tv, i));
+        if (kind < 0) { return 0; }
+        var lv = bayan_json_v_obj_val(tv, i);
+        if (bayan_json_v_is_str(lv) == 0) { return 0; }
+        var level = _agnosai_personality_index(_AGNOSAI_LEVEL_NAMES, AGN_PERSONALITY_LEVELS, bayan_json_v_str(lv));
+        if (level < 0) { return 0; }
+        bhv_personality_profile_set_trait(out, kind, level);
+    }
+    return 1;
+}
+
+# `n` bytes at `p`, copied into `a`. An address that is not 0 even for no bytes, as 0 is bhava's "no
+# description"; 0 when `a` is exhausted.
+fn _agnosai_personality_text_a(a, p, n): i64 {
+    var q = alloc_via(a, n + 1);
+    if (q == 0) { return 0; }
+    memcpy(q, p, n);
+    store8(q + n, 0);
+    return q;
+}
+
+# Make the record `c` a copy of `p`, its texts in `a`. 1, or 0 when `a` is exhausted.
+fn _agnosai_personality_fill_a(a, c: *BhvPersonalityProfile, p: *BhvPersonalityProfile): i64 {
+    c.name = _agnosai_personality_text_a(a, p.name, p.name_len);
+    if (c.name == 0) { return 0; }
+    c.name_len = p.name_len;
+    c.description = 0;
+    c.description_len = 0;
+    if (p.description != 0) {
+        c.description = _agnosai_personality_text_a(a, p.description, p.description_len);
+        if (c.description == 0) { return 0; }
+        c.description_len = p.description_len;
+    }
+    c.traits = p.traits;
+    return 1;
+}
+
+# A copy of the profile `p`, whole, in `a`, or 0 when `a` is exhausted. `p` stays its owner's, to drop
+# if bhava made it.
+fn agnosai_personality_copy_a(a, p: *BhvPersonalityProfile): i64 {
+    var c = alloc_via(a, sizeof(BhvPersonalityProfile));
+    if (c == 0) { return 0; }
+    if (_agnosai_personality_fill_a(a, c, p) == 0) { return 0; }
+    return c;
+}
+
+# The profile `p` as a bayan value in `a`, its members and its traits in serde's order. Every trait is
+# written, the Balanced ones too. The texts are copied, so the value outlives `p`.
+fn agnosai_personality_to_value_a(a, p: *BhvPersonalityProfile): i64 {
+    var obj = bayan_json_v_obj_new_a(a);
+    bayan_json_v_obj_set_a(a, obj, AGN_JK_NAME,
+      bayan_json_v_str_new_a(a, str_clone_a(a, str_new_a(a, p.name, p.name_len))));
+    var dv = 0;
+    if (p.description == 0) {
+        dv = bayan_json_v_null_a(a);
+    } else {
+        dv = bayan_json_v_str_new_a(a, str_clone_a(a, str_new_a(a, p.description, p.description_len)));
+    }
+    bayan_json_v_obj_set_a(a, obj, AGN_JK_DESCRIPTION, dv);
+    var traits = bayan_json_v_obj_new_a(a);
+    for (var k = 0; k < AGN_PERSONALITY_TRAITS; k = k + 1) {
+        bayan_json_v_obj_set_a(a, traits, load64(_AGNOSAI_TRAIT_NAMES + k * 8),
+          bayan_json_v_str_new_a(a, load64(_AGNOSAI_LEVEL_NAMES + bhv_personality_profile_get_trait(p, k) * 8)));
+    }
+    bayan_json_v_obj_set_a(a, obj, AGN_JK_TRAITS, traits);
+    return obj;
+}

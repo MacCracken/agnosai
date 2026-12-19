@@ -13,7 +13,7 @@
 - **License**: GPL-3.0-only
 - **Language**: Cyrius (toolchain pinned in `cyrius.cyml [package].cyrius`)
 - **Version**: `VERSION` at the project root is the source of truth — do not inline the number here
-- **Rust reference**: 27,683 lines preserved at `rust-old/` (v1.1.0) — history only, **not a spec**, and **owed for deletion since the release after 2.1.0**. It is still present: the deletion waits on the bhava port (B5), as the port is not done without it. The 2.1.0 audit found nothing that still depends on it, and the deletion checklist is in `docs/development/roadmap.md`
+- **Rust reference**: 27,683 lines preserved at `rust-old/` (v1.1.0) — history only, **not a spec**, and **owed for deletion since the release after 2.1.0**. It is still present: the deletion waited on the bhava port (B5), which 2.7.0 brought over, and is 2.7.1. The 2.1.0 audit found nothing that still depends on it, and the deletion checklist is in `docs/development/roadmap.md`
 
 ## Consumers
 
@@ -48,7 +48,7 @@ Two things this does **not** change:
   binary.
 
 Port-local modules with no `rust-old/` counterpart (`units`, `order`, `id`,
-`guarded_fetch`, `chan_lossy`, `arena_pool`, `crew_arena`, `done_word`, `log_fields`, `semaphore`, `tls_permit`, `handoff`, `crew_log`, `http_headers`, `jcs`, `a2a_v1`, `shutdown`, `log`) stay at `src/` root — the directory tree means
+`guarded_fetch`, `chan_lossy`, `arena_pool`, `crew_arena`, `done_word`, `log_fields`, `semaphore`, `tls_permit`, `handoff`, `crew_log`, `http_headers`, `jcs`, `a2a_v1`, `shutdown`, `log`, `personality`) stay at `src/` root — the directory tree means
 "this mirrors rust-old", and inventing a home for them would dilute that.
 
 Anything walking `src/` must recurse: `find src -name '*.cyr'`, not `src/*.cyr`,

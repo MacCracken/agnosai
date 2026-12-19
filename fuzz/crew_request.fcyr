@@ -147,12 +147,18 @@ fn _f_adversarial(): i64 {
 # the ONLY required field — name falls back to empty, agents and tasks to empty
 # vecs. A seed without one makes the whole sweep re-measure the same early
 # return; the first draft of this corpus had exactly that bug.
+#
+# ⚠ **So did its task, until 2.7.0.** It had no `id`, which a task needs, and the reader left such
+# a task out and kept the spec, so no sweep ever read one. The reader refuses the spec now, which
+# is how this came to light. Its agent has a personality, so the sweeps go through that too.
 fn _f_seed(): Str {
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "{\"id\":\"3f2504e0-4f89-41d3-9a0c-0305e82c3301\",");
     str_builder_add_cstr(sb, "\"name\":\"c\",\"agents\":[{\"agent_key\":\"a\",");
-    str_builder_add_cstr(sb, "\"name\":\"A\",\"role\":\"r\",\"goal\":\"g\"}],");
-    str_builder_add_cstr(sb, "\"tasks\":[{\"description\":\"d\"}]}");
+    str_builder_add_cstr(sb, "\"name\":\"A\",\"role\":\"r\",\"goal\":\"g\",");
+    str_builder_add_cstr(sb, "\"personality\":{\"name\":\"p\",\"traits\":{\"Warmth\":\"High\"}}}],");
+    str_builder_add_cstr(sb, "\"tasks\":[{\"id\":\"6ba7b810-9dad-41d1-80b4-00c04fd430c8\",");
+    str_builder_add_cstr(sb, "\"description\":\"d\"}]}");
     return str_builder_build(sb);
 }
 
@@ -163,6 +169,10 @@ fn main(): i64 {
     # The seed must parse, or every sweep below is exercising a broken document
     # rather than a broken parser.
     if (fuzz_main(str_data(seed), str_len(seed)) != 1) { return 1; }
+    # With its agent and its task in it, or the sweeps read neither.
+    var whole = agnosai_crew_from_json(seed);
+    if (vec_len(agnosai_crew_agents(whole)) != 1 || vec_len(agnosai_crew_tasks(whole)) != 1) { return 6; }
+    if (agnosai_agent_personality(vec_get(agnosai_crew_agents(whole), 0)) == 0) { return 7; }
 
     var t = _f_truncation_sweep(seed);
     var s = _f_substitution_sweep(seed);

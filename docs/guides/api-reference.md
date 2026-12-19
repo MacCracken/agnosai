@@ -335,6 +335,12 @@ Create and execute a crew. The server assembles the crew from the provided agent
 | `gpu_required` | bool | no | false |
 | `gpu_preferred` | bool | no | false |
 | `gpu_memory_min_mb` | int | no | null |
+| `personality` | object | no | null. `name` (string, required), `description` (string) and `traits` (object, required): a map of trait to level, where a trait left out is `Balanced` (2.7.0, [ADR 043](../adr/043-an-agents-personality-is-bhavas-copied-and-capped.md)). It shapes the agent's system prompt and temperature |
+
+The traits are `Formality`, `Humor`, `Verbosity`, `Directness`, `Warmth`, `Empathy`, `Patience`, `Confidence`,
+`Creativity`, `RiskTolerance`, `Curiosity`, `Skepticism`, `Autonomy`, `Pedagogy` and `Precision`. The levels are `Lowest`,
+`Low`, `Balanced`, `High` and `Highest`. Both are spelled exactly so. ⚠ **Anything else refuses the request, 422**, where
+2.6.2 and before accepted any `personality` and ignored it.
 
 **Response (200 OK):**
 
@@ -539,13 +545,14 @@ Register a new agent definition.
   "goal": "Build reliable data pipelines",
   "domain": "data-engineering",
   "tools": ["json_transform"],
-  "complexity": "high"
+  "complexity": "high",
+  "personality": {"name": "careful", "traits": {"Precision": "Highest"}}
 }
 ```
 
 **Response (201 Created):**
 
-Returns the accepted definition as JSON (echo).
+Returns the accepted definition as JSON (echo), its personality with all fifteen traits.
 
 ---
 

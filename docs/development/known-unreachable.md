@@ -5,8 +5,8 @@ nobody re-derives it as a finding.
 
 Not defects and not owed — recorded so nobody re-derives them as findings. Each is
 documented in place as unreachable rather than implied to fire: `agents.rs`'s
-serialize skip, the cycle-detector's `== 2` memoization arm, `crews.rs`'s profile
-skip, and `crew_runner.rs`'s personality prompt block (bhava; see *What agnosai is*).
+serialize skip, the cycle-detector's `== 2` memoization arm and `crews.rs`'s profile
+skip. `crew_runner.rs`'s personality prompt block was the fourth until 2.7.0 reached it.
 
 The entries below came from the 2026-08-04 sandbox audit
 ([`m7-audit-2026-08-04.md`](../audit/m7-audit-2026-08-04.md)) and the fleet and telemetry ports. Each
