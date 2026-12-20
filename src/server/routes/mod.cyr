@@ -60,7 +60,7 @@ include "src/telemetry/mod.cyr"
 # **Do not take this from `rust-old/Cargo.toml`**, which is 1.1.0 and frozen. The
 # oracle's `env!("CARGO_PKG_VERSION")` means "this package's version", and for the
 # port that is the root VERSION file.
-var AGNOSAI_VERSION = "2.8.1";
+var AGNOSAI_VERSION = "2.8.2";
 
 # --- Status codes sandhi does not define -----------------------------------
 #
@@ -299,6 +299,12 @@ fn agnosai_route_error(status, message: Str): i64 {
 # drift apart. Callers pass the same key list they read.
 fn agnosai_route_no_unknown_fields(obj, allowed): i64 {
     if (bayan_json_v_is_obj(obj) == 0) { return 0; }
+    if (agnosai_route_unknown_field(obj, allowed) != 0) { return 0; }
+    return 1;
+}
+
+# The first key of the object `obj` that is not in `allowed`, a Str of the tree's, or 0 (2.8.2).
+fn agnosai_route_unknown_field(obj, allowed): i64 {
     var n = bayan_json_v_obj_len(obj);
     var m = vec_len(allowed);
     for (var i = 0; i < n; i = i + 1) {
@@ -307,9 +313,31 @@ fn agnosai_route_no_unknown_fields(obj, allowed): i64 {
         for (var j = 0; j < m; j = j + 1) {
             if (str_eq(k, vec_get(allowed, j)) == 1) { ok = 1; }
         }
-        if (ok == 0) { return 0; }
+        if (ok == 0) { return k; }
     }
-    return 1;
+    return 0;
+}
+
+# The member `key` of `v` when it is a string, or 0: what a refused body calls itself, for the log.
+fn agnosai_route_str_member(v, key): i64 {
+    var m = bayan_json_v_obj_get_by_cstr(v, key);
+    if (m == 0 || bayan_json_v_is_str(m) == 0) { return 0; }
+    return bayan_json_v_str(m);
+}
+
+# The value of a refusal's line of log, in `f`: what the body calls itself, or `none`, then ` error=` and why.
+# Returns its length.
+#
+# **The name is cut as a reason's is** (2.8.2). Both go into one value of 192 bytes, and a name of more than that
+# left no room for the reason, which is the half an operator needs.
+fn _agnosai_route_refused_fields(f, name: Str, err: Str): i64 {
+    var n = 0;
+    if (name == 0) {
+        n = _agnosai_log_put(f, 0, "none", 4);
+    } else {
+        n = _agnosai_log_put(f, 0, str_data(name), _agnosai_refusal_name_len(name));
+    }
+    return agnosai_log_field_str(f, n, "error", err);
 }
 
 # Build the allow-list a `deny_unknown_fields` type is validated against.

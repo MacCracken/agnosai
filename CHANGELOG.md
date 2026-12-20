@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.2] — 2026-12-20
+
+A refused crew request says which value was wrong. It was told `body is not a valid crew run request`, whatever it was, in a body
+that can hold 1,000 tasks.
+
+### Changed
+
+- **The `error` of a 422 from `POST /api/v1/crews` says where and what**: `task 3: personality_trait is not a trait`,
+  `task 3: required_tools holds more than 64 names`, `task 0: unknown member "require_tools"`,
+  `agent 0: personality has no trait "Warmht"`, `manager is not a string`. For a short list it says what is allowed:
+  `task 3: risk is not low, medium or high`. It is the first thing wrong as the body is read, noted by the check that refused it.
+  ⚠ **Only the text is new**: what is refused, when, and the status are as they were.
+- **`POST /api/v1/agents/definitions` says it too**, as it reads an agent the same way: `goal is missing`, where it was told
+  `body is not a valid agent definition`.
+- **A value is never repeated.** A member or a trait that does not exist is quoted, cut to 64 bytes by whole characters, with a `?`
+  for a byte that is no character.
+
+### Added
+
+- **Both refusals are logged**, at `warn` with the reason, as a crew's 400 was.
+- **The readers say why to a caller that asks**, through a small record of the caller's (`src/refusal.cyr`):
+  `agnosai_crew_req_from_value_why_a`, `agnosai_task_req_from_value_why_a`, `agnosai_agent_from_value_why_a`,
+  `agnosai_personality_read_why` and `agnosai_spend_limits_from_value_why`. The forms without `why` are as they were.
+
+### Fixed
+
+- **A refused crew with a long name was logged without its reason**: the name filled the line. It is cut to 64 bytes there.
+
+### Performance
+
+- A request that is taken costs what it did: `rest_create_crew_2_tasks` 165.4 → 165.6 µs (+0.1%), the best of 10 rounds in turn with
+  2.8.1, and all 26 rows of `core` and `rest_crews` within 1.6%.
+
 ## [2.8.1] — 2026-12-19
 
 The release gate is in the repo, and a test no longer fails because the machine is busy. Nothing in the library or the server

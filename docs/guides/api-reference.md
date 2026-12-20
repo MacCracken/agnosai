@@ -378,13 +378,26 @@ The traits are `Formality`, `Humor`, `Verbosity`, `Directness`, `Warmth`, `Empat
 }
 ```
 
-**Error response (500):**
+**A refused request runs nothing, and its `error` says why** (2.8.2):
 
 ```json
 {
-  "error": "description of what went wrong"
+  "error": "task 3: risk is not low, medium or high"
 }
 ```
+
+| Status | When | For example |
+|---|---|---|
+| **400** | The body is not JSON | `malformed JSON body` |
+| **422** | A member is missing, unknown, or not the kind of value it has to be | `name is missing`, `agent 0: personality has no trait "Warmht"`, `task 0: unknown member "require_tools"`, `task 3: dependencies[1] is not a whole number of 0 or more` |
+| **400** | Every member is what it has to be, and the crew cannot be run: too many, too long, or they do not fit together | `at least one task is required`, `task 1: self-dependency`, `manager names no agent in agents` |
+
+It is the first thing wrong, in this order: a member the crew does not have, then `name`, `agents`, `tasks` and the rest. Agents and
+tasks are counted from 0, as `dependencies` are. The wrong value is not repeated. A name that does not exist is, cut to 64
+bytes. ⚠ Read the status and show the `error` to a person: its words can change in any release. Through 2.8.1 every 422 said
+`body is not a valid crew run request`.
+
+A **500** has the same shape, for a crew that could not be run at all.
 
 ### GET /api/v1/crews/:id
 
@@ -546,7 +559,7 @@ List all registered agent definitions.
 []
 ```
 
-Currently returns an empty array. Full persistence is on the roadmap.
+They are kept in memory, and go when the server stops.
 
 ### POST /api/v1/agents/definitions
 
@@ -570,6 +583,9 @@ Register a new agent definition.
 **Response (201 Created):**
 
 Returns the accepted definition as JSON (echo), its personality with all fifteen traits.
+
+A body that is not one is a **422**, whose `error` says why, in the words a crew's agent is refused with: `goal is missing`,
+`personality.traits.Warmth is not Lowest, Low, Balanced, High or Highest` (2.8.2). One that is not JSON is a 400.
 
 ---
 

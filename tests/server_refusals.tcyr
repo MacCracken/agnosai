@@ -1,0 +1,482 @@
+# =========================================================================
+# server_refusals.tcyr — a refused crew request, or agent definition, says which value was wrong (2.8.2).
+#
+# Through `POST /api/v1/crews` and `POST /api/v1/agents/definitions`:
+#
+#   * each refusal's text, whole: where, which member, and what is allowed when that is a short list;
+#   * of two things wrong, the first as the body is read;
+#   * a value is never repeated, and a wrong name is quoted cut to 64 bytes, by whole characters;
+#   * the same text is logged, whatever the body calls itself;
+#   * a refusal keeps nothing on the global heap.
+#
+# Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
+# =========================================================================
+
+include "src/units.cyr"
+include "src/arena_pool.cyr"
+include "src/order.cyr"
+include "src/id.cyr"
+include "src/strcase.cyr"
+include "src/telemetry/mod.cyr"
+include "src/core/mod.cyr"
+include "src/learning/mod.cyr"
+include "src/llm/mod.cyr"
+include "src/server/ssrf.cyr"
+include "src/server/prompt_guard.cyr"
+include "src/server/output_filter.cyr"
+include "src/server/prometheus.cyr"
+include "src/server/auth.cyr"
+include "src/guarded_fetch.cyr"
+include "src/chan_lossy.cyr"
+include "src/server/sse.cyr"
+include "src/sandbox/mod.cyr"
+include "src/tools/mod.cyr"
+include "src/orchestrator/mod.cyr"
+include "src/server/state.cyr"
+include "src/server/routes/mod.cyr"
+include "src/server/routes/agents.cyr"
+include "src/server/routes/crews.cyr"
+include "tests/test_helpers.cyr"
+include "tests/test_log.cyr"
+
+var _t_orch = 0;
+var _t_state = 0;
+
+# The `error` of a response, which has to have the status `want`.
+fn _t_error(r, want): i64 {
+    if (agnosai_route_status(r) != want) { return str_from("(another status)"); }
+    var e = bayan_json_v_obj_get_by_cstr(agnosai_route_body(r), "error");
+    if (e == 0 || bayan_json_v_is_str(e) == 0) { return str_from("(no error)"); }
+    return bayan_json_v_str(e);
+}
+
+fn _t_crew_error(body: Str): i64 {
+    return _t_error(agnosai_route_create_crew(_t_state, body), AGNOSAI_HTTP_UNPROCESSABLE);
+}
+
+fn _t_def_error(body: Str): i64 {
+    return _t_error(agnosai_route_create_definition(_t_state, body), AGNOSAI_HTTP_UNPROCESSABLE);
+}
+
+# Assert the text of an error, showing the one there was when it is another.
+fn _t_says(got: Str, want, name): i64 {
+    if (str_eq_cstr(got, want) == 0) {
+        print("      said: ", 12);
+        println(str_cstr(got));
+    }
+    return assert_eq(str_eq_cstr(got, want), 1, name);
+}
+
+# ── a crew's own members ───────────────────────────────────────────────────
+
+# A crew request, whole but for `name`, `agents` and `tasks` as given, and `more` with a leading comma.
+fn _t_body(name, agents, tasks, more): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{");
+    str_builder_add_cstr(sb, name);
+    str_builder_add_cstr(sb, agents);
+    str_builder_add_cstr(sb, tasks);
+    str_builder_add_cstr(sb, more);
+    str_builder_add_cstr(sb, "}");
+    return str_builder_build(sb);
+}
+
+var _T_NAME = "\"name\":\"c\",";
+var _T_AGENTS = "\"agents\":[{\"agent_key\":\"a\",\"name\":\"A\",\"role\":\"r\",\"goal\":\"g\"}],";
+var _T_TASKS = "\"tasks\":[{\"description\":\"d\"}]";
+
+# A body refused as `want`, which is the assertion's name with `what` it was.
+fn _t_whole(name, agents, tasks, want, what): i64 {
+    return _t_says(_t_crew_error(_t_body(name, agents, tasks, "")), want, what);
+}
+
+fn _t_crew(more, want): i64 {
+    return _t_says(_t_crew_error(_t_body(_T_NAME, _T_AGENTS, _T_TASKS, more)), want, want);
+}
+
+fn test_crew(): i64 {
+    test_group("a crew's own members");
+    _t_says(_t_crew_error(str_from("[]")), "body is not an object", "an array");
+    _t_says(_t_crew_error(str_from("42")), "body is not an object", "a number");
+    _t_says(_t_crew_error(str_from("null")), "body is not an object", "null");
+    _t_says(_t_crew_error(str_from("{}")), "name is missing", "an empty object");
+    _t_whole("\"name\":7,", _T_AGENTS, _T_TASKS, "name is not a string", "a number for a name");
+    _t_whole("\"name\":null,", _T_AGENTS, _T_TASKS, "name is not a string", "null for a name");
+    _t_whole(_T_NAME, "", _T_TASKS, "agents is missing", "no agents");
+    _t_whole(_T_NAME, "\"agents\":{},", _T_TASKS, "agents is not an array", "agents in an object");
+    _t_whole(_T_NAME, _T_AGENTS, "\"process\":\"dag\"", "tasks is missing", "no tasks");
+    _t_whole(_T_NAME, _T_AGENTS, "\"tasks\":\"d\"", "tasks is not an array", "a task in a string");
+    _t_crew(",\"process\":3", "process is not a string");
+    _t_crew(",\"max_concurrency\":\"4\"", "max_concurrency is not a whole number of 0 or more");
+    _t_crew(",\"max_concurrency\":-1", "max_concurrency is not a whole number of 0 or more");
+    _t_crew(",\"max_concurrency\":1.5", "max_concurrency is not a whole number of 0 or more");
+    _t_crew(",\"manager\":[\"a\"]", "manager is not a string");
+    _t_crew(",\"budget\":\"lots\"", "budget is not an object");
+    _t_crew(",\"budget\":{\"max_tokens\":\"many\"}", "budget.max_tokens is not a whole number of 0 or more");
+    _t_crew(",\"budget\":{\"max_tokens\":-1}", "budget.max_tokens is not a whole number of 0 or more");
+    _t_crew(",\"budget\":{\"max_cost_usd\":\"1\"}", "budget.max_cost_usd is not a number of 0 or more");
+    _t_crew(",\"budget\":{\"max_cost_usd\":-0.5}", "budget.max_cost_usd is not a number of 0 or more");
+    _t_crew(",\"managr\":\"a\"", "unknown member \"managr\"");
+    return 0;
+}
+
+# ── a task's ───────────────────────────────────────────────────────────────
+
+# A crew of four tasks, the fourth a description and `more`, is refused as `task 3: ` and `want`.
+fn _t_task(more, want): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "\"tasks\":[{\"description\":\"d\"},{\"description\":\"d\"},{\"description\":\"d\"},");
+    str_builder_add_cstr(sb, "{\"description\":\"d\"");
+    str_builder_add_cstr(sb, more);
+    str_builder_add_cstr(sb, "}]");
+    var whole = str_cstr(str_cat(str_from("task 3: "), str_from(want)));
+    return _t_says(_t_crew_error(_t_body(_T_NAME, _T_AGENTS, str_cstr(str_builder_build(sb)), "")), whole, whole);
+}
+
+fn test_task(): i64 {
+    test_group("a task's members, with the task's place in the list");
+    _t_whole(_T_NAME, _T_AGENTS, "\"tasks\":[7]", "task 0: not an object", "a number for a task");
+    _t_whole(_T_NAME, _T_AGENTS, "\"tasks\":[{\"description\":\"d\"},{}]",
+      "task 1: description is missing", "a task with nothing to do");
+    _t_whole(_T_NAME, _T_AGENTS, "\"tasks\":[{\"description\":null}]",
+      "task 0: description is not a string", "or null to do");
+    _t_task(",\"expected_output\":[]", "expected_output is not a string");
+    _t_task(",\"priority\":\"urgent\"", "priority is not background, low, normal, high or critical");
+    _t_task(",\"priority\":1", "priority is not background, low, normal, high or critical");
+    _t_task(",\"risk\":\"extreme\"", "risk is not low, medium or high");
+    _t_task(",\"risk\":true", "risk is not low, medium or high");
+    _t_task(",\"budget\":7", "budget is not an object");
+    _t_task(",\"budget\":{\"max_tokens\":1.5}", "budget.max_tokens is not a whole number of 0 or more");
+    _t_task(",\"budget\":{\"max_cost_usd\":[]}", "budget.max_cost_usd is not a number of 0 or more");
+    _t_task(",\"dependencies\":0", "dependencies is not an array");
+    _t_task(",\"dependencies\":[0,\"1\"]", "dependencies[1] is not a whole number of 0 or more");
+    _t_task(",\"dependencies\":[0,1,-1]", "dependencies[2] is not a whole number of 0 or more");
+    _t_task(",\"required_tools\":\"k6\"", "required_tools is not an array");
+    _t_task(",\"required_tools\":[\"k6\",7]", "required_tools[1] is not a string of 1 to 256 bytes");
+    _t_task(",\"required_tools\":[\"\"]", "required_tools[0] is not a string of 1 to 256 bytes");
+    _t_task(",\"complexity\":\"High\"", "complexity is not low, medium or high");
+    _t_task(",\"complexity\":3", "complexity is not low, medium or high");
+    _t_task(",\"domain\":\"\"", "domain is not a string of 1 to 10000 bytes");
+    _t_task(",\"gpu_required\":\"yes\"", "gpu_required is not true or false");
+    _t_task(",\"personality_trait\":\"charm\"", "personality_trait is not a trait");
+    _t_task(",\"personality_group\":\"nice\"",
+      "personality_group is not social, cognitive, behavioral or professional");
+    _t_task(",\"require_tools\":[\"k6\"]", "unknown member \"require_tools\"");
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, ",\"required_tools\":[\"t\"");
+    for (var i = 0; i < AGNOSAI_CREW_MAX_REQUIRED_TOOLS; i = i + 1) { str_builder_add_cstr(sb, ",\"t\""); }
+    str_builder_add_cstr(sb, "]");
+    _t_task(str_cstr(str_builder_build(sb)), "required_tools holds more than 64 names");
+    return 0;
+}
+
+# ── an agent's, in a crew and as a definition ──────────────────────────────
+
+# An agent with the members `js`, second in a crew, and posted as a definition: the same words, with its place.
+fn _t_agent(js, want): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "\"agents\":[{\"agent_key\":\"a\",\"name\":\"A\",\"role\":\"r\",\"goal\":\"g\"},{");
+    str_builder_add_cstr(sb, js);
+    str_builder_add_cstr(sb, "}],");
+    var whole = str_cstr(str_cat(str_from("agent 1: "), str_from(want)));
+    _t_says(_t_crew_error(_t_body(_T_NAME, str_cstr(str_builder_build(sb)), _T_TASKS, "")), whole, whole);
+    return _t_says(_t_def_error(str_cat(str_cat(str_from("{"), str_from(js)), str_from("}"))), want, want);
+}
+
+# The same, whole but for its personality.
+fn _t_person(p, want): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "\"agent_key\":\"k\",\"name\":\"N\",\"role\":\"r\",\"goal\":\"g\",\"personality\":");
+    str_builder_add_cstr(sb, p);
+    return _t_agent(str_cstr(str_builder_build(sb)), want);
+}
+
+fn test_agent(): i64 {
+    test_group("an agent's members, in a crew and as a definition");
+    _t_whole(_T_NAME, "\"agents\":[null],", _T_TASKS, "agent 0: not an object", "null for an agent");
+    _t_says(_t_def_error(str_from("[]")), "body is not an object", "an array for a definition");
+    _t_agent("", "agent_key is missing");
+    _t_agent("\"agent_key\":1", "agent_key is not a string");
+    _t_agent("\"agent_key\":\"k\"", "name is missing");
+    _t_agent("\"agent_key\":\"k\",\"name\":null", "name is not a string");
+    _t_agent("\"agent_key\":\"k\",\"name\":\"N\",\"goal\":\"g\"", "role is missing");
+    _t_agent("\"agent_key\":\"k\",\"name\":\"N\",\"role\":{}", "role is not a string");
+    _t_agent("\"agent_key\":\"k\",\"name\":\"N\",\"role\":\"r\"", "goal is missing");
+    _t_agent("\"agent_key\":\"k\",\"name\":\"N\",\"role\":\"r\",\"goal\":false", "goal is not a string");
+    _t_person("\"friendly\"", "personality is not an object");
+    _t_person("{\"traits\":{}}", "personality.name is missing");
+    _t_person("{\"name\":7,\"traits\":{}}", "personality.name is not a string");
+    _t_person("{\"name\":\"p\"}", "personality.traits is missing");
+    _t_person("{\"name\":\"p\",\"traits\":[]}", "personality.traits is not an object");
+    _t_person("{\"name\":\"p\",\"traits\":{},\"description\":7}", "personality.description is not a string");
+    _t_person("{\"name\":\"p\",\"traits\":{\"Warmness\":\"High\"}}", "personality has no trait \"Warmness\"");
+    _t_person("{\"name\":\"p\",\"traits\":{\"Humor\":\"Low\",\"Warmth\":\"Warm\"}}",
+      "personality.traits.Warmth is not Lowest, Low, Balanced, High or Highest");
+    _t_person("{\"name\":\"p\",\"traits\":{\"Warmth\":3}}",
+      "personality.traits.Warmth is not Lowest, Low, Balanced, High or Highest");
+    assert_eq(agnosai_app_state_definition_count(_t_state), 0, "and none of them is stored");
+    assert_eq(agnosai_orchestrator_crew_count(_t_orch), 0, "nor any crew made");
+    return 0;
+}
+
+# A list written out in a reason is the one the check goes by.
+fn test_lists(): i64 {
+    test_group("what a reason says is allowed is");
+    var js = str_from("{\"description\":\"d\",\"personality_group\":\"nice\"}");
+    var why[AGNOSAI_REFUSAL_BYTES];
+    agnosai_refusal_start(&why, default_alloc());
+    assert_eq(agnosai_task_req_from_value_why_a(default_alloc(), _t_parse_cstr(str_cstr(js)), &why), 0,
+      "one is refused");
+    var said = agnosai_refusal_text(&why, "");
+    for (var g = 0; g < BHV_TRAIT_GROUP_COUNT; g = g + 1) {
+        var name = str_from(bhv_trait_group_str(g));
+        assert_eq(str_contains(said, name), 1, "each of bhava's groups is named");
+        var ok = str_cat(str_cat(str_from("{\"description\":\"d\",\"personality_group\":\""), name), str_from("\"}"));
+        assert(agnosai_task_req_from_value(_t_parse_cstr(str_cstr(ok))) != 0, "and taken");
+    }
+    var p: BhvPersonalityProfile;
+    agnosai_refusal_start(&why, default_alloc());
+    var bad = _t_parse_cstr("{\"name\":\"p\",\"traits\":{\"Humor\":\"None\"}}");
+    assert_eq(agnosai_personality_read_why(bad, &p, &why), 0, "a level there is not");
+    for (var l = 0; l < AGN_PERSONALITY_LEVELS; l = l + 1) {
+        assert_eq(str_contains(agnosai_refusal_text(&why, ""), load64(_AGNOSAI_LEVEL_NAMES + l * 8)), 1,
+          "each of its levels is named");
+    }
+    return 0;
+}
+
+# ── which one ──────────────────────────────────────────────────────────────
+
+fn test_first(): i64 {
+    test_group("of two things wrong, the first as the body is read");
+    _t_task(",\"risk\":9,\"priority\":9", "priority is not background, low, normal, high or critical");
+    _t_task(",\"domain\":7,\"extra\":1", "unknown member \"extra\"");
+    _t_task(",\"one\":1,\"two\":2", "unknown member \"one\"");
+    _t_says(_t_crew_error(_t_body(_T_NAME, "\"agents\":[{}],", "\"tasks\":[{}]", ",\"manager\":1")),
+      "agent 0: agent_key is missing", "agents before tasks, and tasks before the rest");
+    _t_says(_t_crew_error(_t_body(_T_NAME, _T_AGENTS, "\"tasks\":[{\"description\":\"d\"},{},7]", ",\"manager\":1")),
+      "task 1: description is missing", "the first task of two");
+    # What a valid body is told by the 400 is as it was.
+    var r = agnosai_route_create_crew(_t_state, _t_body(_T_NAME, _T_AGENTS,
+        "\"tasks\":[{\"description\":\"d\"},{\"description\":\"d\",\"dependencies\":[1]}]", ""));
+    _t_says(_t_error(r, HTTP_BAD_REQUEST), "task 1: self-dependency", "and a 400 says what it did");
+    return 0;
+}
+
+# ── what is quoted, and what is not ────────────────────────────────────────
+
+# The error for a task with a member whose name is `head`, then `n` of the letter a, then `tail`.
+fn _t_named(head, n, tail): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "\"tasks\":[{\"description\":\"d\",\"");
+    str_builder_add_cstr(sb, head);
+    for (var i = 0; i < n; i = i + 1) { str_builder_add_cstr(sb, "a"); }
+    str_builder_add_cstr(sb, tail);
+    str_builder_add_cstr(sb, "\":1}]");
+    return _t_crew_error(_t_body(_T_NAME, _T_AGENTS, str_cstr(str_builder_build(sb)), ""));
+}
+
+# `task 0: unknown member "`, `n` of the letter a, then `tail`.
+fn _t_quoted(n, tail): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "task 0: unknown member \"");
+    for (var i = 0; i < n; i = i + 1) { str_builder_add_cstr(sb, "a"); }
+    str_builder_add_cstr(sb, tail);
+    return str_cstr(str_builder_build(sb));
+}
+
+fn test_names(): i64 {
+    test_group("a wrong name is quoted, cut, and its value never is");
+    assert_eq(AGNOSAI_REFUSAL_NAME_MAX, 64, "to 64 bytes");
+    _t_says(_t_named("", 64, ""), _t_quoted(64, "\""), "64 bytes are quoted whole");
+    _t_says(_t_named("", 65, ""), _t_quoted(64, "...\""), "and 65 are cut, and say so");
+    _t_says(_t_named("", 9000, ""), _t_quoted(64, "...\""), "as are 9,000");
+    # "é" is two bytes, "€" three and U+1F600 four: the cut falls inside each, and goes before it.
+    _t_says(_t_named("", 63, "\xC3\xA9"), _t_quoted(63, "...\""), "a character the cut would split is left out");
+    _t_says(_t_named("", 62, "\xC3\xA9"), _t_quoted(62, "\xC3\xA9\""), "and one that ends at it is kept");
+    _t_says(_t_named("", 62, "\xE2\x82\xAC"), _t_quoted(62, "...\""), "of three bytes");
+    _t_says(_t_named("", 61, "\xF0\x9F\x98\x80"), _t_quoted(61, "...\""), "or of four");
+    _t_says(_t_named("", 0, ""), _t_quoted(0, "\""), "a name of nothing");
+    # The JSON reader takes bytes that are no character, and the answer is text.
+    _t_says(_t_named("", 2, "\xFF\xC3"), _t_quoted(2, "??\""), "bytes that are not UTF-8 are shown as `?`");
+    _t_says(_t_named("\xFF", 80, ""),
+      "task 0: unknown member \"?aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...\"",
+      "and are cut as any");
+    _t_says(_t_named("a\\\"b\\nc", 0, ""), "task 0: unknown member \"a\"b\nc\"",
+      "a quote and a newline are as they were");
+    var r = agnosai_route_create_crew(_t_state, _t_body(_T_NAME, _T_AGENTS, _T_TASKS, ",\"a\\\"b\\nc\":1"));
+    var wire = bayan_json_v_build(agnosai_route_body(r));
+    assert(str_eq_cstr(wire, "{\"error\":\"unknown member \\\"a\\\"b\\nc\\\"\"}") == 1, "escaped on the wire");
+    var said = _t_crew_error(_t_body(_T_NAME, _T_AGENTS,
+        "\"tasks\":[{\"description\":\"d\",\"personality_trait\":\"zzsecret\"}]", ""));
+    assert_eq(str_contains_cstr(said, "zzsecret"), 0, "and a wrong value is not in what is said");
+    return 0;
+}
+
+# ── the log ────────────────────────────────────────────────────────────────
+
+fn test_logged(): i64 {
+    test_group("what the client is told is logged");
+    _tl_start(SK_WARN);
+    _t_crew_error(_t_body("\"name\":\"nightly\",", _T_AGENTS, "\"tasks\":[{\"description\":\"d\",\"risk\":1}]", ""));
+    _tl_saw("crew request validation failed crew=nightly error=task 0: risk is not low, medium or high",
+      "with the crew's name, as a 400 is");
+    _t_crew_error(str_from("{}"));
+    _tl_saw("crew request validation failed crew=none error=name is missing", "or without one");
+    _t_crew_error(_t_body("\"name\":[],", _T_AGENTS, _T_TASKS, ""));
+    _tl_saw("crew=none error=name is not a string", "or with one that is not a name");
+    _t_def_error(str_from("{\"agent_key\":\"k\",\"name\":\"N\",\"role\":\"r\"}"));
+    _tl_saw("agent definition validation failed agent=k error=goal is missing", "and a definition's");
+    _t_def_error(str_from("7"));
+    _tl_saw("agent definition validation failed agent=none error=body is not an object", "whatever it was");
+    _t_named("a\\nERROR forged", 0, "");
+    _tl_saw("error=task 0: unknown member \"a?ERROR forged\"", "on one line");
+
+    # A name that fills the line used to leave no room for the reason.
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "\"name\":\"");
+    for (var i = 0; i < 300; i = i + 1) { str_builder_add_cstr(sb, "n"); }
+    str_builder_add_cstr(sb, "\",");
+    var long = str_cstr(str_builder_build(sb));
+    _t_crew_error(_t_body(long, _T_AGENTS, _T_TASKS, ",\"process\":1"));
+    _tl_saw("nnnn error=process is not a string", "and a long name does not crowd the reason out");
+    agnosai_route_create_crew(_t_state, _t_body(long, _T_AGENTS, "\"tasks\":[]", ""));
+    _tl_saw("nnnn error=at least one task is required", "a 400's neither");
+    _tl_stop();
+
+    # The longest reasons there are, beside the longest name.
+    var room = AGNOSAI_LOG_FIELDS_BYTES - AGNOSAI_REFUSAL_NAME_MAX - 7;
+    assert(strlen("agent 99: personality.traits.RiskTolerance is not Lowest, Low, Balanced, High or Highest") <= room,
+      "there is room for the longest list");
+    assert(strlen("agent 99: personality has no trait \"...\"") + AGNOSAI_REFUSAL_NAME_MAX <= room,
+      "and for the longest name");
+    assert(strlen("task 999: personality_group is not social, cognitive, behavioral or professional") <= room,
+      "in an agent or a task");
+    return 0;
+}
+
+# ── what it costs ──────────────────────────────────────────────────────────
+
+# What the global heap keeps of refusing `body` over an arena, the second time.
+fn _t_kept(ar, body: Str, definition): i64 {
+    var kept = 0;
+    for (var i = 0; i < 2; i = i + 1) {
+        var before = alloc_used();
+        if (definition == 1) { agnosai_route_create_definition_a(ar, _t_state, body); }
+        else { agnosai_route_create_crew_a(ar, _t_state, body); }
+        kept = alloc_used() - before;
+        reset_via(ar);
+    }
+    return kept;
+}
+
+fn test_cost(): i64 {
+    test_group("a refusal keeps nothing, and a reader that is not asked notes nothing");
+    var ar = arena_allocator_growable(65536);
+    assert_eq(_t_kept(ar, str_from("{}"), 0), 0, "a crew with nothing in it");
+    var extra = _t_body(_T_NAME, _T_AGENTS, "\"tasks\":[{\"description\":\"d\",\"require_tools\":1}]", "");
+    assert_eq(_t_kept(ar, extra, 0), 0, "one with a member there is not");
+    assert_eq(_t_kept(ar, _t_body(_T_NAME, _T_AGENTS,
+          "\"tasks\":[{\"description\":\"d\",\"required_tools\":[\"\"]}]", ""), 0), 0, "or a name in a list");
+    assert_eq(_t_kept(ar, str_from("{\"agent_key\":\"k\"}"), 1), 0, "and a definition that is half one");
+
+    # The forms that take no record answer as they did, and allocate nothing to refuse.
+    var task = _t_parse_cstr("{\"description\":7}");
+    var agent = _t_parse_cstr("{\"agent_key\":\"k\",\"name\":\"N\",\"role\":\"r\",\"goal\":7}");
+    var bad = _t_parse_cstr("{\"max_tokens\":\"x\"}");
+    var lim: i64[2];
+    var before = alloc_used();
+    assert_eq(agnosai_task_req_from_value(task), 0, "a task is refused");
+    assert_eq(agnosai_agent_from_value(agent), 0, "an agent");
+    assert_eq(agnosai_spend_limits_from_value(bad, &lim), 0, "and a budget");
+    assert_eq(agnosai_refuse(0, "x") + agnosai_refuse_member(0, 0, "m", "w") + agnosai_refuse_num(0, "a", 1, "b")
+      + agnosai_refuse_name(0, "a", str_new("n", 1), "b") + agnosai_refusal_within(0, "a", 1, "b"), 0,
+      "with no record, noting is refusing");
+    assert(alloc_used() - before <= 16, "which costs nothing but this test's own string");
+    return 0;
+}
+
+# ── the record by itself ───────────────────────────────────────────────────
+
+fn test_record(): i64 {
+    test_group("the record");
+    var ar = arena_allocator(4096);
+    var why[AGNOSAI_REFUSAL_BYTES];
+    assert_eq(agnosai_refusal_start(&why, ar), &why, "starting one answers it");
+    assert(str_eq_cstr(agnosai_refusal_text(&why, "otherwise"), "otherwise") == 1, "with nothing noted, the other");
+    agnosai_refusal_within(&why, "task ", 1, ": ");
+    assert(str_eq_cstr(agnosai_refusal_text(&why, "otherwise"), "otherwise") == 1, "and no place is a reason");
+    var before = alloc_used();
+    assert_eq(agnosai_refuse_num(&why, "holds more than ", 64, " names"), 0, "noting answers 0");
+    assert(str_eq_cstr(agnosai_refusal_text(&why, ""), "holds more than 64 names") == 1, "a number in its place");
+    agnosai_refusal_within(&why, "list[", 2, "] ");
+    agnosai_refusal_within(&why, "task ", 7, ": ");
+    assert(str_eq_cstr(agnosai_refusal_text(&why, ""), "task 7: list[2] holds more than 64 names") == 1,
+      "and each place in front of the last");
+    agnosai_refuse_member(&why, 0, "goal", "a string");
+    assert(str_eq_cstr(agnosai_refusal_text(&why, ""), "goal is missing") == 1, "a member that is not there");
+    agnosai_refuse_member(&why, 1, "goal", "a string");
+    assert(str_eq_cstr(agnosai_refusal_text(&why, ""), "goal is not a string") == 1, "or is something else");
+    assert_eq(alloc_used() - before, 0, "all of it in the allocator the record was given");
+
+    var lim: i64[2];
+    agnosai_refusal_start(&why, ar);
+    var five = _t_parse_cstr("{\"max_tokens\":5}");
+    assert_eq(agnosai_spend_limits_from_value_why(five, &lim, &why), 1, "a budget that is one");
+    assert_eq(load64(&lim), 5, "is read");
+    assert(str_eq_cstr(agnosai_refusal_text(&why, "none"), "none") == 1, "and notes nothing");
+
+    var fields = agnosai_route_fields();
+    agnosai_route_field(fields, "a");
+    agnosai_route_field(fields, "b");
+    assert_eq(agnosai_route_unknown_field(_t_parse_cstr("{\"b\":1,\"a\":2}"), fields), 0, "no key is unknown");
+    assert(str_eq_cstr(agnosai_route_unknown_field(_t_parse_cstr("{\"b\":1,\"c\":2,\"d\":3}"), fields), "c") == 1,
+      "or the first one that is");
+    var named = _t_parse_cstr("{\"name\":\"n\"}");
+    assert(str_eq_cstr(agnosai_route_str_member(named, "name"), "n") == 1, "a string member");
+    assert_eq(agnosai_route_str_member(_t_parse_cstr("{\"name\":7}"), "name"), 0, "or 0 for another kind");
+    assert_eq(agnosai_route_str_member(_t_parse_cstr("[]"), "name"), 0, "or not there");
+    return 0;
+}
+
+# A good one is taken as it was, through the form that would say why.
+fn test_taken(): i64 {
+    test_group("what is valid is taken");
+    var why[AGNOSAI_REFUSAL_BYTES];
+    agnosai_refusal_start(&why, default_alloc());
+    var body = _t_body(_T_NAME, _T_AGENTS, _T_TASKS, ",\"process\":\"dag\",\"max_concurrency\":2");
+    var req = agnosai_crew_req_from_value_why_a(default_alloc(), _t_parse_cstr(str_cstr(body)), &why);
+    assert_neq(req, 0, "a crew");
+    assert_eq(agnosai_crew_req_max_concurrency(req), 2, "read whole");
+    assert_neq(agnosai_agent_from_value_why_a(default_alloc(),
+        _t_parse_cstr("{\"agent_key\":\"k\",\"name\":\"N\",\"role\":\"r\",\"goal\":\"g\"}"), &why), 0, "an agent");
+    assert(str_eq_cstr(agnosai_refusal_text(&why, "none"), "none") == 1, "with nothing noted");
+    assert_eq(agnosai_route_status(agnosai_route_create_definition_in_a(default_alloc(), _t_state,
+          str_from("{\"agent_key\":\"k\",\"name\":\"N\",\"role\":\"r\",\"goal\":\"g\"}"), 0)), AGNOSAI_HTTP_CREATED,
+      "and a definition is stored");
+    assert_eq(agnosai_app_state_definition_count(_t_state), 1, "one of it");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    sakshi_set_level(SK_FATAL);
+    _t_orch = agnosai_orchestrator_new(0);
+    _t_state = agnosai_app_state_new(_t_orch, agnosai_tool_registry_new(), agnosai_auth_config_new(),
+      agnosai_event_bus_new(), agnosai_audit_chain_new(), agnosai_approval_gate_new());
+    test_record();
+    test_crew();
+    test_task();
+    test_agent();
+    test_lists();
+    test_first();
+    test_names();
+    test_logged();
+    test_cost();
+    test_taken();
+    return assert_summary();
+}
+
+var f = main();
+if (f > 0) { f = 1; }
+sys_exit_group(f);

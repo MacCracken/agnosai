@@ -30,6 +30,9 @@
 #     punishes.
 # =========================================================================
 
+# What is wrong with a budget that is not one.
+include "src/refusal.cyr"
+
 # Broad accelerator family for requirement matching.
 enum AgnosaiAcceleratorFamily {
     AGNOSAI_FAMILY_CPU = 0;
@@ -600,15 +603,21 @@ fn agnosai_spend_limits_to_value_a(a, max_tokens, max_cost_micro_usd): i64 {
 # `AGNOSAI_NO_LIMIT` when the key is absent or null. A `v` of 0 is no budget. Returns 1, or 0 for
 # one that is not a budget: not an object, a limit that is not a number, or one below 0.
 fn agnosai_spend_limits_from_value(v, out): i64 {
+    return agnosai_spend_limits_from_value_why(v, out, 0);
+}
+
+# `agnosai_spend_limits_from_value`, noting in `why` which part is not a budget's (2.8.2).
+fn agnosai_spend_limits_from_value_why(v, out, why): i64 {
     store64(out, AGNOSAI_NO_LIMIT);
     store64(out + 8, AGNOSAI_NO_LIMIT);
     if (v == 0) { return 1; }
     if (bayan_json_v_is_null(v) == 1) { return 1; }
-    if (bayan_json_v_is_obj(v) == 0) { return 0; }
+    if (bayan_json_v_is_obj(v) == 0) { return agnosai_refuse(why, "budget is not an object"); }
     var tv = bayan_json_v_obj_get_by_cstr(v, "max_tokens");
     if (tv != 0 && bayan_json_v_is_null(tv) == 0) {
-        if (bayan_json_v_is_int(tv) == 0) { return 0; }
-        if (bayan_json_v_int(tv) < 0) { return 0; }
+        if (bayan_json_v_is_int(tv) == 0 || bayan_json_v_int(tv) < 0) {
+            return agnosai_refuse(why, "budget.max_tokens is not a whole number of 0 or more");
+        }
         store64(out, bayan_json_v_int(tv));
     }
     var cv = bayan_json_v_obj_get_by_cstr(v, "max_cost_usd");
@@ -618,7 +627,7 @@ fn agnosai_spend_limits_from_value(v, out): i64 {
         elif (bayan_json_v_is_int(cv) == 1) {
             if (bayan_json_v_int(cv) >= 0) { micro = bayan_json_v_int(cv) * AGNOSAI_MICRO_USD_PER_USD; }
         }
-        if (micro < 0) { return 0; }
+        if (micro < 0) { return agnosai_refuse(why, "budget.max_cost_usd is not a number of 0 or more"); }
         store64(out + 8, micro);
     }
     return 1;

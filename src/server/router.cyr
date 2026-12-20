@@ -154,37 +154,6 @@ fn _agnosai_route_hex(c): i64 {
     return 0 - 1;
 }
 
-# Whether `n` bytes at `p` are UTF-8 as RFC 3629 has it, as Rust's `str::from_utf8` reads them: no
-# overlong form, no surrogate, nothing above U+10FFFF, no sequence cut short.
-fn agnosai_utf8_valid(p, n): i64 {
-    var i = 0;
-    while (i < n) {
-        var c = load8(p + i) & 255;
-        if (c < 0x80) { i = i + 1; continue; }
-        var len = 0;
-        var lo = 0x80;
-        var hi = 0xBF;
-        if (c >= 0xC2 && c <= 0xDF) { len = 2; }
-        elif (c == 0xE0) { len = 3; lo = 0xA0; }
-        elif (c >= 0xE1 && c <= 0xEC) { len = 3; }
-        elif (c == 0xED) { len = 3; hi = 0x9F; }
-        elif (c >= 0xEE && c <= 0xEF) { len = 3; }
-        elif (c == 0xF0) { len = 4; lo = 0x90; }
-        elif (c >= 0xF1 && c <= 0xF3) { len = 4; }
-        elif (c == 0xF4) { len = 4; hi = 0x8F; }
-        else { return 0; }
-        if (i + len > n) { return 0; }
-        var c1 = load8(p + i + 1) & 255;
-        if (c1 < lo || c1 > hi) { return 0; }
-        for (var k = 2; k < len; k = k + 1) {
-            var ck = load8(p + i + k) & 255;
-            if (ck < 0x80 || ck > 0xBF) { return 0; }
-        }
-        i = i + len;
-    }
-    return 1;
-}
-
 # Path parameter `raw`, percent-decoded in `a`: `%` and two hex digits is that byte, and every other
 # byte, a `%` that starts no escape and `+` among them, stands as it is, which is the
 # `percent-encoding` crate's decode under axum's `Path`. Answers 0 when the bytes are not UTF-8.
@@ -882,8 +851,7 @@ fn _agnosai_route_answer(a, al, state, id, param: Str, body: Str, sc, hdrs): i64
         return agnosai_route_list_definitions(state);
     }
     if (id == AGN_ROUTE_CREATE_DEFINITION) {
-        if (a != 0) { return agnosai_route_create_definition_a(a, state, body); }
-        return agnosai_route_create_definition(state, body);
+        return agnosai_route_create_definition_in_a(al, state, body, sc);
     }
     if (id == AGN_ROUTE_LIST_TOOLS) {
         if (a != 0) { return agnosai_route_list_tools_a(a, state); }

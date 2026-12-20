@@ -1,0 +1,232 @@
+# What 2.8.2 broke on purpose in why a request is refused: where the reason says it was, what it quotes, and that it is logged.
+# Run with `scripts/mutants.py tests/mutants/refusals.toml`.
+
+[[mutant]]
+name = "where: the task is not said"
+file = "src/server/routes/crews.cyr"
+suites = ["server_refusals"]
+old = '''return agnosai_refusal_within(why, "task ", j, ": ");'''
+new = '''return 0;'''
+
+[[mutant]]
+name = "where: the agent is not said"
+file = "src/server/routes/crews.cyr"
+suites = ["server_refusals"]
+old = '''return agnosai_refusal_within(why, "agent ", i, ": ");'''
+new = '''return 0;'''
+
+[[mutant]]
+name = "where: the count starts at one"
+file = "src/server/routes/crews.cyr"
+suites = ["server_refusals"]
+old = '''return agnosai_refusal_within(why, "task ", j, ": ");'''
+new = '''return agnosai_refusal_within(why, "task ", j + 1, ": ");'''
+
+[[mutant]]
+name = "where: the tool's place is not said"
+file = "src/server/routes/crews.cyr"
+suites = ["server_refusals"]
+old = '''return agnosai_refusal_within(why, "required_tools[", i, "]");'''
+new = '''return 0;'''
+
+[[mutant]]
+name = "where: the dependency's place is the task's"
+file = "src/server/routes/crews.cyr"
+suites = ["server_refusals"]
+old = '''return agnosai_refuse_num(why, "dependencies[", i,'''
+new = '''return agnosai_refuse_num(why, "dependencies[", 0,'''
+
+[[mutant]]
+name = "within: the place goes last"
+file = "src/refusal.cyr"
+suites = ["server_refusals"]
+old = '''
+    str_builder_add_cstr_a(a, sb, after);
+    str_builder_add_a(a, sb, said);'''
+new = '''
+    str_builder_add_a(a, sb, said);
+    str_builder_add_cstr_a(a, sb, after);'''
+
+[[mutant]]
+name = "within: a place makes a reason"
+file = "src/refusal.cyr"
+suites = ["server_refusals"]
+old = '''
+    if (said == 0) { return 0; }
+'''
+new = '''
+    if (said == 0) { said = str_from_a(a, ""); }
+'''
+
+[[mutant]]
+name = "member: missing is not told from wrong"
+file = "src/refusal.cyr"
+suites = ["server_refusals"]
+old = '''
+    if (v == 0) {
+        str_builder_add_cstr_a(a, sb, " is missing");'''
+new = '''
+    if (v == 1) {
+        str_builder_add_cstr_a(a, sb, " is missing");'''
+
+[[mutant]]
+name = "text: the general one, always"
+file = "src/refusal.cyr"
+suites = ["server_refusals"]
+old = '''
+    if (load64(why + AGN_RF_TEXT) != 0) { return load64(why + AGN_RF_TEXT); }
+'''
+new = ""
+
+[[mutant]]
+name = "name: not cut"
+file = "src/refusal.cyr"
+suites = ["server_refusals"]
+old = '''    if (n <= AGNOSAI_REFUSAL_NAME_MAX) { return n; }'''
+new = '''    if (n >= 0) { return n; }'''
+
+[[mutant]]
+name = "name: cut a byte early"
+file = "src/refusal.cyr"
+suites = ["server_refusals"]
+old = '''    if (n <= AGNOSAI_REFUSAL_NAME_MAX) { return n; }'''
+new = '''
+    if (n < AGNOSAI_REFUSAL_NAME_MAX) { return n; }
+    if (n == AGNOSAI_REFUSAL_NAME_MAX) { return n - 1; }'''
+
+[[mutant]]
+name = "name: a character is split"
+file = "src/refusal.cyr"
+suites = ["server_refusals"]
+old = '''
+    while (n > 0 && (load8(str_data(name) + n) & 0xC0) == 0x80) { n = n - 1; }
+'''
+new = ""
+
+[[mutant]]
+name = "name: the cut is not shown"
+file = "src/refusal.cyr"
+suites = ["server_refusals"]
+old = ''' { str_builder_add_cstr_a(a, sb, "..."); }'''
+new = ''' { }'''
+
+[[mutant]]
+name = "name: not text, and passed on"
+file = "src/refusal.cyr"
+suites = ["server_refusals"]
+old = '''    if (agnosai_utf8_valid(str_data(name), n) == 1) { return'''
+new = '''    if (n >= 0) { return'''
+
+[[mutant]]
+name = "note: on the global heap"
+file = "src/refusal.cyr"
+suites = ["server_refusals"]
+old = '''
+    str_builder_add_cstr_a(a, sb, member);
+'''
+new = '''
+    str_builder_add_cstr_a(a, sb, member);
+    alloc(8);
+'''
+
+[[mutant]]
+name = "note: in the crew's arena"
+file = "src/server/routes/crews.cyr"
+suites = ["server_refusals"]
+old = '''    agnosai_refusal_start(&refusal, a);'''
+new = '''    agnosai_refusal_start(&refusal, ca);'''
+
+[[mutant]]
+name = "unknown: the last and not the first"
+file = "src/server/routes/mod.cyr"
+suites = ["server_refusals"]
+old = '''
+    var n = bayan_json_v_obj_len(obj);
+    var m = vec_len(allowed);
+    for (var i = 0; i < n; i = i + 1) {'''
+new = '''
+    var n = bayan_json_v_obj_len(obj);
+    var m = vec_len(allowed);
+    for (var i = n - 1; i >= 0; i = i - 1) {'''
+
+[[mutant]]
+name = "log: not logged"
+file = "src/server/routes/crews.cyr"
+suites = ["server_refusals"]
+old = '''
+        _agnosai_route_crew_warn(agnosai_route_str_member(v, "name"), said, sc);
+'''
+new = ""
+
+[[mutant]]
+name = "log: a definition is not logged"
+file = "src/server/routes/agents.cyr"
+suites = ["server_refusals"]
+old = '''
+        _agnosai_route_definition_warn(agnosai_route_str_member(v, "agent_key"), said, sc);
+'''
+new = ""
+
+[[mutant]]
+name = "log: a long name crowds out the reason"
+file = "src/server/routes/mod.cyr"
+suites = ["server_refusals"]
+old = '''str_data(name), _agnosai_refusal_name_len(name));'''
+new = '''str_data(name), str_len(name));'''
+
+[[mutant]]
+name = "log: a name of another type"
+file = "src/server/routes/mod.cyr"
+suites = ["server_refusals"]
+old = '''
+    if (m == 0 || bayan_json_v_is_str(m) == 0) { return 0; }
+    return bayan_json_v_str(m);'''
+new = '''
+    if (m == 0) { return 0; }
+    if (bayan_json_v_is_str(m) == 0) { return str_from("?"); }
+    return bayan_json_v_str(m);'''
+
+[[mutant]]
+name = "person: an unknown trait is called a level"
+file = "src/personality.cyr"
+suites = ["server_refusals"]
+old = '''return agnosai_refuse_name(why, "personality has no trait \"", bayan_json_v_obj_key(tv, i), "\"");'''
+new = '''return agnosai_refuse(why, "personality.traits is not valid");'''
+
+[[mutant]]
+name = "person: the trait is not named"
+file = "src/personality.cyr"
+suites = ["server_refusals"]
+old = '''return agnosai_refuse_name(why, "personality.traits.", bayan_json_v_obj_key(tv, i),'''
+new = '''return agnosai_refuse_name(why, "personality.traits.", str_from(""),'''
+
+[[mutant]]
+name = "definition: an array is an agent"
+file = "src/server/routes/agents.cyr"
+suites = ["server_refusals"]
+old = '''
+    if (bayan_json_v_is_obj(v) == 0) {
+        agnosai_refuse(&refusal, "body is not an object");
+    } else {
+'''
+new = '''
+    if (1 == 1) {
+'''
+
+[[mutant]]
+name = "budget: a crew's is not said"
+file = "src/server/routes/crews.cyr"
+suites = ["server_refusals"]
+old = '''
+    if (agnosai_spend_limits_from_value_why(bayan_json_v_obj_get_by_cstr(v, "budget"), &lim, why) == 0) { return 0; }
+    store64(r + AGN_CREQ_MAX_TOKENS'''
+new = '''
+    if (agnosai_spend_limits_from_value_why(bayan_json_v_obj_get_by_cstr(v, "budget"), &lim, 0) == 0) { return 0; }
+    store64(r + AGN_CREQ_MAX_TOKENS'''
+
+[[mutant]]
+name = "order: tasks before agents' reasons"
+file = "src/server/routes/crews.cyr"
+suites = ["server_refusals"]
+old = '''var ag = agnosai_agent_from_value_why_a(a, bayan_json_v_arr_get(av, i), why);'''
+new = '''var ag = agnosai_agent_from_value_why_a(a, bayan_json_v_arr_get(av, i), 0);'''

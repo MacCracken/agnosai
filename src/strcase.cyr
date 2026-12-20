@@ -317,3 +317,34 @@ fn agnosai_str_contains_ci_cstr(haystack: Str, needle_cstr): i64 {
     }
     return 0;
 }
+
+# Whether `n` bytes at `p` are UTF-8 as RFC 3629 has it, as Rust's `str::from_utf8` reads them: no
+# overlong form, no surrogate, nothing above U+10FFFF, no sequence cut short.
+fn agnosai_utf8_valid(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i) & 255;
+        if (c < 0x80) { i = i + 1; continue; }
+        var len = 0;
+        var lo = 0x80;
+        var hi = 0xBF;
+        if (c >= 0xC2 && c <= 0xDF) { len = 2; }
+        elif (c == 0xE0) { len = 3; lo = 0xA0; }
+        elif (c >= 0xE1 && c <= 0xEC) { len = 3; }
+        elif (c == 0xED) { len = 3; hi = 0x9F; }
+        elif (c >= 0xEE && c <= 0xEF) { len = 3; }
+        elif (c == 0xF0) { len = 4; lo = 0x90; }
+        elif (c >= 0xF1 && c <= 0xF3) { len = 4; }
+        elif (c == 0xF4) { len = 4; hi = 0x8F; }
+        else { return 0; }
+        if (i + len > n) { return 0; }
+        var c1 = load8(p + i + 1) & 255;
+        if (c1 < lo || c1 > hi) { return 0; }
+        for (var k = 2; k < len; k = k + 1) {
+            var ck = load8(p + i + k) & 255;
+            if (ck < 0x80 || ck > 0xBF) { return 0; }
+        }
+        i = i + len;
+    }
+    return 1;
+}

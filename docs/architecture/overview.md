@@ -67,6 +67,10 @@ an agent. The four GenAI operations keep their own record in `telemetry/genai`, 
 agent's allocator and writes it. What a personality does is in `orchestrator/crew_runner`, the prompt and the temperature,
 and in `orchestrator/scoring` (ADR 043).
 
+2.8.2 added `refusal`: why a request's body was not taken. The reader that refuses a value notes the reason in a small record of its
+caller's, and whoever called that reader adds where it was, so `risk is not low, medium or high` becomes `task 3: risk is …`. The crew
+and agent routes put it in their answer and their log.
+
 ⚠ The `[feature: …]` markers describe **the Rust line's `Cargo.toml`**, which is
 useful when reading the oracle. They are **not** the Cyrius port's scope: the
 port builds every module unconditionally, because a cargo feature gate is not a

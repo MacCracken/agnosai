@@ -2,9 +2,27 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-19 (the 2.8.1 release gate).
+> Last refreshed: 2026-12-20 (the 2.8.2 release gate).
 
-## Now — 2.8.1
+## Now — 2.8.2
+
+| | |
+|---|---|
+| **version** | **2.8.2** (cut 2026-12-20, `version-bump.sh`'s UTC date): a refused crew request, or agent definition, says which value was wrong and where, and logs it |
+| **cyrius pin** | **6.7.18**, unchanged |
+| **tests** | **126 suites, 15,132 assertions, 0 failed**, by `scripts/suites.py`. 2.8.1's read 14,908. New: `server_refusals`, which holds every refusal of both routes to its whole text. **26 mutants, all killed** the first time (`tests/mutants/refusals.toml`), and 2.8.0's 47, brought up to date with the code that moved. Written while probing: the JSON reader takes bytes that are not UTF-8, so a wrong member's name could have put them in an answer, which the old fixed text could not. They are shown as `?` |
+| **coverage** | **100%**: 121/121 files, 2,235/2,235 fns named by a test, from 2,220 |
+| **dist** | `dist/agnosai.cyr` 56,664 lines + `dist/agnosai-guard.cyr` 1,371, both v2.8.2, by `wc -l` (2.8.1's read 56,418 and 1,340). 130 modules: `refusal` is new. The guard profile gained `agnosai_utf8_valid`, which moved from the router to `strcase` |
+| **binary** | `build/agnosai` **3,523,232 B** (2.8.1: 3,518,032). aarch64 **8,376,400 B** (8,309,768), not compacted, built and not started. The native binary passed 10 live probes: the 422s of both routes as bytes on the wire, a name that is no UTF-8, one with a NUL, one of 5,000 emoji, the 1,000th task, and two 400s that had to stay as they were |
+| **deps** | Unchanged from 2.8.1 |
+| **lock** | `cyrius.lock` unchanged: 120 files, 9 commit pins |
+| **gates** | `scripts/gate.py`: every step passed here in 8 minutes. `scripts/gate.py --container` (ubuntu:26.04, wasmtime 47.0.3, new user, all 9 pins from GitHub, `--network host`): every `ci.yml` step passed in 13, 126 suites, 14,974 assertions, coverage 100%, fuzz 4/4, 22 benchmark files. `check-symbols.sh`: 4,106 definitions across 131 files. `check-clean.sh`: fmt and lint 280 files, doc 132, log lengths 279. A first run of it refused a log helper that took its module's name as a variable, as every log call has to name its own |
+| **benchmarks** | **A request that is taken costs what it did**: against 2.8.1 in turn, 10 rounds, `rest_create_crew_2_tasks` 165.4 → 165.6 µs, `rest_create_crew_2_tasks_hints` 190.0 → 188.0, `agent_from_json` 11.68 → 11.63, and all 26 rows of `core` and `rest_crews` within 1.6%. `bench-history.csv` has 313 rows for 2.8.2, median −4.1% on 2.8.1's, which is a quieter machine and not the code |
+| **memory** | A refused request keeps 0 B on the global heap, with its reason, through either route (`tests/server_refusals.tcyr`). Otherwise as 2.8.0's |
+| **consumer** | Not re-run. agnostic pins 2.3.7, and nothing in its source looks for the old text |
+| **build warnings**, **upstream filings** | Unchanged from 2.8.1 |
+
+### 2.8.1 — the release (2026-12-19)
 
 | | |
 |---|---|

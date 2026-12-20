@@ -6,7 +6,7 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.8.1 (2026-12-19).** 2.8.2 to 2.8.6 are next. The rest waits on another project, or on a
+**Status as of 2.8.2 (2026-12-20).** 2.8.3 to 2.8.6 are next. The rest waits on another project, or on a
 decision of the user's.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
@@ -50,7 +50,6 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 | Release | What it does |
 |---|---|
-| **2.8.2** | A refused crew request says which value was wrong |
 | **2.8.3** | An agent's fields are checked, as a task's are |
 | **2.8.4** | A crew request that would be misread is refused |
 | **2.8.5** | A crew's answer says which agent ran each task |
@@ -161,35 +160,11 @@ four with `agnosai_task_with_hint` once it re-pins, and its prompts then lose th
 [guide to testing](../guides/testing.md). 23 suites held something to a time a busy machine could miss, where two were known to, and
 none does now. Every release below goes through that gate.
 
-The order below is by what each needs and by how much the gap costs (the user, 2026-12-19). Refusals learn to say why before two
-releases add more of them. The answer names an agent by its key, so it waits until a crew's keys are unique. What only a library
+2.8.2 made a refused crew request, and a refused agent definition, say which value was wrong and where: `task 3: risk is not low, medium
+or high`. The check that refuses a value notes the reason (`src/refusal.cyr`), so what 2.8.3 and 2.8.4 refuse says why in the same way.
+
+The order below is by what each needs and by how much the gap costs (the user, 2026-12-19). The answer names an agent by its key, so it waits until a crew's keys are unique. What only a library
 caller meets comes last.
-
-#### 2.8.2 — a refused crew request says which value was wrong
-
-**The gap.** A crew request refused with a 422 is told `body is not a valid crew run request`, whatever was wrong: a misspelt
-trait, a string where a list goes, a member that does not exist. The request can hold 1,000 tasks. A 400 from the same route
-already names the task (`task 1: self-dependency`). 2.8.0 made this matter more, with six members that each have their own
-rules. The 422 is not logged either, where the 400 is. Found at 2.8.0, and asked for by the user on 2026-12-19. Nothing blocks
-it.
-
-- **The `error` says where and what**, in the 400s' form: `task 3: personality_trait is not a trait`,
-  `task 3: required_tools holds more than 64 names`, `task 3: unknown member "require_tools"`,
-  `agent 0: personality has no trait "Warmht"`, `manager is not a string`. For a closed list it says what is allowed:
-  `task 3: complexity is not low, medium or high`.
-- **The first thing wrong, in the order it is read**, and noted where it is found. A second pass that worked out the reason could
-  come to disagree with the one that refused.
-- **Only the text changes.** The status, what is refused and when stay as they are, so a client that reads the status notices
-  nothing.
-- **A member is named, and its value is not repeated.** The caller's own words are quoted only where they are the name that
-  is wrong, an unknown member or trait, and then cut to 64 bytes: the text goes into an answer and a log line.
-- **It is logged as the 400 is**, with the same reason.
-- **`POST /api/v1/agents/definitions` too**, as it reads an agent with the same function and says only
-  `body is not a valid agent definition`.
-- **Tests.** Every refusal `tests/server_task_hints.tcyr`, `server_routes_crews` and `personality` make names its task or agent
-  and its member. Of two things wrong, the first is named. A long or odd name comes back cut and escaped. A refused request
-  keeps 0 B on the global heap, and a good one costs what it did (`rest_create_crew_2_tasks`).
-- **Text:** the crew and definition answers in `docs/guides/api-reference.md`, which show no 422 today.
 
 #### 2.8.3 — an agent's fields are checked, as a task's are
 
@@ -209,7 +184,8 @@ was answered 200, and ran:
 | a `goal` or a `backstory` of 200 KB | All of it in the system prompt, on every call. `role` and `agent_key` are held to 10,000 bytes, and what a task says is cut at 50,000 |
 
 - **Wrong types, unknown members, unknown levels and empty names are refused, 422**, and what is over a limit or repeats a key
-  is a 400, as a crew request's are. 2.8.2 comes first so that each can say why.
+  is a 400, as a crew request's are. Each names the agent and the member. The one 400 there is today says only `agent 3: field exceeds
+  max length`, for either of the two it checks.
 - **Limits:** 10,000 bytes for each string, as `role` has, and 64 tools of 256 bytes, as a task's `required_tools` has.
 - **⚠ At the two routes, not in the reader they share.** `agnosai_agent_from_value_a` also reads definition files and crews' logs.
   A crew logged before this must still resume, and a file that loads today must still load.

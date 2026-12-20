@@ -130,57 +130,67 @@ var _AGN_TREQ_FIELDS = _agnosai_task_req_fields();
 # record and wrong here — serde rejects `"priority":"urgent"` rather than
 # quietly running the task at Normal. Same distinction `approval.rs` drew.
 fn agnosai_task_req_from_value_a(a, v): i64 {
-    if (bayan_json_v_is_obj(v) == 0) { return 0; }
-    if (agnosai_route_no_unknown_fields(v, _AGN_TREQ_FIELDS) == 0) { return 0; }
+    return agnosai_task_req_from_value_why_a(a, v, 0);
+}
+
+# `agnosai_task_req_from_value_a`, noting in `why` the first thing that refuses it, in the order it is read
+# here (2.8.2, `src/refusal.cyr`).
+fn agnosai_task_req_from_value_why_a(a, v, why): i64 {
+    if (bayan_json_v_is_obj(v) == 0) { return agnosai_refuse(why, "not an object"); }
+    var extra = agnosai_route_unknown_field(v, _AGN_TREQ_FIELDS);
+    if (extra != 0) { return agnosai_refuse_name(why, "unknown member \"", extra, "\""); }
 
     var d = bayan_json_v_obj_get_by_cstr(v, "description");
-    if (d == 0 || bayan_json_v_is_str(d) == 0) { return 0; }
+    if (d == 0 || bayan_json_v_is_str(d) == 0) { return agnosai_refuse_member(why, d, "description", "a string"); }
     var t = agnosai_task_req_new_a(a, str_clone_a(a, bayan_json_v_str(d)));
 
     var eo = bayan_json_v_obj_get_by_cstr(v, "expected_output");
     if (eo != 0 && bayan_json_v_is_null(eo) == 0) {
-        if (bayan_json_v_is_str(eo) == 0) { return 0; }
+        if (bayan_json_v_is_str(eo) == 0) { return agnosai_refuse(why, "expected_output is not a string"); }
         store64(t + AGN_TREQ_EXPECTED_OUTPUT, str_clone_a(a, bayan_json_v_str(eo)));
     }
 
     var pr = bayan_json_v_obj_get_by_cstr(v, "priority");
     if (pr != 0 && bayan_json_v_is_null(pr) == 0) {
-        if (bayan_json_v_is_str(pr) == 0) { return 0; }
+        if (bayan_json_v_is_str(pr) == 0 || _agnosai_priority_is_known(bayan_json_v_str(pr)) == 0) {
+            return agnosai_refuse(why, "priority is not background, low, normal, high or critical");
+        }
         var ps = bayan_json_v_str(pr);
-        if (_agnosai_priority_is_known(ps) == 0) { return 0; }
         store64(t + AGN_TREQ_PRIORITY, agnosai_task_priority_from_wire(ps));
         store64(t + AGN_TREQ_HAS_PRIORITY, 1);
     }
 
     var rv = bayan_json_v_obj_get_by_cstr(v, "risk");
     if (rv != 0 && bayan_json_v_is_null(rv) == 0) {
-        if (bayan_json_v_is_str(rv) == 0) { return 0; }
+        if (bayan_json_v_is_str(rv) == 0 || _agnosai_risk_is_known(bayan_json_v_str(rv)) == 0) {
+            return agnosai_refuse(why, "risk is not low, medium or high");
+        }
         var rs = bayan_json_v_str(rv);
-        if (_agnosai_risk_is_known(rs) == 0) { return 0; }
         store64(t + AGN_TREQ_RISK, agnosai_task_risk_from_wire(rs));
     }
 
     # `{"max_tokens":N,"max_cost_usd":X}`, either key optional (2.4.1, ADR 033). Anything that is
     # not such a budget refuses the request, rather than run the task with no limit.
     var lim: i64[2];
-    if (agnosai_spend_limits_from_value(bayan_json_v_obj_get_by_cstr(v, "budget"), &lim) == 0) { return 0; }
+    if (agnosai_spend_limits_from_value_why(bayan_json_v_obj_get_by_cstr(v, "budget"), &lim, why) == 0) { return 0; }
     store64(t + AGN_TREQ_MAX_TOKENS, load64(&lim));
     store64(t + AGN_TREQ_MAX_COST, load64(&lim + 8));
 
     var dv = bayan_json_v_obj_get_by_cstr(v, "dependencies");
     if (dv != 0 && bayan_json_v_is_null(dv) == 0) {
-        if (bayan_json_v_is_arr(dv) == 0) { return 0; }
+        if (bayan_json_v_is_arr(dv) == 0) { return agnosai_refuse(why, "dependencies is not an array"); }
         var deps = load64(t + AGN_TREQ_DEPENDENCIES);
         for (var i = 0; i < bayan_json_v_arr_len(dv); i = i + 1) {
             var e = bayan_json_v_arr_get(dv, i);
-            if (bayan_json_v_is_int(e) == 0) { return 0; }
             # The field is `Vec<usize>`, so a negative index is a
             # deserialization failure rather than an out-of-range error.
-            if (bayan_json_v_int(e) < 0) { return 0; }
+            if (bayan_json_v_is_int(e) == 0 || bayan_json_v_int(e) < 0) {
+                return agnosai_refuse_num(why, "dependencies[", i, "] is not a whole number of 0 or more");
+            }
             vec_push_a(a, deps, bayan_json_v_int(e));
         }
     }
-    if (_agnosai_task_req_hints_a(a, t, v) == 0) { return 0; }
+    if (_agnosai_task_req_hints_a(a, t, v, why) == 0) { return 0; }
     return t;
 }
 
@@ -202,21 +212,21 @@ fn agnosai_task_req_from_value(v): i64 {
 # ⚠ **Each is checked here because the scorer reads what it does not know as nothing asked.** A tool
 # list holding a number scores every agent full coverage, another complexity counts as medium, and a
 # trait bhava does not have is left out. Sent by mistake, none of them would show in the answer.
-fn _agnosai_task_req_hints_a(a, t, v): i64 {
-    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_REQUIRED_TOOLS, &_agnosai_hint_tools_ok) == 0) { return 0; }
-    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_COMPLEXITY, &_agnosai_hint_complexity_ok) == 0) { return 0; }
-    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_DOMAIN, &_agnosai_hint_domain_ok) == 0) { return 0; }
-    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_GPU_REQUIRED, &bayan_json_v_is_bool) == 0) { return 0; }
-    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_PERSONALITY_TRAIT, &_agnosai_hint_trait_ok) == 0) { return 0; }
-    return _agnosai_task_req_hint_a(a, t, v, AGN_JK_PERSONALITY_GROUP, &_agnosai_hint_group_ok);
+fn _agnosai_task_req_hints_a(a, t, v, why): i64 {
+    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_REQUIRED_TOOLS, &_agnosai_hint_tools_ok, why) == 0) { return 0; }
+    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_COMPLEXITY, &_agnosai_hint_complexity_ok, why) == 0) { return 0; }
+    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_DOMAIN, &_agnosai_hint_domain_ok, why) == 0) { return 0; }
+    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_GPU_REQUIRED, &_agnosai_hint_gpu_ok, why) == 0) { return 0; }
+    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_PERSONALITY_TRAIT, &_agnosai_hint_trait_ok, why) == 0) { return 0; }
+    return _agnosai_task_req_hint_a(a, t, v, AGN_JK_PERSONALITY_GROUP, &_agnosai_hint_group_ok, why);
 }
 
-# Read the one under `key`: 0 when it is there and `ok` refuses it. An absent one and a null ask for
-# nothing. What is kept is a copy in `a`, as the rest of the request is.
-fn _agnosai_task_req_hint_a(a, t, v, key: Str, ok): i64 {
+# Read the one under `key`: 0 when it is there and `ok` refuses it, saying why. An absent one and a null ask
+# for nothing. What is kept is a copy in `a`, as the rest of the request is.
+fn _agnosai_task_req_hint_a(a, t, v, key: Str, ok, why): i64 {
     var h = bayan_json_v_obj_get_by_str(v, key);
     if (h == 0 || bayan_json_v_is_null(h) == 1) { return 1; }
-    if (fncall1(ok, h) == 0) { return 0; }
+    if (fncall2(ok, h, why) == 0) { return 0; }
     var hints = load64(t + AGN_TREQ_HINTS);
     if (hints == 0) {
         hints = map_new_str_a(a);
@@ -235,38 +245,51 @@ fn _agnosai_hint_str_ok(h, max): i64 {
 }
 
 # `required_tools`: names, at most `AGNOSAI_CREW_MAX_REQUIRED_TOOLS` of them. An empty list asks for none.
-fn _agnosai_hint_tools_ok(h): i64 {
-    if (bayan_json_v_is_arr(h) == 0) { return 0; }
+fn _agnosai_hint_tools_ok(h, why): i64 {
+    if (bayan_json_v_is_arr(h) == 0) { return agnosai_refuse(why, "required_tools is not an array"); }
     var n = bayan_json_v_arr_len(h);
-    if (n > AGNOSAI_CREW_MAX_REQUIRED_TOOLS) { return 0; }
+    if (n > AGNOSAI_CREW_MAX_REQUIRED_TOOLS) {
+        return agnosai_refuse_num(why, "required_tools holds more than ", AGNOSAI_CREW_MAX_REQUIRED_TOOLS, " names");
+    }
     for (var i = 0; i < n; i = i + 1) {
-        if (_agnosai_hint_str_ok(bayan_json_v_arr_get(h, i), AGNOSAI_CREW_MAX_TOOL_NAME_LEN) == 0) { return 0; }
+        if (_agnosai_hint_str_ok(bayan_json_v_arr_get(h, i), AGNOSAI_CREW_MAX_TOOL_NAME_LEN) == 0) {
+            agnosai_refuse_num(why, " is not a string of 1 to ", AGNOSAI_CREW_MAX_TOOL_NAME_LEN, " bytes");
+            return agnosai_refusal_within(why, "required_tools[", i, "]");
+        }
     }
     return 1;
 }
 
 # `complexity`: spelled in lower case, as `priority` and `risk` are.
-fn _agnosai_hint_complexity_ok(h): i64 {
-    if (bayan_json_v_is_str(h) == 0) { return 0; }
-    var s = bayan_json_v_str(h);
-    if (str_eq_cstr(s, "low") == 1) { return 1; }
-    if (str_eq_cstr(s, "medium") == 1) { return 1; }
-    return str_eq_cstr(s, "high");
+fn _agnosai_hint_complexity_ok(h, why): i64 {
+    if (bayan_json_v_is_str(h) == 1) {
+        var s = bayan_json_v_str(h);
+        if (str_eq_cstr(s, "low") == 1) { return 1; }
+        if (str_eq_cstr(s, "medium") == 1) { return 1; }
+        if (str_eq_cstr(s, "high") == 1) { return 1; }
+    }
+    return agnosai_refuse(why, "complexity is not low, medium or high");
 }
 
-fn _agnosai_hint_domain_ok(h): i64 {
-    return _agnosai_hint_str_ok(h, AGNOSAI_CREW_MAX_STRING_LEN);
+fn _agnosai_hint_domain_ok(h, why): i64 {
+    if (_agnosai_hint_str_ok(h, AGNOSAI_CREW_MAX_STRING_LEN) == 1) { return 1; }
+    return agnosai_refuse_num(why, "domain is not a string of 1 to ", AGNOSAI_CREW_MAX_STRING_LEN, " bytes");
+}
+
+fn _agnosai_hint_gpu_ok(h, why): i64 {
+    if (bayan_json_v_is_bool(h) == 1) { return 1; }
+    return agnosai_refuse(why, "gpu_required is not true or false");
 }
 
 # `personality_trait`: one the scorer finds, so in any case, as it compares them.
-fn _agnosai_hint_trait_ok(h): i64 {
-    if (_agnosai_scoring_trait(h) < 0) { return 0; }
-    return 1;
+fn _agnosai_hint_trait_ok(h, why): i64 {
+    if (_agnosai_scoring_trait(h) >= 0) { return 1; }
+    return agnosai_refuse(why, "personality_trait is not a trait");
 }
 
-fn _agnosai_hint_group_ok(h): i64 {
-    if (_agnosai_scoring_group(h) < 0) { return 0; }
-    return 1;
+fn _agnosai_hint_group_ok(h, why): i64 {
+    if (_agnosai_scoring_group(h) >= 0) { return 1; }
+    return agnosai_refuse(why, "personality_group is not social, cognitive, behavioral or professional");
 }
 
 # Whether a string is one of `TaskPriority`'s five wire spellings. Needed
@@ -372,59 +395,69 @@ fn _agnosai_crew_req_fields(): i64 {
 # not a serde failure, so rejecting it here would be a divergence — the opposite
 # call from `priority`, which serde genuinely does type.
 fn agnosai_crew_req_from_value_a(a, v): i64 {
-    if (bayan_json_v_is_obj(v) == 0) { return 0; }
-    if (agnosai_route_no_unknown_fields(v, _agnosai_crew_req_fields_a(a)) == 0) { return 0; }
+    return agnosai_crew_req_from_value_why_a(a, v, 0);
+}
+
+# `agnosai_crew_req_from_value_a`, noting in `why` the first thing that refuses it, in the order it is read
+# here, with the agent or the task it is in: `task 3: risk is not low, medium or high` (2.8.2,
+# `src/refusal.cyr`). ⚠ `why` is given an allocator of its own, as `a` goes back to its orchestrator when
+# the request is refused.
+fn agnosai_crew_req_from_value_why_a(a, v, why): i64 {
+    if (bayan_json_v_is_obj(v) == 0) { return agnosai_refuse(why, "body is not an object"); }
+    var extra = agnosai_route_unknown_field(v, _agnosai_crew_req_fields_a(a));
+    if (extra != 0) { return agnosai_refuse_name(why, "unknown member \"", extra, "\""); }
 
     var n = bayan_json_v_obj_get_by_cstr(v, "name");
-    if (n == 0 || bayan_json_v_is_str(n) == 0) { return 0; }
+    if (n == 0 || bayan_json_v_is_str(n) == 0) { return agnosai_refuse_member(why, n, "name", "a string"); }
     var r = agnosai_crew_req_new_a(a, str_clone_a(a, bayan_json_v_str(n)));
 
     # `agents: Vec<AgentDefinition>` and `tasks: Vec<TaskRequest>` are both
     # required — no `#[serde(default)]` on either, so an absent one is a
     # deserialization failure rather than an empty vec. That matters: an empty
     # vec would reach `validate_crew_request` and produce a 400 with a specific
-    # message, where a missing field is a 422 with none.
+    # message, where a missing field is a 422.
     var av = bayan_json_v_obj_get_by_cstr(v, "agents");
-    if (av == 0 || bayan_json_v_is_arr(av) == 0) { return 0; }
+    if (av == 0 || bayan_json_v_is_arr(av) == 0) { return agnosai_refuse_member(why, av, "agents", "an array"); }
     var agents = load64(r + AGN_CREQ_AGENTS);
     for (var i = 0; i < bayan_json_v_arr_len(av); i = i + 1) {
-        var ag = agnosai_agent_from_value_a(a, bayan_json_v_arr_get(av, i));
-        if (ag == 0) { return 0; }
+        var ag = agnosai_agent_from_value_why_a(a, bayan_json_v_arr_get(av, i), why);
+        if (ag == 0) { return agnosai_refusal_within(why, "agent ", i, ": "); }
         vec_push_a(a, agents, ag);
     }
 
     var tv = bayan_json_v_obj_get_by_cstr(v, "tasks");
-    if (tv == 0 || bayan_json_v_is_arr(tv) == 0) { return 0; }
+    if (tv == 0 || bayan_json_v_is_arr(tv) == 0) { return agnosai_refuse_member(why, tv, "tasks", "an array"); }
     var tasks = load64(r + AGN_CREQ_TASKS);
     for (var j = 0; j < bayan_json_v_arr_len(tv); j = j + 1) {
-        var t = agnosai_task_req_from_value_a(a, bayan_json_v_arr_get(tv, j));
-        if (t == 0) { return 0; }
+        var t = agnosai_task_req_from_value_why_a(a, bayan_json_v_arr_get(tv, j), why);
+        if (t == 0) { return agnosai_refusal_within(why, "task ", j, ": "); }
         vec_push_a(a, tasks, t);
     }
 
     var pv = bayan_json_v_obj_get_by_cstr(v, "process");
     if (pv != 0 && bayan_json_v_is_null(pv) == 0) {
-        if (bayan_json_v_is_str(pv) == 0) { return 0; }
+        if (bayan_json_v_is_str(pv) == 0) { return agnosai_refuse(why, "process is not a string"); }
         store64(r + AGN_CREQ_PROCESS, str_clone_a(a, bayan_json_v_str(pv)));
     }
 
     var mc = bayan_json_v_obj_get_by_cstr(v, "max_concurrency");
     if (mc != 0 && bayan_json_v_is_null(mc) == 0) {
-        if (bayan_json_v_is_int(mc) == 0) { return 0; }
         # `Option<usize>` — a negative value does not deserialize.
-        if (bayan_json_v_int(mc) < 0) { return 0; }
+        if (bayan_json_v_is_int(mc) == 0 || bayan_json_v_int(mc) < 0) {
+            return agnosai_refuse(why, "max_concurrency is not a whole number of 0 or more");
+        }
         store64(r + AGN_CREQ_MAX_CONCURRENCY, bayan_json_v_int(mc));
         store64(r + AGN_CREQ_HAS_CONCURRENCY, 1);
     }
 
     var mg = bayan_json_v_obj_get_by_cstr(v, "manager");
     if (mg != 0 && bayan_json_v_is_null(mg) == 0) {
-        if (bayan_json_v_is_str(mg) == 0) { return 0; }
+        if (bayan_json_v_is_str(mg) == 0) { return agnosai_refuse(why, "manager is not a string"); }
         store64(r + AGN_CREQ_MANAGER, str_clone_a(a, bayan_json_v_str(mg)));
     }
 
     var lim: i64[2];
-    if (agnosai_spend_limits_from_value(bayan_json_v_obj_get_by_cstr(v, "budget"), &lim) == 0) { return 0; }
+    if (agnosai_spend_limits_from_value_why(bayan_json_v_obj_get_by_cstr(v, "budget"), &lim, why) == 0) { return 0; }
     store64(r + AGN_CREQ_MAX_TOKENS, load64(&lim));
     store64(r + AGN_CREQ_MAX_COST, load64(&lim + 8));
     return r;
@@ -801,11 +834,14 @@ fn agnosai_route_create_crew_in_a(a, state, body: Str, sc): i64 {
     # as they are, and an arena no crew came of goes back at once.
     var o = agnosai_app_state_orchestrator(state);
     var ca = agnosai_orchestrator_crew_arena(o);
-    var req = agnosai_crew_req_from_value_a(ca, v);
+    var refusal[AGNOSAI_REFUSAL_BYTES];
+    agnosai_refusal_start(&refusal, a);
+    var req = agnosai_crew_req_from_value_why_a(ca, v, &refusal);
     if (req == 0) {
         agnosai_crew_arena_give_back(ca);
-        return agnosai_route_error_a(a, AGNOSAI_HTTP_UNPROCESSABLE,
-          str_from_a(a, "body is not a valid crew run request"));
+        var said = agnosai_refusal_text(&refusal, "body is not a valid crew run request");
+        _agnosai_route_crew_warn(agnosai_route_str_member(v, "name"), said, sc);
+        return agnosai_route_error_a(a, AGNOSAI_HTTP_UNPROCESSABLE, said);
     }
 
     var err = agnosai_validate_crew_request_a(a, req);
@@ -886,12 +922,9 @@ fn agnosai_route_create_crew(state, body: Str): i64 {
 # the reason — which is the half an operator needs. The oracle logs both keys.
 fn _agnosai_route_crew_warn(name: Str, err: Str, sc): i64 {
     if (sakshi_get_level() < SK_WARN) { return 0; }
-    # sakshi carries one key/value per record, so the two the oracle logs are
-    # packed into one, on this stack: through 2.5.0 the line was built on the
-    # global heap, for good, for every request refused.
+    # On this stack: through 2.5.0 the line was built on the global heap, for good, for every request refused.
     var f[AGNOSAI_LOG_FIELDS_BYTES];
-    var n = agnosai_log_fields_start(&f, name);
-    n = agnosai_log_field_str(&f, n, "error", err);
+    var n = _agnosai_route_refused_fields(&f, name, err);
     agnosai_log_kv("agnosai::server::routes::crews", sc, SK_WARN, "crew request validation failed", 30, "crew", 4, &f,
       n);
     return 0;

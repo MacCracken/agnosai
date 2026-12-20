@@ -69,7 +69,8 @@ fn agnosai_route_list_definitions(state): i64 {
 #   `agent_key` / `name` / `role` / `goal`, or one of them not a string. This
 #   is serde's `UNPROCESSABLE_ENTITY`, and it covers both
 #   `create_definition_rejects_invalid_body` (`{"not":"valid"}`) and
-#   `create_definition_missing_required_fields_returns_422`.
+#   `create_definition_missing_required_fields_returns_422`. The `error` names
+#   the member: `goal is missing`, `personality has no trait "Warmness"` (2.8.2).
 #   `agnosai_agent_from_value` already gates on exactly serde's required set,
 #   so the two agree by construction rather than by a second list kept in sync.
 # * **500** — the oracle's `serde_json::to_value(&def)` failure arm. Kept
@@ -99,6 +100,22 @@ fn agnosai_route_list_definitions(state): i64 {
 # the same bytes and a stored definition would have taken on whatever that
 # caller posted. `tests/server_routes_agents.tcyr` pins both directions.
 fn agnosai_route_create_definition_a(a, state, body: Str): i64 {
+    return agnosai_route_create_definition_in_a(a, state, body, 0);
+}
+
+# A definition that was refused, and why, as a crew request's refusal is logged (2.8.2).
+fn _agnosai_route_definition_warn(key: Str, err: Str, sc): i64 {
+    if (sakshi_get_level() < SK_WARN) { return 0; }
+    var f[AGNOSAI_LOG_FIELDS_BYTES];
+    var n = _agnosai_route_refused_fields(&f, key, err);
+    agnosai_log_kv("agnosai::server::routes::agents", sc, SK_WARN, "agent definition validation failed", 34, "agent", 5,
+      &f, n);
+    return 0;
+}
+
+# `agnosai_route_create_definition_a` in the span whose context is `sc`, or in none for 0: what a refusal's
+# line of log is under (2.8.2).
+fn agnosai_route_create_definition_in_a(a, state, body: Str, sc): i64 {
     var v = bayan_json_v_parse_buf_a(a, str_data(body), str_len(body));
     if (v == 0) {
         return agnosai_route_error_a(a, HTTP_BAD_REQUEST,
@@ -107,10 +124,18 @@ fn agnosai_route_create_definition_a(a, state, body: Str): i64 {
 
     # **`default_alloc()`, not `a`** — see the header. The definition is
     # retained; everything else here is not.
-    var def = agnosai_agent_from_value_a(default_alloc(), v);
+    var refusal[AGNOSAI_REFUSAL_BYTES];
+    agnosai_refusal_start(&refusal, a);
+    var def = 0;
+    if (bayan_json_v_is_obj(v) == 0) {
+        agnosai_refuse(&refusal, "body is not an object");
+    } else {
+        def = agnosai_agent_from_value_why_a(default_alloc(), v, &refusal);
+    }
     if (def == 0) {
-        return agnosai_route_error_a(a, AGNOSAI_HTTP_UNPROCESSABLE,
-          str_from_a(a, "body is not a valid agent definition"));
+        var said = agnosai_refusal_text(&refusal, "body is not a valid agent definition");
+        _agnosai_route_definition_warn(agnosai_route_str_member(v, "agent_key"), said, sc);
+        return agnosai_route_error_a(a, AGNOSAI_HTTP_UNPROCESSABLE, said);
     }
 
     var value = agnosai_agent_to_value_a(a, def);

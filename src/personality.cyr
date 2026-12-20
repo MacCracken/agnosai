@@ -20,6 +20,8 @@
 
 # The member names it shares with a task and an agent.
 include "src/core/json.cyr"
+# What is wrong with a profile that is not one.
+include "src/refusal.cyr"
 
 # How many traits and levels there are, as bhava's.
 enum AgnosaiPersonalitySize {
@@ -64,11 +66,20 @@ var AGN_JK_TRAITS = str_from("traits");
 # **It allocates nothing**, so a refused agent costs its reader nothing. `out`'s texts are the tree's:
 # copy it with `agnosai_personality_copy_a` before the tree goes.
 fn agnosai_personality_read(v, out: *BhvPersonalityProfile): i64 {
-    # A value that is no object has no member, so it has no name.
+    return agnosai_personality_read_why(v, out, 0);
+}
+
+# `agnosai_personality_read`, noting in `why` what is not a profile's (2.8.2). The note is all it allocates.
+fn agnosai_personality_read_why(v, out: *BhvPersonalityProfile, why): i64 {
+    if (bayan_json_v_is_obj(v) == 0) { return agnosai_refuse(why, "personality is not an object"); }
     var nv = bayan_json_v_obj_get_by_cstr(v, "name");
-    if (nv == 0 || bayan_json_v_is_str(nv) == 0) { return 0; }
+    if (nv == 0 || bayan_json_v_is_str(nv) == 0) {
+        return agnosai_refuse_member(why, nv, "personality.name", "a string");
+    }
     var tv = bayan_json_v_obj_get_by_cstr(v, "traits");
-    if (tv == 0 || bayan_json_v_is_obj(tv) == 0) { return 0; }
+    if (tv == 0 || bayan_json_v_is_obj(tv) == 0) {
+        return agnosai_refuse_member(why, tv, "personality.traits", "an object");
+    }
     var dv = bayan_json_v_obj_get_by_cstr(v, "description");
 
     out.name = str_data(bayan_json_v_str(nv));
@@ -76,7 +87,7 @@ fn agnosai_personality_read(v, out: *BhvPersonalityProfile): i64 {
     out.description = 0;
     out.description_len = 0;
     if (dv != 0 && bayan_json_v_is_null(dv) == 0) {
-        if (bayan_json_v_is_str(dv) == 0) { return 0; }
+        if (bayan_json_v_is_str(dv) == 0) { return agnosai_refuse(why, "personality.description is not a string"); }
         out.description = str_data(bayan_json_v_str(dv));
         out.description_len = str_len(bayan_json_v_str(dv));
     }
@@ -88,11 +99,18 @@ fn agnosai_personality_read(v, out: *BhvPersonalityProfile): i64 {
     for (var i = 0; i < bayan_json_v_obj_len(tv); i = i + 1) {
         var kind = _agnosai_personality_index(_AGNOSAI_TRAIT_NAMES, AGN_PERSONALITY_TRAITS,
           bayan_json_v_obj_key(tv, i));
-        if (kind < 0) { return 0; }
+        if (kind < 0) {
+            return agnosai_refuse_name(why, "personality has no trait \"", bayan_json_v_obj_key(tv, i), "\"");
+        }
         var lv = bayan_json_v_obj_val(tv, i);
-        if (bayan_json_v_is_str(lv) == 0) { return 0; }
-        var level = _agnosai_personality_index(_AGNOSAI_LEVEL_NAMES, AGN_PERSONALITY_LEVELS, bayan_json_v_str(lv));
-        if (level < 0) { return 0; }
+        var level = 0 - 1;
+        if (bayan_json_v_is_str(lv) == 1) {
+            level = _agnosai_personality_index(_AGNOSAI_LEVEL_NAMES, AGN_PERSONALITY_LEVELS, bayan_json_v_str(lv));
+        }
+        if (level < 0) {
+            return agnosai_refuse_name(why, "personality.traits.", bayan_json_v_obj_key(tv, i),
+              " is not Lowest, Low, Balanced, High or Highest");
+        }
         bhv_personality_profile_set_trait(out, kind, level);
     }
     return 1;

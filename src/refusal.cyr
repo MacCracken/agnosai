@@ -1,0 +1,132 @@
+# =========================================================================
+# refusal — why a request's body was not taken (2.8.2).
+#
+# Port-local. serde said where and why a body did not deserialize, and the Rust line's routes passed that
+# on. The readers here answer 0, and the route could only say that the body was not valid.
+#
+# **The reason is noted where the value is refused**, by the reader that refuses it, so the two cannot come to
+# disagree, as a second pass over the body to explain the first one's answer could. A reader with a `_why` form
+# takes a record of its caller's, and 0 for a caller that does not ask:
+#
+#     var why[AGNOSAI_REFUSAL_BYTES];
+#     agnosai_refusal_start(&why, a);
+#     var req = agnosai_crew_req_from_value_why_a(ca, v, &why);
+#     if (req == 0) { ... agnosai_refusal_text(&why, "not a valid request") ... }
+#
+# Every function here that notes a reason answers 0, so that refusing is one line: `return agnosai_refuse(why, ..)`.
+# A reader notes what is wrong with its own members, and whoever called it says which one it was reading
+# (`agnosai_refusal_within`): `priority is not ..` becomes `task 3: priority is not ..`.
+#
+# **The text names a member and does not repeat its value**, as it goes into an answer and a line of log. The one
+# thing quoted is a name that is itself what is wrong, cut to `AGNOSAI_REFUSAL_NAME_MAX` bytes. It is in the
+# allocator the record was given, the request's. A body that is taken allocates nothing for this.
+# =========================================================================
+
+# Whether a name is UTF-8.
+include "src/strcase.cyr"
+
+enum AgnosaiRefusalOff {
+    AGN_RF_ALLOC = 0;
+    AGN_RF_TEXT = 8;
+}
+
+# What a caller keeps on its stack: `var why[AGNOSAI_REFUSAL_BYTES];`.
+const AGNOSAI_REFUSAL_BYTES = 16;
+
+# The most of a caller's own name a reason quotes.
+var AGNOSAI_REFUSAL_NAME_MAX = 64;
+
+# Make `why` a record with nothing noted, whose text will be in `a`. Returns it.
+fn agnosai_refusal_start(why, a): i64 {
+    store64(why + AGN_RF_ALLOC, a);
+    store64(why + AGN_RF_TEXT, 0);
+    return why;
+}
+
+# The reason noted in `why`, a Str, or `otherwise` for none: a reader that ran out of memory answers 0 as well.
+fn agnosai_refusal_text(why, otherwise): i64 {
+    if (load64(why + AGN_RF_TEXT) != 0) { return load64(why + AGN_RF_TEXT); }
+    return str_from_a(load64(why + AGN_RF_ALLOC), otherwise);
+}
+
+# Note `said`, a C string. Answers 0, as everything that notes a reason does.
+fn agnosai_refuse(why, said): i64 {
+    if (why == 0) { return 0; }
+    store64(why + AGN_RF_TEXT, str_from_a(load64(why + AGN_RF_ALLOC), said));
+    return 0;
+}
+
+# Note that `member` is missing, when `v` is 0, or is not `wanted`: `goal is missing`, `goal is not a string`.
+fn agnosai_refuse_member(why, v, member, wanted): i64 {
+    if (why == 0) { return 0; }
+    var a = load64(why + AGN_RF_ALLOC);
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, member);
+    if (v == 0) {
+        str_builder_add_cstr_a(a, sb, " is missing");
+    } else {
+        str_builder_add_cstr_a(a, sb, " is not ");
+        str_builder_add_cstr_a(a, sb, wanted);
+    }
+    store64(why + AGN_RF_TEXT, str_builder_build_a(a, sb));
+    return 0;
+}
+
+# Note `before`, the number `n`, and `after`.
+fn agnosai_refuse_num(why, before, n, after): i64 {
+    if (why == 0) { return 0; }
+    agnosai_refuse(why, after);
+    return agnosai_refusal_within(why, before, n, "");
+}
+
+# How much of `name` a reason quotes: all of it, or as many whole characters as fit the limit.
+fn _agnosai_refusal_name_len(name: Str): i64 {
+    var n = str_len(name);
+    if (n <= AGNOSAI_REFUSAL_NAME_MAX) { return n; }
+    n = AGNOSAI_REFUSAL_NAME_MAX;
+    while (n > 0 && (load8(str_data(name) + n) & 0xC0) == 0x80) { n = n - 1; }
+    return n;
+}
+
+# What a reason quotes of `name`, in `a`. A `?` stands for each byte past ASCII when it is not UTF-8: the JSON reader
+# takes any bytes, and the answer this goes into has to be text.
+fn _agnosai_refusal_name_a(a, name: Str): i64 {
+    var n = _agnosai_refusal_name_len(name);
+    if (agnosai_utf8_valid(str_data(name), n) == 1) { return str_new_a(a, str_data(name), n); }
+    var p = alloc_via(a, n);
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(str_data(name) + i);
+        if (c >= 0x80) { c = 63; }
+        store8(p + i, c);
+    }
+    return str_new_a(a, p, n);
+}
+
+# Note `before`, the caller's own `name`, cut, and `after`.
+fn agnosai_refuse_name(why, before, name: Str, after): i64 {
+    if (why == 0) { return 0; }
+    var a = load64(why + AGN_RF_ALLOC);
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, before);
+    str_builder_add_a(a, sb, _agnosai_refusal_name_a(a, name));
+    if (_agnosai_refusal_name_len(name) < str_len(name)) { str_builder_add_cstr_a(a, sb, "..."); }
+    str_builder_add_cstr_a(a, sb, after);
+    store64(why + AGN_RF_TEXT, str_builder_build_a(a, sb));
+    return 0;
+}
+
+# Put `before`, the number `n` and `after` in front of the reason noted, which says where it was found. With none
+# noted, as when a reader ran out of memory, it stays so.
+fn agnosai_refusal_within(why, before, n, after): i64 {
+    if (why == 0) { return 0; }
+    var a = load64(why + AGN_RF_ALLOC);
+    var said = load64(why + AGN_RF_TEXT);
+    if (said == 0) { return 0; }
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, before);
+    str_builder_add_int_a(a, sb, n);
+    str_builder_add_cstr_a(a, sb, after);
+    str_builder_add_a(a, sb, said);
+    store64(why + AGN_RF_TEXT, str_builder_build_a(a, sb));
+    return 0;
+}
