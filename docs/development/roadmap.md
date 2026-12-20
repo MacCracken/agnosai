@@ -6,7 +6,7 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.8.2 (2026-12-20).** 2.8.3 to 2.8.6 are next. The rest waits on another project, or on a
+**Status as of 2.8.3 (2026-12-20).** 2.8.4 to 2.8.6 are next. The rest waits on another project, or on a
 decision of the user's.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
@@ -50,7 +50,6 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 | Release | What it does |
 |---|---|
-| **2.8.3** | An agent's fields are checked, as a task's are |
 | **2.8.4** | A crew request that would be misread is refused |
 | **2.8.5** | A crew's answer says which agent ran each task |
 | **2.8.6** | The library keeps the promises the server does |
@@ -161,38 +160,14 @@ four with `agnosai_task_with_hint` once it re-pins, and its prompts then lose th
 none does now. Every release below goes through that gate.
 
 2.8.2 made a refused crew request, and a refused agent definition, say which value was wrong and where: `task 3: risk is not low, medium
-or high`. The check that refuses a value notes the reason (`src/refusal.cyr`), so what 2.8.3 and 2.8.4 refuse says why in the same way.
+or high`. The check that refuses a value notes the reason (`src/refusal.cyr`), so what is refused later says why in the same way.
 
-The order below is by what each needs and by how much the gap costs (the user, 2026-12-19). The answer names an agent by its key, so it waits until a crew's keys are unique. What only a library
-caller meets comes last.
+2.8.3 checked an agent in a request as a task in one is. A wrong type, an unknown member or level, an empty name, a string past 10,000
+bytes and a key two agents share are refused, where each had been dropped, misread or kept, and the crew answered 200. Definition files
+and crews' logs are read as they were. A crew's keys are unique, which is what 2.8.5 waited for.
 
-#### 2.8.3 — an agent's fields are checked, as a task's are
-
-**The gap.** A task's members are checked and an agent's mostly are not. Only `agent_key`, `name`, `role` and `goal` must be
-strings, and `personality` a profile. Asked for by the user on 2026-12-19. Each of these was sent to a 2.8.0 server that day,
-was answered 200, and ran:
-
-| Sent in an agent | What happened |
-|---|---|
-| `"tools": "echo"`, or `"tool": ["echo"]` | It ran with no tools. A list with a number in it lost the number |
-| `"complexity": 9`, or `"extreme"` | Scored as `medium` |
-| a `domain`, `backstory`, `hardware`, `gpu_required` or `gpu_memory_min_mb` of the wrong type | Left out |
-| `"gpu_memory_min_mb": -5` | Kept |
-| `"llm_model": ""` | The gateway was asked for a model named nothing |
-| an empty `agent_key` or `role` | Kept. As a definition it is stored under a name no path can reach |
-| two agents with one `agent_key` | Both kept. If it is the manager's, neither counts as a worker, so one never works, and 2.8.5's `agent` could mean either |
-| a `goal` or a `backstory` of 200 KB | All of it in the system prompt, on every call. `role` and `agent_key` are held to 10,000 bytes, and what a task says is cut at 50,000 |
-
-- **Wrong types, unknown members, unknown levels and empty names are refused, 422**, and what is over a limit or repeats a key
-  is a 400, as a crew request's are. Each names the agent and the member. The one 400 there is today says only `agent 3: field exceeds
-  max length`, for either of the two it checks.
-- **Limits:** 10,000 bytes for each string, as `role` has, and 64 tools of 256 bytes, as a task's `required_tools` has.
-- **⚠ At the two routes, not in the reader they share.** `agnosai_agent_from_value_a` also reads definition files and crews' logs.
-  A crew logged before this must still resume, and a file that loads today must still load.
-- **Breaking, and the CHANGELOG says so**: a request that ran with part of it dropped is refused. What must keep working, each with a
-  test: every preset's agent posted as it is, and a definition posted back as the server answered it, nulls and all.
-- **Text:** the agent table in `docs/guides/api-reference.md` gains the limits, and the threat model its row: it says
-  `MAX_STRING_LEN` guards an agent definition, and for the goal and the backstory it does not.
+The order below is by what each needs and by how much the gap costs (the user, 2026-12-19). The answer comes after the refusals. What
+only a library caller meets comes last.
 
 #### 2.8.4 — a crew request that would be misread is refused
 
@@ -206,7 +181,8 @@ was answered 200, and ran:
   later task runs first and is told the answer is missing. A `parallel` crew keeps no dependency at all. Both are documented, and
   both look in the answer like a crew that went well. Refused, naming the task and saying that `dag` would do it.
 - **`expected_output`** has no limit: 200 KB was accepted, and the prompt took the first 50,000 characters. Held to 10,000, as
-  `description` is. An empty `description` is accepted too, and refused then.
+  `description` is. An empty `description` is accepted too, and refused then. The 400 for a long one says `exceeds max length`, and will
+  say the limit, as an agent's does.
 - **Breaking, and the CHANGELOG says so.** It takes an ADR, as it undoes the Rust line's catch-all for `process` on purpose.
 - **`size` and `preset` on `POST /api/v1/a2a/receive`** are read and used for nothing, `"preset": "nope"` among them. They stay
   accepted, as a sender following the Rust line's shape may send them, and the reference says that they do nothing.

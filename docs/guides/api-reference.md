@@ -338,24 +338,31 @@ the same as leaving one out, and any value not described above is a 422 that run
 
 | Field | Type | Required | Default |
 |-------|------|----------|---------|
-| `agent_key` | string | yes | -- |
-| `name` | string | yes | -- |
-| `role` | string | yes | -- |
+| `agent_key` | string | yes | -- Not empty. No two agents of a crew have the same one, compared exactly: a crew names its manager by it |
+| `name` | string | yes | -- Not empty |
+| `role` | string | yes | -- Not empty |
 | `goal` | string | yes | -- |
 | `backstory` | string | no | null |
-| `domain` | string | no | null |
-| `tools` | array of string | no | [] — the registered tools this agent may call, and no others. ⚠ A name the server does not hold fails the task, naming the tool. That includes the names in `GET /api/v1/presets`, which are a vocabulary for a consumer to resolve |
-| `complexity` | string | no | "medium" |
-| `llm_model` | string | no | null — the tier `complexity` calls for, from hoosh's catalog (see *Model selection*). An id as hoosh lists it, sent exactly as listed. There are no tier aliases: `"capable"` is sent as the word |
+| `domain` | string | no | null. Not empty |
+| `tools` | array of string | no | []. At most 64, each 1 to 256 bytes: the registered tools this agent may call, and no others. ⚠ A name the server does not hold fails the task, naming the tool. That includes the names in `GET /api/v1/presets`, which are a vocabulary for a consumer to resolve |
+| `complexity` | string | no | "medium". `low`, `medium` or `high`, in any case. `simple` and `complex` are other words for the first and the last |
+| `llm_model` | string | no | null. Not empty: the tier `complexity` calls for, when there is none, from hoosh's catalog (see *Model selection*). An id as hoosh lists it, sent exactly as listed. There are no tier aliases: `"capable"` is sent as the word |
 | `gpu_required` | bool | no | false |
 | `gpu_preferred` | bool | no | false |
-| `gpu_memory_min_mb` | int | no | null |
+| `gpu_memory_min_mb` | int | no | null. 0 or more |
+| `hardware` | object | no | null. What the agent needs of a node: `accelerators` (an array of `cpu`, `cuda`, `rocm`, `metal`, `vulkan` and `tpu`), `min_memory_mb`, `min_device_count` and `min_cpu_cores` (0 or more), and `required_family` (`cpu`, `gpu`, `npu`, `tpu` or `ai_asic`). Kept with the agent and answered; the crew does not read it |
 | `personality` | object | no | null. `name` (string, required), `description` (string) and `traits` (object, required): a map of trait to level, where a trait left out is `Balanced` (2.7.0, [ADR 043](../adr/043-an-agents-personality-is-bhavas-copied-and-capped.md)). It shapes the agent's system prompt and temperature |
 
 The traits are `Formality`, `Humor`, `Verbosity`, `Directness`, `Warmth`, `Empathy`, `Patience`, `Confidence`,
 `Creativity`, `RiskTolerance`, `Curiosity`, `Skepticism`, `Autonomy`, `Pedagogy` and `Precision`. The levels are `Lowest`,
 `Low`, `Balanced`, `High` and `Highest`. Both are spelled exactly so. ⚠ **Anything else refuses the request, 422**, where
 2.6.2 and before accepted any `personality` and ignored it.
+
+**An agent is taken whole or refused** (2.8.3). A member of the wrong type, one that is not in the table, a level there is not and an
+empty name are a **422**. A string of more than 10,000 bytes, more than 64 tools, a tool's name of more than 256 bytes and an
+`agent_key` another agent of the crew has are a **400**. The `error` names the agent and the member, as
+[above](#post-apiv1crews). Null is the same as leaving a member out, so a definition can be posted back as it was answered. Through
+2.8.2 a wrong type or an unknown member was dropped and the crew ran without it, and an unknown `complexity` was read as `medium`.
 
 **Response (200 OK):**
 
@@ -585,7 +592,9 @@ Register a new agent definition.
 Returns the accepted definition as JSON (echo), its personality with all fifteen traits.
 
 A body that is not one is a **422**, whose `error` says why, in the words a crew's agent is refused with: `goal is missing`,
-`personality.traits.Warmth is not Lowest, Low, Balanced, High or Highest` (2.8.2). One that is not JSON is a 400.
+`personality.traits.Warmth is not Lowest, Low, Balanced, High or Highest` (2.8.2). One that is not JSON is a 400, and so is one
+over a limit: `goal is longer than 10000 bytes` (2.8.3). What a definition is held to is the table under
+[*Agent definition fields*](#post-apiv1crews).
 
 ---
 

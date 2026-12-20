@@ -21,6 +21,8 @@
 
 # One log event, with this module's target and its span (ADR 042).
 include "src/log.cyr"
+# What an agent in a request is checked for, as a definition is (2.8.3).
+include "src/server/routes/agents.cyr"
 
 # The oracle's three request caps (`crews.rs:74-81`).
 var AGNOSAI_CREW_MAX_AGENTS = 100;
@@ -420,7 +422,9 @@ fn agnosai_crew_req_from_value_why_a(a, v, why): i64 {
     if (av == 0 || bayan_json_v_is_arr(av) == 0) { return agnosai_refuse_member(why, av, "agents", "an array"); }
     var agents = load64(r + AGN_CREQ_AGENTS);
     for (var i = 0; i < bayan_json_v_arr_len(av); i = i + 1) {
-        var ag = agnosai_agent_from_value_why_a(a, bayan_json_v_arr_get(av, i), why);
+        var asked = bayan_json_v_arr_get(av, i);
+        var ag = 0;
+        if (agnosai_route_agent_check(asked, why) == 1) { ag = agnosai_agent_from_value_why_a(a, asked, why); }
         if (ag == 0) { return agnosai_refusal_within(why, "agent ", i, ": "); }
         vec_push_a(a, agents, ag);
     }
@@ -577,11 +581,23 @@ fn agnosai_validate_crew_request_a(al, r): i64 {
         return str_builder_build_a(al, sb2);
     }
 
+    # Every limit of an agent's, and which member is over it (2.8.3). The oracle checked the key and the role, and said
+    # `field exceeds max length` of either.
+    #
+    # **A key is one agent's.** It is how a crew names its manager and its answer an agent. With two of the manager's,
+    # neither counted as a worker.
+    var why[AGNOSAI_REFUSAL_BYTES];
+    agnosai_refusal_start(&why, al);
     for (var i = 0; i < vec_len(agents); i = i + 1) {
-        var a = vec_get(agents, i);
-        if (str_len(agnosai_agent_key(a)) > AGNOSAI_CREW_MAX_STRING_LEN
-          || str_len(agnosai_agent_role(a)) > AGNOSAI_CREW_MAX_STRING_LEN) {
-            return _agnosai_crew_err_indexed_a(al, "agent ", i, ": field exceeds max length");
+        var ok = agnosai_route_agent_limits(vec_get(agents, i), &why);
+        for (var e = 0; e < i && ok == 1; e = e + 1) {
+            if (str_eq(agnosai_agent_key(vec_get(agents, e)), agnosai_agent_key(vec_get(agents, i))) == 1) {
+                ok = agnosai_refuse_num(&why, "agent_key is the same as agent ", e, "'s");
+            }
+        }
+        if (ok == 0) {
+            agnosai_refusal_within(&why, "agent ", i, ": ");
+            return agnosai_refusal_text(&why, "an agent is over a limit");
         }
     }
 

@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.3] — 2026-12-20
+
+An agent in a request is checked, as a task in one is. Until now what was wrong in it was dropped, and the crew ran without it: an
+agent whose `tools` was a string had no tools, and the answer was a 200.
+
+### Breaking
+
+- **`POST /api/v1/crews` and `POST /api/v1/agents/definitions` refuse an agent they would not read whole**, where they answered 200
+  or 201. What to change is what the `error` says:
+
+  | Sent in an agent | It was | It is |
+  |---|---|---|
+  | a member of the wrong type: `"tools": "echo"`, `"gpu_required": "true"` | left out | 422, `tools is not an array` |
+  | a member there is not: `"tool": ["echo"]` | left out | 422, `unknown member "tool"` |
+  | a level there is not: `"complexity": "extreme"` | read as `medium` | 422, `complexity is not low, medium or high` |
+  | an accelerator or a family there is not, in `hardware` | read as `cpu` | 422, naming those there are |
+  | an empty `agent_key`, `name`, `role`, `domain`, `llm_model` or tool | kept | 422, `llm_model is empty` |
+  | a string of more than 10,000 bytes, more than 64 tools, or a tool's name of more than 256 | kept | 400, `goal is longer than 10000 bytes` |
+  | two agents of one crew with one `agent_key` | both kept | 400, `agent 2: agent_key is the same as agent 0's` |
+
+  **What works is as it was**: null for any member that may be left out, a definition posted back as it was answered, every preset's
+  agents, a level in any case, `simple` and `complex`, and an empty `goal` or `backstory`.
+- `agnosai_validate_crew_request` makes the last two of those checks for a crew built in the library too. An over-long key or role is
+  told by its name, where it was `field exceeds max length`.
+
+### Added
+
+- **`agnosai_route_agent_check` and `agnosai_route_agent_limits`**, the checks, for a consumer with routes of its own. Definition files,
+  and the logs crews are resumed from, are read as they were.
+
+### Fixed
+
+- **An agent whose `complexity` is `simple` or `complex` is scored as `low` or `high`.** The model router read both words and the scorer
+  took them for `medium`, so such an agent was given the model of one level and the tasks of another.
+- **A definition that is refused keeps nothing for good.** It is read into the request's memory first.
+
+### Performance
+
+- Checking an agent adds about 3 µs to posting its crew: `rest_create_crew_2_tasks` 165.7 → 168.9 µs (+1.9%), the best of 12 rounds in
+  turn with 2.8.2.
+- Scoring an agent is a little faster, as a level is told by its length: `score_agent_no_context` 180 → 171 ns (−5%),
+  `score_agent_rich_context` 943 → 910 (−3%), the best of 27.
+
 ## [2.8.2] — 2026-12-20
 
 A refused crew request says which value was wrong. It was told `body is not a valid crew run request`, whatever it was, in a body

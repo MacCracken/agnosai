@@ -1,0 +1,421 @@
+# =========================================================================
+# server_agent_fields.tcyr — an agent in a request is checked, as a task is (2.8.3).
+#
+# No oracle: the Rust line's serde refused the wrong types, and the port's reader dropped them. Through
+# `POST /api/v1/crews` and `POST /api/v1/agents/definitions`:
+#
+#   * a wrong type, a member or a level there is not, and an empty name are a 422, in the same words;
+#   * what is over a limit is a 400, at the limit it is not, and so is a key two agents have;
+#   * what a client could send keeps working: nulls, an answer posted back, every preset's agents;
+#   * the reader those routes share with files and logs takes all it did.
+#
+# Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
+# =========================================================================
+
+include "src/units.cyr"
+include "src/arena_pool.cyr"
+include "src/order.cyr"
+include "src/id.cyr"
+include "src/strcase.cyr"
+include "src/telemetry/mod.cyr"
+include "src/core/mod.cyr"
+include "src/read_file.cyr"
+include "src/definitions/mod.cyr"
+include "src/learning/mod.cyr"
+include "src/llm/mod.cyr"
+include "src/server/ssrf.cyr"
+include "src/server/prompt_guard.cyr"
+include "src/server/output_filter.cyr"
+include "src/server/prometheus.cyr"
+include "src/server/auth.cyr"
+include "src/guarded_fetch.cyr"
+include "src/chan_lossy.cyr"
+include "src/server/sse.cyr"
+include "src/sandbox/mod.cyr"
+include "src/tools/mod.cyr"
+include "src/orchestrator/mod.cyr"
+include "src/server/state.cyr"
+include "src/server/routes/mod.cyr"
+include "src/server/routes/agents.cyr"
+include "src/server/routes/crews.cyr"
+include "tests/test_helpers.cyr"
+
+var _t_orch = 0;
+var _t_state = 0;
+
+# The `error` of `r`, which has to have the status `want`, or what was there in its place.
+fn _t_error(r, want): i64 {
+    if (agnosai_route_status(r) != want) { return str_from("(another status)"); }
+    return bayan_json_v_str(bayan_json_v_obj_get_by_cstr(agnosai_route_body(r), "error"));
+}
+
+fn _t_says(got: Str, want, name): i64 {
+    if (str_eq_cstr(got, want) == 0) {
+        print("      said: ", 12);
+        println(str_cstr(got));
+    }
+    return assert_eq(str_eq_cstr(got, want), 1, name);
+}
+
+# An agent whole but for `more`, members with a leading comma.
+fn _t_one(key, more): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"agent_key\":\"");
+    str_builder_add_cstr(sb, key);
+    str_builder_add_cstr(sb, "\",\"name\":\"N\",\"role\":\"r\",\"goal\":\"g\"");
+    str_builder_add_cstr(sb, more);
+    str_builder_add_cstr(sb, "}");
+    return str_builder_build(sb);
+}
+
+# A crew of the agents `js`, with one task.
+fn _t_crew_of(js: Str): i64 {
+    return str_cat(str_cat(str_from("{\"name\":\"c\",\"tasks\":[{\"description\":\"d\"}],\"agents\":["), js),
+      str_from("]}"));
+}
+
+fn _t_post_crew(js: Str): i64 { return agnosai_route_create_crew(_t_state, _t_crew_of(js)); }
+fn _t_post_def(js: Str): i64 { return agnosai_route_create_definition(_t_state, js); }
+
+# The agent `js` is refused with `status` and `want` as a definition, and as the second of a crew with its place.
+fn _t_both(js: Str, status, want): i64 {
+    var defs = agnosai_app_state_definition_count(_t_state);
+    var crews = agnosai_orchestrator_crew_count(_t_orch);
+    _t_says(_t_error(_t_post_def(js), status), want, want);
+    var two = str_cat(str_cat(_t_one("first", ""), str_from(",")), js);
+    var placed = str_cstr(str_cat(str_from("agent 1: "), str_from(want)));
+    _t_says(_t_error(_t_post_crew(two), status), placed, placed);
+    assert_eq(agnosai_app_state_definition_count(_t_state), defs, "nothing is stored");
+    return assert_eq(agnosai_orchestrator_crew_count(_t_orch), crews, "and no crew is made");
+}
+
+fn _t_no(more, want): i64 { return _t_both(_t_one("k", more), AGNOSAI_HTTP_UNPROCESSABLE, want); }
+
+# The agent with `more` is taken by both.
+fn _t_yes(more, name): i64 {
+    assert_eq(agnosai_route_status(_t_post_def(_t_one("k", more))), AGNOSAI_HTTP_CREATED, name);
+    return assert_eq(agnosai_route_status(_t_post_crew(_t_one("k", more))), HTTP_OK, "in a crew too");
+}
+
+# ── what is refused ────────────────────────────────────────────────────────
+
+fn test_wrong(): i64 {
+    test_group("a wrong type, an unknown member and an unknown level are a 422");
+    _t_no(",\"tool\":[\"echo\"]", "unknown member \"tool\"");
+    _t_no(",\"backstory\":7", "backstory is not a string");
+    _t_no(",\"domain\":[\"security\"]", "domain is not a string");
+    _t_no(",\"tools\":\"echo\"", "tools is not an array");
+    _t_no(",\"tools\":{\"echo\":true}", "tools is not an array");
+    _t_no(",\"tools\":[\"echo\",7]", "tools[1] is not a string");
+    _t_no(",\"tools\":[null]", "tools[0] is not a string");
+    _t_no(",\"complexity\":9", "complexity is not low, medium or high");
+    _t_no(",\"complexity\":\"extreme\"", "complexity is not low, medium or high");
+    _t_no(",\"complexity\":\"\"", "complexity is not low, medium or high");
+    _t_no(",\"llm_model\":false", "llm_model is not a string");
+    _t_no(",\"gpu_required\":\"true\"", "gpu_required is not true or false");
+    _t_no(",\"gpu_required\":1", "gpu_required is not true or false");
+    _t_no(",\"gpu_preferred\":[]", "gpu_preferred is not true or false");
+    _t_no(",\"gpu_memory_min_mb\":-5", "gpu_memory_min_mb is not a whole number of 0 or more");
+    _t_no(",\"gpu_memory_min_mb\":\"8\"", "gpu_memory_min_mb is not a whole number of 0 or more");
+    _t_no(",\"gpu_memory_min_mb\":1.5", "gpu_memory_min_mb is not a whole number of 0 or more");
+    _t_no(",\"personality\":{\"name\":\"p\",\"traits\":{},\"descripton\":\"d\"}",
+      "unknown member \"personality.descripton\"");
+    _t_no(",\"personality\":7", "personality is not an object");
+    _t_no(",\"personality\":{\"name\":\"p\",\"traits\":{\"Warmness\":\"High\"}}",
+      "personality has no trait \"Warmness\"");
+    return 0;
+}
+
+fn test_hardware(): i64 {
+    test_group("hardware, whose reader takes what it does not know for a CPU");
+    _t_no(",\"hardware\":\"gpu\"", "hardware is not an object");
+    _t_no(",\"hardware\":{\"min_memory\":1}", "unknown member \"hardware.min_memory\"");
+    _t_no(",\"hardware\":{\"accelerators\":\"cuda\"}", "hardware.accelerators is not an array");
+    _t_no(",\"hardware\":{\"accelerators\":[\"cuda\",\"cudda\"]}",
+      "hardware.accelerators[1] is not cpu, cuda, rocm, metal, vulkan or tpu");
+    _t_no(",\"hardware\":{\"accelerators\":[1]}",
+      "hardware.accelerators[0] is not cpu, cuda, rocm, metal, vulkan or tpu");
+    _t_no(",\"hardware\":{\"min_memory_mb\":-1}", "hardware.min_memory_mb is not a whole number of 0 or more");
+    _t_no(",\"hardware\":{\"min_device_count\":\"2\"}", "hardware.min_device_count is not a whole number of 0 or more");
+    _t_no(",\"hardware\":{\"min_cpu_cores\":0.5}", "hardware.min_cpu_cores is not a whole number of 0 or more");
+    _t_no(",\"hardware\":{\"required_family\":\"dsp\"}",
+      "hardware.required_family is not cpu, gpu, npu, tpu or ai_asic");
+    _t_no(",\"hardware\":{\"required_family\":1}", "hardware.required_family is not cpu, gpu, npu, tpu or ai_asic");
+    _t_yes(",\"hardware\":{\"accelerators\":[\"cpu\",\"cuda\",\"rocm\",\"metal\",\"vulkan\",\"tpu\"]}",
+      "every accelerator there is is taken");
+    _t_yes(",\"hardware\":{\"required_family\":\"cpu\"}", "and every family: cpu");
+    _t_yes(",\"hardware\":{\"required_family\":\"gpu\"}", "gpu");
+    _t_yes(",\"hardware\":{\"required_family\":\"npu\"}", "npu");
+    _t_yes(",\"hardware\":{\"required_family\":\"tpu\"}", "tpu");
+    _t_yes(",\"hardware\":{\"required_family\":\"ai_asic\"}", "ai_asic");
+    _t_yes(",\"hardware\":{\"accelerators\":null,\"min_cpu_cores\":null}", "a null in it is nothing said");
+    return 0;
+}
+
+fn test_empty(): i64 {
+    test_group("a name that is empty is a 422, and a text may be");
+    _t_both(_t_one("", ""), AGNOSAI_HTTP_UNPROCESSABLE, "agent_key is empty");
+    _t_both(str_from("{\"agent_key\":\"k\",\"name\":\"\",\"role\":\"r\",\"goal\":\"g\"}"), AGNOSAI_HTTP_UNPROCESSABLE,
+      "name is empty");
+    _t_both(str_from("{\"agent_key\":\"k\",\"name\":\"N\",\"role\":\"\",\"goal\":\"g\"}"), AGNOSAI_HTTP_UNPROCESSABLE,
+      "role is empty");
+    _t_no(",\"domain\":\"\"", "domain is empty");
+    _t_no(",\"tools\":[\"echo\",\"\"]", "tools[1] is empty");
+    _t_no(",\"llm_model\":\"\"", "llm_model is empty");
+    assert_eq(agnosai_route_status(_t_post_def(str_from(
+            "{\"agent_key\":\"k\",\"name\":\"N\",\"role\":\"r\",\"goal\":\"\",\"backstory\":\"\",\"tools\":[]}"))),
+      AGNOSAI_HTTP_CREATED, "a goal, a backstory and a list of tools may be");
+    return 0;
+}
+
+# ── what is too much ───────────────────────────────────────────────────────
+
+# `,"member":"aaa…"`, `n` long.
+fn _t_long(member, n): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, ",\"");
+    str_builder_add_cstr(sb, member);
+    str_builder_add_cstr(sb, "\":\"");
+    for (var i = 0; i < n; i = i + 1) { str_builder_putc(sb, 97); }
+    str_builder_add_cstr(sb, "\"");
+    return str_cstr(str_builder_build(sb));
+}
+
+# An agent whose required member `member` is `n` long.
+fn _t_req_long(member, n): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"x\":0");
+    if (streq(member, "agent_key") == 0) { str_builder_add_cstr(sb, ",\"agent_key\":\"k\""); }
+    if (streq(member, "name") == 0) { str_builder_add_cstr(sb, ",\"name\":\"N\""); }
+    if (streq(member, "role") == 0) { str_builder_add_cstr(sb, ",\"role\":\"r\""); }
+    if (streq(member, "goal") == 0) { str_builder_add_cstr(sb, ",\"goal\":\"g\""); }
+    str_builder_add_cstr(sb, _t_long(member, n));
+    str_builder_add_cstr(sb, "}");
+    # Without the first member, which only saves a comma.
+    var s = str_builder_build(sb);
+    return str_cat(str_from("{"), str_sub(s, 7, str_len(s) - 7));
+}
+
+fn _t_limit_of(member): i64 {
+    var max = AGNOSAI_AGENT_MAX_STRING_LEN;
+    assert_eq(agnosai_route_status(_t_post_def(_t_req_long(member, max))), AGNOSAI_HTTP_CREATED, member);
+    assert_eq(agnosai_route_status(_t_post_crew(_t_req_long(member, max))), HTTP_OK, "10,000 bytes are taken");
+    return _t_both(_t_req_long(member, max + 1), HTTP_BAD_REQUEST,
+      str_cstr(str_cat(str_from(member), str_from(" is longer than 10000 bytes"))));
+}
+
+fn _t_opt_limit_of(member): i64 {
+    _t_yes(_t_long(member, AGNOSAI_AGENT_MAX_STRING_LEN), member);
+    return _t_both(_t_one("k", _t_long(member, AGNOSAI_AGENT_MAX_STRING_LEN + 1)), HTTP_BAD_REQUEST,
+      str_cstr(str_cat(str_from(member), str_from(" is longer than 10000 bytes"))));
+}
+
+# `,"tools":["t",…]`, `count` of them, the last `n` long.
+fn _t_tools(count, n): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, ",\"tools\":[");
+    for (var i = 0; i < count - 1; i = i + 1) { str_builder_add_cstr(sb, "\"t\","); }
+    str_builder_add_cstr(sb, "\"");
+    for (var j = 0; j < n; j = j + 1) { str_builder_putc(sb, 97); }
+    str_builder_add_cstr(sb, "\"]");
+    return str_cstr(str_builder_build(sb));
+}
+
+# `,"personality":{…}` whose `member` is `n` long.
+fn _t_person(member, n): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, ",\"personality\":{\"traits\":{}");
+    if (streq(member, "name") == 0) { str_builder_add_cstr(sb, ",\"name\":\"p\""); }
+    str_builder_add_cstr(sb, _t_long(member, n));
+    str_builder_add_cstr(sb, "}");
+    return str_cstr(str_builder_build(sb));
+}
+
+fn test_limits(): i64 {
+    test_group("what is over a limit is a 400, and at it is taken");
+    assert_eq(AGNOSAI_AGENT_MAX_STRING_LEN, 10000, "10,000 bytes a string");
+    assert_eq(AGNOSAI_AGENT_MAX_TOOLS, 64, "64 tools");
+    assert_eq(AGNOSAI_AGENT_MAX_TOOL_NAME_LEN, 256, "of 256 bytes");
+    _t_limit_of("agent_key");
+    _t_limit_of("name");
+    _t_limit_of("role");
+    _t_limit_of("goal");
+    _t_opt_limit_of("backstory");
+    _t_opt_limit_of("domain");
+    _t_opt_limit_of("llm_model");
+    assert_eq(agnosai_route_status(_t_post_def(_t_one("k", _t_tools(64, 256)))), AGNOSAI_HTTP_CREATED,
+      "64 tools, one of 256 bytes, are taken");
+    _t_both(_t_one("k", _t_tools(65, 1)), HTTP_BAD_REQUEST, "tools holds more than 64 names");
+    _t_both(_t_one("k", _t_tools(3, 257)), HTTP_BAD_REQUEST, "tools[2] is longer than 256 bytes");
+    _t_yes(_t_person("name", 10000), "a personality's name of 10,000 bytes");
+    _t_both(_t_one("k", _t_person("name", 10001)), HTTP_BAD_REQUEST, "personality.name is longer than 10000 bytes");
+    _t_both(_t_one("k", _t_person("description", 10001)), HTTP_BAD_REQUEST,
+      "personality.description is longer than 10000 bytes");
+    # What is wrong anywhere comes before what is too much: the 422s are found as the body is read.
+    var two = str_cat(str_cat(_t_req_long("goal", 10001), str_from(",")), _t_one("b", ",\"tools\":7"));
+    _t_says(_t_error(_t_post_crew(two), AGNOSAI_HTTP_UNPROCESSABLE), "agent 1: tools is not an array",
+      "a 422 comes before a 400");
+    return 0;
+}
+
+fn test_keys(): i64 {
+    test_group("a key is one agent's");
+    var ab = str_cat(str_cat(_t_one("a", ""), str_from(",")), _t_one("b", ""));
+    var aba = str_cat(str_cat(ab, str_from(",")), _t_one("a", ""));
+    _t_says(_t_error(_t_post_crew(aba), HTTP_BAD_REQUEST), "agent 2: agent_key is the same as agent 0's",
+      "the second of two is named, and the first");
+    assert_eq(agnosai_route_status(_t_post_crew(ab)), HTTP_OK, "two of their own are taken");
+    var cased = str_cat(str_cat(_t_one("a", ""), str_from(",")), _t_one("A", ""));
+    assert_eq(agnosai_route_status(_t_post_crew(cased)), HTTP_OK, "and `A` is not `a`, as a manager is named exactly");
+    return 0;
+}
+
+# ── what keeps working ─────────────────────────────────────────────────────
+
+fn test_kept(): i64 {
+    test_group("what a client could send, it still can");
+    _t_yes(",\"backstory\":null,\"domain\":null,\"tools\":null,\"complexity\":null,\"llm_model\":null",
+      "a null is nothing said");
+    _t_yes(",\"gpu_required\":null,\"gpu_preferred\":null,\"gpu_memory_min_mb\":null", "of any of them");
+    _t_yes(",\"hardware\":null,\"personality\":null", "the objects too");
+    _t_yes(",\"complexity\":\"low\"", "each level");
+    _t_yes(",\"complexity\":\"Medium\"", "in any case, as it is read");
+    _t_yes(",\"complexity\":\"HIGH\"", "or all of it");
+    _t_yes(",\"complexity\":\"simple\"", "the model router's other word for low");
+    _t_yes(",\"complexity\":\"Complex\"", "and for high");
+    _t_yes(",\"gpu_memory_min_mb\":0,\"gpu_preferred\":true,\"gpu_required\":false", "0, true and false");
+
+    # An answer posted back: a definition with every member, then one with as few as there can be.
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, ",\"backstory\":\"b\",\"domain\":\"d\",\"tools\":[\"echo\"],\"complexity\":\"high\",");
+    str_builder_add_cstr(sb,
+      "\"llm_model\":\"m\",\"gpu_required\":true,\"gpu_preferred\":true,\"gpu_memory_min_mb\":8,");
+    str_builder_add_cstr(sb,
+      "\"hardware\":{\"accelerators\":[\"cuda\"],\"min_memory_mb\":1,\"required_family\":\"gpu\"},");
+    str_builder_add_cstr(sb, "\"personality\":{\"name\":\"p\",\"description\":\"d\",\"traits\":{\"Warmth\":\"High\"}}");
+    var whole = _t_one("whole", str_cstr(str_builder_build(sb)));
+    var first = agnosai_route_body(_t_post_def(whole));
+    var again = _t_post_def(bayan_json_v_build(first));
+    assert_eq(agnosai_route_status(again), AGNOSAI_HTTP_CREATED, "a whole definition posted back as it was answered");
+    assert(str_eq(bayan_json_v_build(agnosai_route_body(again)), bayan_json_v_build(first)) == 1, "is the same one");
+    var bare = agnosai_route_body(_t_post_def(_t_one("bare", "")));
+    assert_eq(bayan_json_v_is_null(bayan_json_v_obj_get_by_cstr(bare, "llm_model")), 1,
+      "a bare one is answered with nulls");
+    assert_eq(agnosai_route_status(_t_post_def(bayan_json_v_build(bare))), AGNOSAI_HTTP_CREATED, "and is taken back");
+    assert_eq(agnosai_route_status(_t_post_crew(bayan_json_v_build(bare))), HTTP_OK, "in a crew too");
+    return 0;
+}
+
+# Every preset's agents, as `GET /api/v1/presets` answers them and as their files hold them.
+fn test_presets(): i64 {
+    test_group("every preset's agent can be posted as it is");
+    var presets = agnosai_builtin_presets();
+    var n = 0;
+    for (var i = 0; i < vec_len(presets); i = i + 1) {
+        var v = agnosai_preset_to_value(vec_get(presets, i));
+        var agents = bayan_json_v_obj_get_by_cstr(v, "agents");
+        for (var j = 0; j < bayan_json_v_arr_len(agents); j = j + 1) {
+            var js = bayan_json_v_build(bayan_json_v_arr_get(agents, j));
+            assert_eq(agnosai_route_status(_t_post_def(js)), AGNOSAI_HTTP_CREATED, str_cstr(js));
+            n = n + 1;
+        }
+        # Its team whole, in a crew: no two of one key.
+        var sb = str_builder_new();
+        for (var k = 0; k < bayan_json_v_arr_len(agents); k = k + 1) {
+            if (k > 0) { str_builder_add_cstr(sb, ","); }
+            str_builder_add(sb, bayan_json_v_build(bayan_json_v_arr_get(agents, k)));
+        }
+        var why[AGNOSAI_REFUSAL_BYTES];
+        agnosai_refusal_start(&why, default_alloc());
+        var req = agnosai_crew_req_from_value_why_a(default_alloc(),
+          _t_parse_cstr(str_cstr(_t_crew_of(str_builder_build(sb)))), &why);
+        assert_neq(req, 0, "its team is a crew's");
+        assert_eq(agnosai_validate_crew_request(req), 0, "within every limit");
+    }
+    assert(n >= 12, "all of them were tried");
+    return 0;
+}
+
+# The reader a definition file and a crew's log go through drops what it did.
+fn test_reader(): i64 {
+    test_group("a file that loaded loads, and a crew logged before this resumes");
+    var odd = _t_one("k",
+      ",\"tools\":[\"echo\",7],\"tool\":1,\"complexity\":\"extreme\",\"gpu_memory_min_mb\":-5,\"domain\":9");
+    var err: i64[1];
+    store64(&err, 0);
+    var a = agnosai_load_from_json(odd, &err);
+    assert_neq(a, 0, "a definition file with what a request is refused for");
+    assert_eq(vec_len(agnosai_agent_tools(a)), 1, "keeps the tool that is one");
+    assert_eq(agnosai_agent_domain(a), 0, "and no domain");
+    assert(str_eq_cstr(agnosai_agent_complexity(a), "extreme") == 1, "with its level as it was written");
+    assert_neq(agnosai_load_from_json(_t_one("", _t_long("backstory", 20000)), &err), 0,
+      "an empty key, and a long story");
+
+    var crew = agnosai_crew_new(str_from("old"));
+    var agents = vec_new();
+    vec_push(agents, a);
+    vec_push(agents, a);
+    agnosai_crew_with_agents(crew, agents);
+    var back = agnosai_crew_from_value(agnosai_crew_to_value(crew));
+    assert_neq(back, 0, "and a crew's record with such an agent, twice");
+    assert_eq(vec_len(agnosai_crew_agents(back)), 2, "has both");
+    return 0;
+}
+
+# ── the two checks by themselves ───────────────────────────────────────────
+
+fn test_direct(): i64 {
+    test_group("the checks, and what they cost");
+    var v = _t_parse_cstr(str_cstr(_t_one("k", ",\"tools\":[\"a\",\"\"]")));
+    var why[AGNOSAI_REFUSAL_BYTES];
+    agnosai_refusal_start(&why, default_alloc());
+    assert_eq(agnosai_route_agent_check(v, &why), 0, "an agent is refused");
+    var long = agnosai_agent_new(str_from("k"), str_from("r"), str_from(_t_long("g", 10001)));
+    var held = alloc_used();
+    assert_eq(agnosai_route_agent_check(v, 0), 0, "with no record too");
+    assert_eq(agnosai_route_agent_limits(long, 0), 0, "as is one over a limit");
+    assert_eq(alloc_used() - held, 0, "and neither allocates");
+    agnosai_refusal_start(&why, default_alloc());
+    assert_eq(agnosai_refusal_before(&why, "goal"), 0, "a member makes no reason of none");
+    assert(str_eq_cstr(agnosai_refusal_text(&why, "none"), "none") == 1, "as a place does not");
+    agnosai_refuse(&why, " is empty");
+    agnosai_refusal_before(&why, "goal");
+    assert(str_eq_cstr(agnosai_refusal_text(&why, "none"), "goal is empty") == 1, "and goes in front of one");
+    assert_eq(agnosai_refusal_before(0, "goal"), 0, "with no record, nothing");
+
+    # A refused definition keeps nothing for good, however long it was: it is read into the request's arena first.
+    var ar = arena_allocator_growable(65536);
+    var body = _t_one("k", _t_long("backstory", 20000));
+    var kept = 0;
+    for (var i = 0; i < 2; i = i + 1) {
+        var was = alloc_used();
+        assert_eq(agnosai_route_status(agnosai_route_create_definition_a(ar, _t_state, body)), HTTP_BAD_REQUEST,
+          "20,000 bytes of backstory are refused");
+        kept = alloc_used() - was;
+        reset_via(ar);
+    }
+    assert(kept < 64, "and leave the global heap none of it");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    sakshi_set_level(SK_FATAL);
+    _t_orch = agnosai_orchestrator_new(0);
+    _t_state = agnosai_app_state_new(_t_orch, agnosai_tool_registry_new(), agnosai_auth_config_new(),
+      agnosai_event_bus_new(), agnosai_audit_chain_new(), agnosai_approval_gate_new());
+    test_wrong();
+    test_hardware();
+    test_empty();
+    test_limits();
+    test_keys();
+    test_kept();
+    test_presets();
+    test_reader();
+    test_direct();
+    return assert_summary();
+}
+
+var f = main();
+if (f > 0) { f = 1; }
+sys_exit_group(f);
