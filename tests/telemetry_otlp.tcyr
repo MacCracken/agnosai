@@ -889,13 +889,21 @@ fn main(): i64 {
         var hsb = str_builder_new();
         str_builder_add_cstr(hsb, "http://127.0.0.1:");
         str_builder_add_int(hsb, lport);
+        # An exporter starts with limits of its own, 5 s for a read. A minute here, so that a limit which was not
+        # set shows.
+        var keep_io = AGNOSAI_OTLP_IO_MS;
+        var keep_total = AGNOSAI_OTLP_TOTAL_MS;
+        AGNOSAI_OTLP_IO_MS = 60000;
+        AGNOSAI_OTLP_TOTAL_MS = 60000;
         var hung = agnosai_otlp_exporter_with_timeouts(
           agnosai_otlp_exporter_new(str_builder_build(hsb), str_from("agnosai"), 1000), 200, 200, 400);
+        AGNOSAI_OTLP_IO_MS = keep_io;
+        AGNOSAI_OTLP_TOTAL_MS = keep_total;
         agnosai_otlp_ring_enqueue(agnosai_otlp_exporter_ring(hung), tool, _t_ctx());
         var h0 = clock_now_ns();
         agnosai_otlp_exporter_flush(hung);
         var hung_ms = (clock_now_ns() - h0) / 1000000;
-        assert(hung_ms < 3000,
+        assert(hung_ms < 30000,
           "a collector that never answers costs a flush its timeout — not forever, as through 2.1.5");
     } else {
         println("telemetry_otlp: no loopback port to listen on; the hung-collector check did not run");

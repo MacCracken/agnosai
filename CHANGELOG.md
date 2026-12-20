@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.1] — 2026-12-19
+
+The release gate is in the repo, and a test no longer fails because the machine is busy. Nothing in the library or the server
+changed but the version they say.
+
+### Added
+
+- **`scripts/gate.py` runs everything CI runs, before CI does.** It reads its steps from `ci.yml`, so a step added there is in
+  the gate, `cyrius fuzz` among them, which no local script ran. `--container` runs the same steps in a bare ubuntu:26.04, as a
+  new user with nothing installed, to find what only works on one machine.
+- **`scripts/suites.py`** compiles the suites side by side and runs them one at a time, and names the one that failed.
+  `--busy` runs each on two CPUs shared with 32 spinning processes. That fails all four tests known to have failed for load before.
+- **`scripts/mutants.py`** breaks the code from a list, one change at a time in a copy of the tree, and says which changes no
+  test noticed. Two lists come with it: 2.8.0's task hints (`tests/mutants/task_hints.toml`, 47) and the waits, wakes and
+  deadlines (`tests/mutants/waits.toml`, 29).
+- **`scripts/bench.py`** waits for the machine to be quiet. `compare <tag>` runs two versions in turn, and `record` writes a
+  version's rows to `bench-history.csv`, reading again any file that was read while the machine was busy.
+- **A [guide to testing](docs/guides/testing.md)**: running the tests, writing one that fails only for a bug, and testing the tests.
+
+### Changed
+
+- **`scripts/bench-history.sh` is `bench.py record`.** It ran the benchmarks once and kept whatever it read.
+
+### Fixed
+
+- **23 suites held something to a time that a busy machine could miss**: a spawn to 4 ms, a wake to 700, a cancel to 500, a thread
+  to two seconds. `sandbox_spawn` and `sandbox_wasm` had been seen to fail for it, and `--busy` found `orch_lifecycle` does too. Each
+  now checks the order of things or what was logged, or gives the bug it is there for a cost of a minute and allows half of that.
+  Putting back 29 of those bugs, one at a time, fails a test every time.
+
 ## [2.8.0] — 2026-12-19
 
 A task in a crew request says what it needs of an agent. Before, only a crew built through the library could, and one posted

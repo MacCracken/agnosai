@@ -13,6 +13,7 @@
 
 - [Adding LLM Providers](guides/adding-providers.md)
 - [Adding Native Tools](guides/adding-tools.md)
+- [Testing](guides/testing.md) -- running the tests and the release gate, and writing a test that fails only for a bug
 - [Crew Execution Patterns](guides/crew-patterns.md) -- sequential, parallel, DAG, and hierarchical modes
 - [API Reference](guides/api-reference.md) -- REST endpoints, request/response shapes
 

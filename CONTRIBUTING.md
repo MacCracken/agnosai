@@ -28,24 +28,15 @@ cyrius test tests
 cyrius bench
 cyrius coverage --min 80
 
-# 6. Everything else CI runs
-./scripts/check-clean.sh && ./scripts/check-symbols.sh
+# 6. Everything CI runs, in one command: do this before opening a PR
+./scripts/gate.py
 ```
 
-⚠ **`check-clean.sh` does not compile `tests/` or `benches/`.** It can be green
-while a suite fails to build, which has happened. Before opening a PR, confirm
-every unit compiles:
-
-```bash
-for f in tests/*.tcyr fuzz/*.fcyr; do
-    cyrius build "$f" /tmp/cb >/dev/null || echo "FAIL: $f"
-done
-cyrius bench >/dev/null || echo "FAIL: a benchmark"
-```
+⚠ **`check-clean.sh` does not compile `tests/`, `fuzz/` or `benches/`.** It can be green
+while a suite fails to build, which has happened. `gate.py` compiles and runs all three.
 
 ⚠ A `.bcyr` compiles only through `cyrius bench`. `cyrius build` does not add the bench library, so on a
-benchmark it reports `bench_new` undefined and fails, whatever the file says. This loop used to include
-`benches/*.bcyr` and failed on all eleven.
+benchmark it reports `bench_new` undefined and fails, whatever the file says.
 
 ## Project Structure
 
@@ -77,8 +68,7 @@ agnosai
 
 ### Code Style
 
-- `cyrius fmt <file> --check` before committing — including `tests/*.tcyr`,
-  which `check-clean.sh` does not reach
+- `cyrius fmt <file> --check` before committing, `tests/*.tcyr` and `benches/*.bcyr` included
 - `cyrius lint <file>` must be clean. ⚠ It takes a FILE; bare, it prints usage
   and exits 1, so a gate written without one lints nothing
 - `cyrius vet src/main.cyr` and `cyrius deny src/main.cyr` must pass
@@ -101,9 +91,11 @@ agnosai
 - ⚠ Do NOT `include` a stdlib module in a `.tcyr`/`.bcyr` — the stdlib is
   auto-prepended, so an explicit include lands after it and single-passes into
   an undefined-symbol error
-- **Mutation-verify anything that matters**: apply the mutation, re-run, name the
-  assertion that failed, restore. A test that stays green under the mutation is
+- **Mutation-verify anything that matters**: break the code, and see a test fail.
+  `scripts/mutants.py` does it from a list. A test that stays green under the mutation is
   not covering the thing you think it is
+- **A test must not fail because the machine is busy.** The [testing guide](docs/guides/testing.md) says how to
+  write one that does not, and `scripts/suites.py --busy` tries it
 
 ### Commit Messages
 
@@ -123,7 +115,7 @@ Open an issue with:
 - What you expected
 - What happened
 - Minimal reproduction steps
-- Rust version (`rustc --version`)
+- Cyrius version (`cyrius version`)
 
 ## Security
 

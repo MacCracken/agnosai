@@ -185,12 +185,12 @@ fn _t_run_live_sending(state, id_raw: Str, live_id: Str, ev): Str {
 
 # --- a client that leaves (2.6.1) ------------------------------------------
 
-# Read from `fd` until `needle` has arrived or 2 s pass. Answers 1 when it arrived.
+# Read from `fd` until `needle` has arrived or a minute passes. Answers 1 when it arrived.
 fn _t_read_until(fd, needle): i64 {
     var buf = alloc(8192);
     var got = 0;
     var spins = 0;
-    while (spins < 200 && got < 8000) {
+    while (spins < 6000 && got < 8000) {
         if (fd_wait_ready(fd, 0, 10) == 1) {
             var n = sys_read(fd, buf + got, 8000 - got);
             if (n <= 0) { return 0; }
@@ -224,15 +224,18 @@ fn _t_client_leaves(): i64 {
     assert_eq(_t_read_until(cli, "SSE stream connected"), 1, "the client reads the connected frame");
     assert(agnosai_event_sender_receiver_count(tx) >= 2, "with the handler subscribed");
 
+    # A keep-alive would find the client gone as well, 15 s later. Ten minutes here, so only the wait can.
+    var keep_alive = AGNOSAI_SSE_KEEPALIVE_SECS;
+    AGNOSAI_SSE_KEEPALIVE_SECS = 600;
     var t0 = clock_now_ms();
     sys_close(cli);
     var waited = 0;
-    while (waited < 400 && _t_thread_done == 0) {
+    while (waited < 6000 && _t_thread_done == 0) {
         sleep_ms(5);
         waited = waited + 1;
     }
     assert_eq(_t_thread_done, 1, "a client that hangs up ends the stream, with the crew still live");
-    assert(clock_now_ms() - t0 < 1000, "within a poll or so, not at a keep-alive");
+    assert(clock_now_ms() - t0 < 60000, "within a poll or so, not at a keep-alive");
     assert_eq(agnosai_event_bus_has(bus, str_from(_T_CREW)), 1, "and the crew is not touched");
     assert_eq(agnosai_event_sender_receiver_count(tx), 1, "only the stream's subscription goes");
     var back = _agnosai_event_bus_take_idle(bus);
@@ -247,7 +250,8 @@ fn _t_client_leaves(): i64 {
     sys_close(load32(&fds2 + 4));
     var t1 = clock_now_ms();
     agnosai_sse_crew_stream(s, load32(&fds2), str_from(_T_CREW));
-    assert(clock_now_ms() - t1 < 1000, "a client gone before the first byte ends it at once");
+    assert(clock_now_ms() - t1 < 60000, "a client gone before the first byte ends it at once");
+    AGNOSAI_SSE_KEEPALIVE_SECS = keep_alive;
     assert_eq(agnosai_event_sender_receiver_count(tx), 1, "and gives its subscription back too");
     sys_close(load32(&fds2));
     return 0;

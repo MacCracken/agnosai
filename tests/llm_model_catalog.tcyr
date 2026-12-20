@@ -112,6 +112,8 @@ var _t_gw_n = 0;
 var _t_arrived = 0;
 var _t_meet = 0;
 var _t_get_ms = 0;
+# 1 keeps a read out until a test lets it back, a minute at most.
+var _t_get_held = 0;
 
 fn _t_get(client, a, path: Str, out_body): i64 {
     atomic_fetch_add(&_t_gets, 1);
@@ -123,6 +125,7 @@ fn _t_get(client, a, path: Str, out_body): i64 {
         waited = waited + 1;
     }
     if (_t_get_ms > 0) { sleep_ms(_t_get_ms); }
+    for (var h = 0; h < 60000 && atomic_load(&_t_get_held) == 1; h = h + 1) { sleep_ms(1); }
     if (_t_models_body != 0) {
         if (str_eq_cstr(path, "/v1/models") == 1) {
             store64(out_body, _t_models_body);
@@ -194,9 +197,12 @@ fn _t_race(client, n): i64 {
     return assert_eq(_t_arrived, n, "every thread reached the race");
 }
 
-# Worker that reads on `arg`, holding the slot's mutex for `_t_get_ms`.
+# Worker that reads on `arg`, holding the slot's mutex for as long as `_t_get_held`.
+var _t_reread_done = 0;
+
 fn _t_slow_reread(arg): i64 {
     agnosai_model_catalog_reread(arg);
+    atomic_store(&_t_reread_done, 1);
     return 0;
 }
 
@@ -1088,17 +1094,17 @@ fn test_concurrent(): i64 {
     # --- a task that has an answer without one does not wait out a read in flight ---
     var flight = _t_gw(503, 0);
     assert_eq(agnosai_model_catalog_of(flight), 0, "a first read that found nothing");
-    _t_get_ms = 400;
+    atomic_store(&_t_get_held, 1);
     var reader = thread_create(&_t_slow_reread, flight);
     var spun = 0;
-    while (_t_gets < 2 && spun < 2000) {
+    while (_t_gets < 2 && spun < 30000) {
         sleep_ms(1);
         spun = spun + 1;
     }
     assert_eq(_t_gets, 2, "a read is in flight");
-    var t0 = clock_now_ns();
     assert_eq(agnosai_model_catalog_of(flight), 0, "asked while another read holds the slot");
-    assert((clock_now_ns() - t0) / 1000000 < 200, "and answered at once, not after it");
+    assert_eq(atomic_load(&_t_reread_done), 0, "and answered with that read still out, not after it");
+    atomic_store(&_t_get_held, 0);
     thread_join(reader);
 
     # --- a read must not stand in for one that had not started ---

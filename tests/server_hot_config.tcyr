@@ -223,7 +223,7 @@ fn _t_updater(arg): i64 {
 
 # A waiter on its own thread: it waits from generation `arg`, and says it woke, and what it read.
 fn _t_waiter(arg): i64 {
-    var g = agnosai_config_holder_wait(_t_w_holder, arg, 5000);
+    var g = agnosai_config_holder_wait(_t_w_holder, arg, 60000);
     if (g != arg) {
         if (agnosai_runtime_config_max_concurrent_crews(agnosai_config_holder_get(_t_w_holder)) == 99) {
             atomic_fetch_add(&_t_w_woke, 1);
@@ -242,8 +242,8 @@ fn _t_holder_notifies(): i64 {
     assert_eq(agnosai_config_holder_changed(h, 1), 0, "one that saw 1 has none");
 
     var t0 = clock_now_ms();
-    assert_eq(agnosai_config_holder_wait(h, 0, 5000), 1, "a wait from a generation already passed answers at once");
-    assert(clock_now_ms() - t0 < 1000, "without waiting");
+    assert_eq(agnosai_config_holder_wait(h, 0, 60000), 1, "a wait from a generation already passed answers at once");
+    assert(clock_now_ms() - t0 < 30000, "without waiting");
     var t1 = clock_now_ms();
     assert_eq(agnosai_config_holder_wait(h, 1, 60), 1, "with no update, the wait times out on the generation it had");
     assert(clock_now_ms() - t1 >= 55, "after its timeout");
@@ -257,14 +257,14 @@ fn _t_holder_notifies(): i64 {
     thread_create_detached(&_t_waiter, 1);
     thread_create_detached(&_t_updater, 0);
     var t2 = clock_now_ms();
-    var g = agnosai_config_holder_wait(h, 1, 5000);
+    var g = agnosai_config_holder_wait(h, 1, 60000);
     assert_eq(g, 2, "an update wakes a waiter");
     var took = clock_now_ms() - t2;
-    assert(took >= 40 && took < 2000, "when it is published, not at a timeout");
+    assert(took >= 40 && took < 30000, "when it is published, not at a timeout");
     assert_eq(agnosai_runtime_config_max_concurrent_crews(agnosai_config_holder_get(h)), 99,
       "and the waiter reads the config it published");
     var w = 0;
-    while (w < 400 && atomic_load(&_t_w_woke) < 2) { sleep_ms(5); w = w + 1; }
+    while (w < 6000 && atomic_load(&_t_w_woke) < 2) { sleep_ms(5); w = w + 1; }
     assert_eq(atomic_load(&_t_w_woke), 2, "every waiter wakes, each reading the new config");
     return 0;
 }

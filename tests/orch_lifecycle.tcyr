@@ -557,11 +557,18 @@ var _t_rv_done = 0;
 var _t_rv_seen_awaiting = 0;
 # The registered state the reviewer looks at while it waits, or 0.
 var _t_rv_state = 0;
+# A count of snapshots being taken, or 0. The reviewer lets it go up by two before it decides: the first may have
+# been under way when the last task began to wait, and the second was not.
+var _t_rv_snap_n = 0;
 
 fn _t_reviewer(arg): i64 {
-    var until = clock_now_ns() + 10000 * AGNOSAI_NS_PER_MS;
+    var until = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
     while (clock_now_ns() < until && agnosai_approval_gate_pending_count(_t_rv_gate) < _t_rv_want) {
         sleep_ms(2);
+    }
+    if (_t_rv_snap_n != 0) {
+        var n = atomic_load(_t_rv_snap_n);
+        while (clock_now_ns() < until && atomic_load(_t_rv_snap_n) < n + 2) { sleep_ms(1); }
     }
     if (_t_rv_state != 0) { _t_rv_seen_awaiting = agnosai_crew_state_status(_t_rv_state); }
     var pending = agnosai_approval_gate_pending_tasks(_t_rv_gate);
@@ -833,7 +840,7 @@ fn test_registry_rollup(): i64 {
     thread_create_detached(&_t_canceller, 0);
     var t0 = clock_now_ns();
     var cfinal = _agnosai_orch_finish_err(o, crun, cid, agnosai_crew_name(cspec), 0);
-    assert((clock_now_ns() - t0) / AGNOSAI_NS_PER_MS < 5000, "a cancel ends the wait, not the gate's 5 minutes");
+    assert((clock_now_ns() - t0) / AGNOSAI_NS_PER_MS < 60000, "a cancel ends the wait, not the gate's 5 minutes");
     assert_eq(agnosai_crew_state_status(cfinal), AGNOSAI_CREW_CANCELLED, "the crew is cancelled");
     var cevs = _t_drain(csub);
     _tl_assert_legal(cevs, cid, "a crew cancelled while a task awaits a reviewer");
@@ -1023,7 +1030,7 @@ fn _t_stub_chat_timed(client, request, out_response, parent_sc): i64 {
         atomic_store(&_t_sw_slow_in, 1);
         sleep_ms(300);
     } elif (_t_sw_meet == 1) {
-        var until = clock_now_ns() + 3000 * AGNOSAI_NS_PER_MS;
+        var until = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
         while (clock_now_ns() < until && atomic_load(&_t_sw_slow_in) == 0) { sleep_ms(1); }
     }
     atomic_fetch_add(&_t_sw_inside, 0 - 1);
@@ -1042,7 +1049,7 @@ fn _t_completed_order(evs): i64 {
     return v;
 }
 
-# A reviewer that waits for `_t_sw_want` chat calls, at most 3 s, notes how many there were, and
+# A reviewer that waits for `_t_sw_want` chat calls, at most a minute, notes how many there were, and
 # approves what is pending.
 var _t_sw_want = 0;
 var _t_sw_calls_at_decision = 0;
@@ -1050,7 +1057,7 @@ var _t_sw_gate = 0;
 var _t_sw_done = 0;
 
 fn _t_sw_reviewer(arg): i64 {
-    var until = clock_now_ns() + 3000 * AGNOSAI_NS_PER_MS;
+    var until = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
     while (clock_now_ns() < until && agnosai_approval_gate_pending_count(_t_sw_gate) < 1) { sleep_ms(1); }
     while (clock_now_ns() < until && atomic_load(&_t_sw_calls) < _t_sw_want) { sleep_ms(1); }
     _t_sw_calls_at_decision = atomic_load(&_t_sw_calls);
@@ -1189,10 +1196,14 @@ var _t_snap_runner = 0;
 var _t_snap_go = 0;
 var _t_snap_done = 0;
 var _t_snaps = 0;
+var _t_snap_n = 0;
 
+# Snapshot after snapshot, 4,000 at most. The first 500 as fast as they come, and then one a millisecond, so that
+# a crew kept off the CPU is not past the last of them before it has begun.
 fn _t_snapper(arg): i64 {
     while (atomic_load(&_t_snap_go) == 1 && vec_len(_t_snaps) < 4000) {
         vec_push(_t_snaps, agnosai_crew_runner_snapshot_a(default_alloc(), _t_snap_runner));
+        if (atomic_fetch_add(&_t_snap_n, 1) >= 500) { sleep_ms(1); }
     }
     atomic_store(&_t_snap_done, 1);
     return 0;
@@ -1254,7 +1265,9 @@ fn _t_run_snapped(spec, gate, chat_fp, name): i64 {
     _t_snaps = vec_new();
     atomic_store(&_t_snap_go, 1);
     atomic_store(&_t_snap_done, 0);
+    atomic_store(&_t_snap_n, 0);
     thread_create_detached(&_t_snapper, 0);
+    while (atomic_load(&_t_snap_n) == 0) { sleep_ms(1); }
     var err: i64[1];
     store64(&err, 0);
     agnosai_crew_runner_run(r, &err);
@@ -1341,10 +1354,12 @@ fn test_snapshot(): i64 {
     var gate = agnosai_approval_gate_new();
     var risky = vec_new();
     for (var i = 0; i < 4; i = i + 1) { vec_push(risky, _t_risky("risky", AGNOSAI_RISK_HIGH)); }
+    _t_rv_snap_n = &_t_snap_n;
     _t_review(gate, 4, AGNOSAI_APPROVAL_APPROVED, 0);
     _t_run_snapped(_t_crew_of("snap-gated", risky, agnosai_process_parallel(4)), gate, &_t_stub_chat,
       "every snapshot of a crew waiting on its reviewer agrees with its events");
     _t_review_wait();
+    _t_rv_snap_n = 0;
     var seen = 0;
     for (var k = 0; k < vec_len(_t_snaps); k = k + 1) {
         if (str_eq_cstr(_t_snap_str(vec_get(_t_snaps, k), "status"), "awaiting_approval") == 1) { seen = 1; }

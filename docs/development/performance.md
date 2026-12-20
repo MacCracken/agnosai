@@ -11,15 +11,19 @@ differ — so the Cyrius benchmarks start their own baseline.
 ## Running benchmarks
 
 ```sh
-cyrius bench                     # every benches/*.bcyr (and tests/*.bcyr)
-cyrius bench benches/orch.bcyr   # one file
-./scripts/bench-history.sh       # run all and append the rows to bench-history.csv
+cyrius bench                                 # every benches/*.bcyr
+cyrius bench benches/orch.bcyr               # one file
+scripts/bench.py compare 2.8.0 rest_crews    # did this get slower than 2.8.0
+scripts/bench.py record                      # this version's rows, into bench-history.csv
 ```
 
-`bench-history.sh` stamps each row with the date and `VERSION` and normalises every
-figure to nanoseconds. Record from a quiet machine: CI compiles the benchmarks (its
-`Benchmarks` step exists so a harness that stops compiling is caught) but its timings
-are too noisy to gate on.
+`record` runs a file at a time, starts each only while the CPUs are under 22% busy, and keeps it only if its rows are, at the
+median, no more than 8% slower than the last release's: every row of a file that slow says the machine was busy, not that the code
+was. It stamps the rows with the date and `VERSION`, normalises each to nanoseconds, and writes them all at once at the end. It
+saves after every file, so the same command goes on from where it stopped. `./scripts/bench-history.sh` is the same thing under its old
+name.
+
+CI compiles and runs the benchmarks, so a harness that stops compiling is caught, but its timings are too noisy to gate on.
 
 ⚠ From cyrius 6.6.6, `lib/bench.cyr` takes min/max only from timing windows at least
 100× the clock's worst-case error and accounts in picoseconds, so averages move by up
@@ -83,9 +87,12 @@ So:
 
 ## Comparing two builds
 
-Time nothing while anything else of yours runs, and look at what else is. On a shared machine, take a sample only while the
-CPUs are idle: at 2.7.3 the same two binaries read up to 231% apart at a load of 20, and within 3% when each sample waited for
-the machine to be under 12% busy. Interleave the builds, and compare the best of each.
+`scripts/bench.py compare <tag>` builds that tag and this tree, runs them in turn, and prints the best reading of each side by side,
+then the medians. Believe a row once the two agree. Three rounds are too few: at 2.8.0, three read a crew +5% to +12%, and 24 rounds of
+the same two programs read it +1% to +2%.
+
+Time nothing while anything else of yours runs, and look at what else is. At 2.7.3 the same two binaries read up to 231% apart at a load
+of 20, and within 3% when each sample waited for the machine to be under 12% busy, which is why the tool waits.
 
 ## Reading a regression
 

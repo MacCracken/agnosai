@@ -440,7 +440,7 @@ fn _t_risky_task(s, mid): Str {
     agnosai_orchestrator_submit_crew(o, spec);
     agnosai_orchestrator_let_go(o, load64(&hold));
     var g = agnosai_orchestrator_approval_gate(o);
-    for (var w = 0; w < 2000 && agnosai_approval_gate_pending_count(g) < 1; w = w + 1) { sleep_ms(2); }
+    for (var w = 0; w < 30000 && agnosai_approval_gate_pending_count(g) < 1; w = w + 1) { sleep_ms(2); }
     return id;
 }
 
@@ -489,7 +489,7 @@ fn _t_cancel_suite(): i64 {
     assert(agnosai_orchestrator_submit_crew(o, spec) != 0, "the crew starts");
     agnosai_orchestrator_let_go(o, load64(&hold));
     var g = agnosai_orchestrator_approval_gate(o);
-    for (var w = 0; w < 2000 && agnosai_approval_gate_pending_count(g) < 1; w = w + 1) { sleep_ms(2); }
+    for (var w = 0; w < 30000 && agnosai_approval_gate_pending_count(g) < 1; w = w + 1) { sleep_ms(2); }
     var q = str_cstr(str_cat(str_cat(str_from("{\"id\":\""), id), str_from("\"}")));
     var waiting = _t_result(_t_call(s, "GetTask", q));
     assert(_t_task_state_is(waiting, "TASK_STATE_WORKING") == 1,
@@ -503,7 +503,7 @@ fn _t_cancel_suite(): i64 {
     var again = _t_call(s, "CancelTask", q);
     assert_eq(_t_code(again), AGNOSAI_A2A_TASK_NOT_CANCELABLE, "a task that has ended is not cancelable");
     assert(_t_reason_is(again, "TASK_NOT_CANCELABLE") == 1, "saying so");
-    for (var w2 = 0; w2 < 2000 && agnosai_approval_gate_pending_count(g) > 0; w2 = w2 + 1) { sleep_ms(2); }
+    for (var w2 = 0; w2 < 30000 && agnosai_approval_gate_pending_count(g) > 0; w2 = w2 + 1) { sleep_ms(2); }
     assert_eq(agnosai_approval_gate_pending_count(g), 0, "and the cancel released what it waited for");
     var nres = 0;
     for (var w3 = 0; w3 < 2000 && nres == 0; w3 = w3 + 1) {
@@ -674,7 +674,7 @@ fn _t_stream_suite(): i64 {
     agnosai_orchestrator_submit_crew(o, spec);
     agnosai_orchestrator_let_go(o, load64(&hold));
     var g = agnosai_orchestrator_approval_gate(o);
-    for (var w = 0; w < 2000 && agnosai_approval_gate_pending_count(g) < 1; w = w + 1) { sleep_ms(2); }
+    for (var w = 0; w < 30000 && agnosai_approval_gate_pending_count(g) < 1; w = w + 1) { sleep_ms(2); }
     var q = str_cstr(str_cat(str_cat(str_from("{\"id\":\""), wid), str_from("\"}")));
     _t_sub_resp = _t_call(s, "SubscribeToTask", q);
     assert_eq(agnosai_route_is_stream(_t_sub_resp), 1, "SubscribeToTask answers a working task with a stream");
@@ -684,7 +684,7 @@ fn _t_stream_suite(): i64 {
     sleep_ms(150);
     assert_eq(atomic_load(&_t_sub_done), 0, "which stays open while the task works");
     _t_call(s, "CancelTask", q);
-    for (var w2 = 0; w2 < 2000 && atomic_load(&_t_sub_done) == 0; w2 = w2 + 1) { sleep_ms(2); }
+    for (var w2 = 0; w2 < 30000 && atomic_load(&_t_sub_done) == 0; w2 = w2 + 1) { sleep_ms(2); }
     assert_eq(atomic_load(&_t_sub_done), 1, "and ends once the task does");
     var sf = _t_frames(_t_captured());
     assert(_t_task_state_is(_t_member(vec_get(sf, 0), "task"), "TASK_STATE_WORKING") == 1,
@@ -707,17 +707,20 @@ fn _t_stream_suite(): i64 {
     assert(thread_create_detached(&_t_sub_thread, 0) != 0, "the subscription runs on a thread");
     var rbuf = alloc(4096);
     var rgot = 0;
-    for (var r3 = 0; r3 < 200 && rgot == 0; r3 = r3 + 1) {
+    for (var r3 = 0; r3 < 6000 && rgot == 0; r3 = r3 + 1) {
         if (fd_wait_ready(cli, 0, 10) == 1) { rgot = sys_read(cli, rbuf, 4096); }
     }
     assert(rgot > 0, "and the client reads its first event");
     # Past the first poll's 1 ms, so the stream is in its longest wait when the client goes.
     sleep_ms(120);
+    # A keep-alive would find the client gone as well, 15 s later. Ten minutes here, so only the wait can.
+    var keep_alive = AGNOSAI_A2A_KEEPALIVE_SECS;
+    AGNOSAI_A2A_KEEPALIVE_SECS = 600;
     var lt0 = clock_now_ms();
     sys_close(cli);
-    for (var w3 = 0; w3 < 400 && atomic_load(&_t_sub_done) == 0; w3 = w3 + 1) { sleep_ms(2); }
+    for (var w3 = 0; w3 < 30000 && atomic_load(&_t_sub_done) == 0; w3 = w3 + 1) { sleep_ms(2); }
     assert_eq(atomic_load(&_t_sub_done), 1, "a client that hangs up ends the stream");
-    assert(clock_now_ms() - lt0 < 400, "within a poll");
+    assert(clock_now_ms() - lt0 < 60000, "within a poll or so, not at a keep-alive");
     assert(_t_task_state_is(_t_result(_t_call(s, "GetTask", lq)), "TASK_STATE_WORKING") == 1,
       "and the task works on");
     _t_call(s, "CancelTask", lq);
@@ -735,17 +738,18 @@ fn _t_stream_suite(): i64 {
     thread_create_detached(&_t_sub_thread, 0);
     var sbuf = alloc(8192);
     var sgot = 0;
-    for (var r4 = 0; r4 < 200 && sgot == 0; r4 = r4 + 1) {
+    for (var r4 = 0; r4 < 6000 && sgot == 0; r4 = r4 + 1) {
         if (fd_wait_ready(scli, 0, 10) == 1) { sgot = sys_read(scli, sbuf, 8192); }
     }
     assert(sgot > 0, "a subscriber reads its first event");
     sleep_ms(120);
     var st0 = clock_now_ms();
     _agnosai_serve_stop = 1;
-    for (var w4 = 0; w4 < 400 && atomic_load(&_t_sub_done) == 0; w4 = w4 + 1) { sleep_ms(2); }
+    for (var w4 = 0; w4 < 30000 && atomic_load(&_t_sub_done) == 0; w4 = w4 + 1) { sleep_ms(2); }
     _agnosai_serve_stop = 0;
     assert_eq(atomic_load(&_t_sub_done), 1, "a stop ends the stream");
-    assert(clock_now_ms() - st0 < 400, "within a poll");
+    assert(clock_now_ms() - st0 < 60000, "within a poll or so");
+    AGNOSAI_A2A_KEEPALIVE_SECS = keep_alive;
     for (var r5 = 0; r5 < 50; r5 = r5 + 1) {
         if (fd_wait_ready(scli, 0, 10) == 1) {
             var more = sys_read(scli, sbuf + sgot, 8192 - sgot);

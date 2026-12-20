@@ -1,0 +1,256 @@
+# The bugs the tests of waits, wakes and deadlines are there for. 2.8.1 took the tight time limits out of those tests, so
+# that a busy machine does not fail them, and this is what shows they still catch what they are for. A missed wake costs its
+# test up to a minute, so give it room: `scripts/mutants.py --timeout 75 tests/mutants/waits.toml`. The first one, a sleep of
+# 5 ms, survives on a machine too busy to time a spawn, and the test prints that it was.
+
+[[mutant]]
+name = "spawn: sleeps 5 ms before each wait"
+file = "src/sandbox/spawn.cyr"
+suites = ["sandbox_spawn"]
+old = '''    var r = sys_ppoll(&fds, n, &ts, 0, 0);'''
+new = '''    sleep_ms(5);
+    var r = sys_ppoll(&fds, n, &ts, 0, 0);'''
+
+[[mutant]]
+name = "spawn: stdout does not wake the wait"
+file = "src/sandbox/spawn.cyr"
+suites = ["sandbox_spawn"]
+old = '''    if (oopen == 1) {
+        store32(&fds + n * 8, orf);'''
+new = '''    if (oopen == 2) {
+        store32(&fds + n * 8, orf);'''
+
+[[mutant]]
+name = "spawn: room in stdin does not wake the wait"
+file = "src/sandbox/spawn.cyr"
+suites = ["sandbox_spawn"]
+old = '''    if (iwant == 1) {
+        store32(&fds + n * 8, iwf);'''
+new = '''    if (iwant == 2) {
+        store32(&fds + n * 8, iwf);'''
+
+[[mutant]]
+name = "spawn: the deadline does not shorten the wait"
+file = "src/sandbox/spawn.cyr"
+suites = ["sandbox_spawn"]
+old = '''        if (left < ms) { ms = left; }'''
+new = ""
+
+[[mutant]]
+name = "spawn: the errno pipe is inherited"
+file = "src/sandbox/spawn.cyr"
+suites = ["sandbox_spawn"]
+old = '''    if (syscall(SYS_FCNTL, fd, AGNOSAI_F_SETFD, AGNOSAI_FD_CLOEXEC) < 0) { return 0; }'''
+new = ""
+
+[[mutant]]
+name = "manager: a default of 0 seconds is no deadline"
+file = "src/sandbox/manager.cyr"
+suites = ["sandbox_manager"]
+old = '''    if (d > 0) { return d * 1000; }
+    return 1;'''
+new = '''    return d * 1000;'''
+
+[[mutant]]
+name = "stream: a hang-up is not seen"
+file = "src/shutdown.cyr"
+suites = ["shutdown"]
+old = '''        if ((rev & gone) != 0) { return AGNOSAI_STREAM_GONE; }'''
+new = ""
+
+[[mutant]]
+name = "stream: a hang-up is not waited for"
+file = "src/shutdown.cyr"
+suites = ["shutdown"]
+old = '''    store16(&pfd + 4, AGNOSAI_POLLRDHUP);'''
+new = '''    store16(&pfd + 4, 0);
+    store32(&pfd, 0 - 1);'''
+
+[[mutant]]
+name = "stream: a stop before the wait is seen after it"
+file = "src/shutdown.cyr"
+suites = ["shutdown"]
+old = '''    if (_agnosai_serve_stop != 0) { return AGNOSAI_STREAM_STOPPING; }
+    var t = ms;'''
+new = '''    var t = ms;'''
+
+[[mutant]]
+name = "stream: a stop during the wait is not seen"
+file = "src/shutdown.cyr"
+suites = ["shutdown"]
+old = '''
+    if (_agnosai_serve_stop != 0) { return AGNOSAI_STREAM_STOPPING; }
+    return AGNOSAI_STREAM_WAITED;'''
+new = "    return AGNOSAI_STREAM_WAITED;"
+
+[[mutant]]
+name = "drain: no quiet period"
+file = "src/shutdown.cyr"
+suites = ["shutdown"]
+old = '''            if (now - quiet_since >= AGNOSAI_SHUTDOWN_QUIET_MS) {'''
+new = '''            if (now - quiet_since >= 0) {'''
+
+[[mutant]]
+name = "drain: the quiet period does not start again"
+file = "src/shutdown.cyr"
+suites = ["shutdown"]
+old = '''        } else {
+            quiet_since = 0 - 1;
+        }'''
+new = '''        }'''
+
+[[mutant]]
+name = "drain: a second signal is not heard"
+file = "src/shutdown.cyr"
+suites = ["shutdown"]
+old = '''        if (_agnosai_serve_force != 0 || now - start >= grace_ms) {'''
+new = '''        if (now - start >= grace_ms) {'''
+
+[[mutant]]
+name = "sse: the stream does not watch its client"
+file = "src/server/routes/sse.cyr"
+suites = ["server_routes_sse"]
+old = '''                if (wr == AGNOSAI_STREAM_GONE) { w = 0 - 1; }'''
+new = ""
+
+[[mutant]]
+name = "a2a: the stream does not watch its client"
+file = "src/a2a_v1.cyr"
+suites = ["a2a_v1"]
+old = '''            if (agnosai_stream_wait(cfd, pause) != AGNOSAI_STREAM_WAITED) { break; }'''
+new = '''            if (agnosai_stream_wait(cfd, pause) == AGNOSAI_STREAM_STOPPING) { break; }'''
+
+[[mutant]]
+name = "queue: a cancel does not wake the crew it cancels"
+file = "src/orchestrator/orchestrator.cyr"
+suites = ["orch_caps"]
+old = '''    if (flag != 0) { agnosai_semaphore_wake_waiters(load64(o + AGN_OR_CREW_SEM)); }'''
+new = ""
+
+[[mutant]]
+name = "semaphore: the deadline is not looked at"
+file = "src/semaphore.cyr"
+suites = ["semaphore"]
+old = '''            if (wait_ns <= 0) { break; }'''
+new = '''            if (wait_ns <= 0) { wait_ns = 1000000; }'''
+
+[[mutant]]
+name = "semaphore: the cancel is not looked at"
+file = "src/semaphore.cyr"
+suites = ["semaphore"]
+old = '''        if (cancel != 0) { if (atomic_load(cancel) != 0) { break; } }'''
+new = ""
+
+[[mutant]]
+name = "retry: a budget that mentions 429 is tried again"
+file = "src/orchestrator/crew_runner.cyr"
+suites = ["orch_caps"]
+old = '''
+fn _agnosai_crew_infer_within_a(ra, task_id: Str, client, request, trace, budget, out_resp): i64 {
+    if (budget != 0) {
+        var at: i64[1];
+        var kind = agnosai_budget_tracker_breach(budget, &at);
+        if (kind != AGNOSAI_BUDGET_WITHIN) {
+            var why = agnosai_budget_exceeded_message_a(ra, load64(&at), kind);
+            if (sakshi_get_level() >= SK_WARN) {
+                var f[AGNOSAI_LOG_FIELDS_BYTES];
+                var n = agnosai_log_fields_start(&f, task_id);
+                n = agnosai_log_field_str(&f, n, "reason", why);
+                agnosai_log_kv("agnosai::orchestrator::crew_runner", trace, SK_WARN,
+                  "model call refused: a budget is spent", 37, "task_id", 7, &f, n);
+            }
+            return why;
+'''
+new = '''
+fn _agnosai_mutant_refuse(why, out): i64 { return why; }
+
+fn _agnosai_crew_infer_within_a(ra, task_id: Str, client, request, trace, budget, out_resp): i64 {
+    if (budget != 0) {
+        var at: i64[1];
+        var kind = agnosai_budget_tracker_breach(budget, &at);
+        if (kind != AGNOSAI_BUDGET_WITHIN) {
+            var why = agnosai_budget_exceeded_message_a(ra, load64(&at), kind);
+            if (sakshi_get_level() >= SK_WARN) {
+                var f[AGNOSAI_LOG_FIELDS_BYTES];
+                var n = agnosai_log_fields_start(&f, task_id);
+                n = agnosai_log_field_str(&f, n, "reason", why);
+                agnosai_log_kv("agnosai::orchestrator::crew_runner", trace, SK_WARN,
+                  "model call refused: a budget is spent", 37, "task_id", 7, &f, n);
+            }
+            return agnosai_with_retry_in_a(ra, _AGNOSAI_CREW_RETRY, task_id, &_agnosai_mutant_refuse, why, out_resp,
+              trace);
+'''
+
+[[mutant]]
+name = "approval: a waiter that was replaced or cancelled waits on"
+file = "src/orchestrator/approval.cyr"
+suites = ["orch_approval"]
+old = '''        if (still_mine == 0) {
+            var late'''
+new = '''        if (still_mine == 2) {
+            var late'''
+
+[[mutant]]
+name = "catalog: asked during a read, it waits for that read"
+file = "src/model_catalog.cyr"
+suites = ["llm_model_catalog"]
+old = '''    if (c == 0 && atomic_load(slot + AGN_MS_READS) == 0) {'''
+new = '''    if (c == 0) {'''
+
+[[mutant]]
+name = "config: an update wakes nobody"
+file = "src/server/hot_config.cyr"
+suites = ["server_hot_config"]
+old = '''    syscall(SYS_FUTEX, h + AGN_HOLD_GEN, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 2147483647, 0, 0, 0);'''
+new = ""
+
+[[mutant]]
+name = "config: a wait from an old generation waits"
+file = "src/server/hot_config.cyr"
+suites = ["server_hot_config"]
+old = '''        if (g != seen) {
+            atomic_fence();'''
+new = '''        if (g > seen + 1) {
+            atomic_fence();'''
+
+[[mutant]]
+name = "load test: a full arena does not stop the worker"
+file = "src/tools/builtin/load_testing.cyr"
+suites = ["tools_builtin_load_testing"]
+old = '''        if (vec_push_a(arena, latencies, elapsed) != 0) { break; }'''
+new = '''        vec_push_a(arena, latencies, elapsed);'''
+
+[[mutant]]
+name = "fetch: no limit on a read"
+file = "src/guarded_fetch.cyr"
+suites = ["tools_gate"]
+old = '''        sandhi_http_options_read_ms(opts, left_ms);'''
+new = ""
+
+[[mutant]]
+name = "agnos: no limit on a read"
+file = "src/tools/agnos.cyr"
+suites = ["tools_agnos"]
+old = '''    sandhi_http_options_read_ms(opts, AGNOSAI_AGNOS_TIMEOUT_MS);'''
+new = ""
+
+[[mutant]]
+name = "hoosh: no limit on a read"
+file = "src/llm/hoosh.cyr"
+suites = ["llm_hoosh"]
+old = '''    sandhi_http_options_read_ms(o, io_ms);'''
+new = ""
+
+[[mutant]]
+name = "otlp: no limit on a read"
+file = "src/telemetry/otlp.cyr"
+suites = ["telemetry_otlp"]
+old = '''    sandhi_http_options_read_ms(o, io_ms);'''
+new = ""
+
+[[mutant]]
+name = "wasm: no deadline"
+file = "src/sandbox/wasm.cyr"
+suites = ["sandbox_wasm"]
+old = '''    config_timeout_ms(cfg, load64(s + AGN_WS_TIMEOUT_MS));'''
+new = ""

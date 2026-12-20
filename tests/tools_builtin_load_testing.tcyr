@@ -156,9 +156,9 @@ fn _t_http_run(budget): i64 {
     return w;
 }
 
-# Wait up to a second for the server to have seen `n` connections end.
+# Wait up to thirty seconds for the server to have seen `n` connections end.
 fn _t_await_ended(n): i64 {
-    for (var i = 0; i < 1000 && atomic_load(&_T_ENDED + _T_ROUND * 8) < n; i = i + 1) { sleep_ms(1); }
+    for (var i = 0; i < 30000 && atomic_load(&_T_ENDED + _T_ROUND * 8) < n; i = i + 1) { sleep_ms(1); }
     return atomic_load(&_T_ENDED + _T_ROUND * 8);
 }
 
@@ -424,7 +424,7 @@ fn _t_cost_suite(): i64 {
     assert_eq(per_user, 0, "and leaves nothing, on the first run as on any");
     # A thread's stack is unmapped a moment after its worker says it is done, so this waits for it.
     var mapped_after = _t_mapped_kb();
-    for (var mi = 0; mi < 1000 && mapped_after > mapped_before + 1024; mi = mi + 1) {
+    for (var mi = 0; mi < 30000 && mapped_after > mapped_before + 1024; mi = mi + 1) {
         sleep_ms(1);
         mapped_after = _t_mapped_kb();
     }
@@ -727,15 +727,15 @@ fn main() {
     # A worker's own arena grows until the system has no memory for it, so the guard is pinned
     # white-box by swapping in a tiny fixed one.
     # Without the guard the loop would run to the deadline issuing requests
-    # whose latencies are all discarded, so the failing shape is a 3s hang
+    # whose latencies are all discarded, so the failing shape is a minute's hang
     # rather than a wrong number.
     var starved = agnosai_lt_worker_new(str_from("http://example.com/"),
-      clock_now_ns() + 3000000000, 100000, &_t_exec_ok, 0);
+      clock_now_ns() + 60000000000, 100000, &_t_exec_ok, 0);
     store64(starved + AGN_LT_ARENA, arena_allocator(64));
     var t0 = clock_now_ns();
     agnosai_lt_worker_run(starved);
     var spent = clock_now_ns() - t0;
-    assert(spent < 1000000000,
+    assert(spent < 30000000000,
       "the worker stopped on arena exhaustion instead of spinning to its deadline");
     assert(vec_len(agnosai_lt_worker_latencies(starved)) < 100000,
       "it stopped short of its budget");

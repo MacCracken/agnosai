@@ -49,6 +49,7 @@ include "src/orchestrator/crew_runner.cyr"
 include "src/crew_arena.cyr"
 include "src/orchestrator/orchestrator.cyr"
 include "tests/test_helpers.cyr"
+include "tests/test_log.cyr"
 
 # ── helpers ────────────────────────────────────────────────────────────────
 
@@ -77,21 +78,21 @@ fn _t_status(o, id: Str): i64 {
     return agnosai_crew_state_status(st);
 }
 
-# Each wait gives up after ten seconds, so a broken cap fails its assertion rather than hang.
+# Each wait gives up after a minute, so a broken cap fails its assertion rather than hang.
 fn _t_wait_pending(g, n): i64 {
-    var until = clock_now_ns() + 10000 * AGNOSAI_NS_PER_MS;
+    var until = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
     while (agnosai_approval_gate_pending_count(g) != n && clock_now_ns() < until) { sleep_ms(1); }
     return agnosai_approval_gate_pending_count(g);
 }
 
 fn _t_wait_queued(o, n): i64 {
-    var until = clock_now_ns() + 10000 * AGNOSAI_NS_PER_MS;
+    var until = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
     while (agnosai_orchestrator_crews_queued(o) != n && clock_now_ns() < until) { sleep_ms(1); }
     return agnosai_orchestrator_crews_queued(o);
 }
 
 fn _t_wait_status(o, id: Str, status): i64 {
-    var until = clock_now_ns() + 10000 * AGNOSAI_NS_PER_MS;
+    var until = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
     while (_t_status(o, id) != status && clock_now_ns() < until) { sleep_ms(1); }
     return _t_status(o, id);
 }
@@ -141,6 +142,10 @@ fn test_permits(): i64 {
 
 fn test_turns(): i64 {
     test_group("a crew past the cap waits, pending, for a turn");
+    # A waiter looks at its cancel once a second as well as when it is woken. Ten minutes here, so that only
+    # a wake can end a wait this test sees the end of.
+    var keep_poll = _AGNOSAI_SEM_POLL_NS;
+    _AGNOSAI_SEM_POLL_NS = 600 * AGNOSAI_NS_PER_SEC;
     var o = agnosai_orchestrator_new(_t_budget(2));
     var bus = agnosai_event_bus_new();
     agnosai_orchestrator_with_events(o, bus);
@@ -178,14 +183,13 @@ fn test_turns(): i64 {
       "and it is the third, which came first");
     assert_eq(_t_status(o, agnosai_crew_id(d)), AGNOSAI_CREW_PENDING, "the fourth still waits");
 
-    var c0 = clock_now_ns();
     assert_eq(agnosai_orchestrator_cancel_crew(o, agnosai_crew_id(d)), 0, "the waiting fourth is cancelled");
-    assert_eq(_t_wait_queued(o, 0), 0, "and leaves the queue");
-    assert((clock_now_ns() - c0) / AGNOSAI_NS_PER_MS < 500, "at once: the cancel wakes it, it does not wait to poll");
+    assert_eq(_t_wait_queued(o, 0), 0, "and leaves the queue: the cancel wakes it, it does not wait to poll");
+    _AGNOSAI_SEM_POLL_NS = keep_poll;
     assert_eq(_t_status(o, agnosai_crew_id(d)), AGNOSAI_CREW_CANCELLED, "reading cancelled");
     assert(str_eq_cstr(agnosai_crew_state_reason(agnosai_orchestrator_crew(o, agnosai_crew_id(d))),
         "cancelled") == 1, "because it was cancelled");
-    var until = clock_now_ns() + 5000 * AGNOSAI_NS_PER_MS;
+    var until = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
     while (agnosai_event_sub_closed(d_sub) == 0 && clock_now_ns() < until) { sleep_ms(1); }
     assert_eq(agnosai_event_sub_closed(d_sub), 1, "its channel closes");
     assert_eq(vec_len(_t_drain(d_sub)), 0, "having carried nothing: it never ran");
@@ -197,7 +201,7 @@ fn test_turns(): i64 {
       "the second completes");
     assert_eq(_t_wait_status(o, agnosai_crew_id(c), AGNOSAI_CREW_COMPLETED), AGNOSAI_CREW_COMPLETED,
       "and the third");
-    var until2 = clock_now_ns() + 5000 * AGNOSAI_NS_PER_MS;
+    var until2 = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
     while (_t_free(o) != 2 && clock_now_ns() < until2) { sleep_ms(1); }
     assert_eq(_t_free(o), 2, "every turn is given back");
     return 0;
@@ -484,10 +488,12 @@ fn test_refused_call(): i64 {
     vec_push(ts2, _t_schema_task());
     var spec2 = agnosai_crew_with_budget(_t_spec("rf-429", ts2, agnosai_process_sequential()), 4290,
       AGNOSAI_NO_LIMIT);
-    var t0 = clock_now_ns();
+    _tl_start(SK_WARN);
     var st2 = _t_run(o, spec2, &_t_chat_prose, 0);
+    _tl_stop();
     assert_eq(_t_calls, 1, "one call, and the retry it asks for is refused");
-    assert((clock_now_ns() - t0) / AGNOSAI_NS_PER_MS < 500, "at once, with no backoff");
+    _tl_saw("model call refused: a budget is spent", "which is logged as a refusal");
+    _tl_never("inference failed, retrying", "and not as a failure to try again, with its backoff");
     var res2 = vec_get(agnosai_crew_state_results(st2), 0);
     assert(str_contains(agnosai_task_result_output(res2), str_from("4300 used, 4290 limit")) == 1,
       "though its message holds 429");
@@ -650,12 +656,12 @@ fn test_tenant_concurrency(): i64 {
 
     assert_eq(agnosai_orchestrator_cancel_crew(o, agnosai_crew_id(b)), 0, "the waiting one is cancelled");
     assert_eq(_t_wait_queued(o, 0), 0, "and leaves the queue");
-    var until = clock_now_ns() + 5000 * AGNOSAI_NS_PER_MS;
+    var until = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
     while (agnosai_orchestrator_tenant_active(o, str_from("busy")) != 1 && clock_now_ns() < until) { sleep_ms(1); }
     assert_eq(agnosai_orchestrator_tenant_active(o, str_from("busy")), 1, "giving its place back");
     agnosai_approval_submit_decision(g, _t_task_of(a), AGNOSAI_APPROVAL_APPROVED);
     _t_wait_status(o, agnosai_crew_id(a), AGNOSAI_CREW_COMPLETED);
-    var until2 = clock_now_ns() + 5000 * AGNOSAI_NS_PER_MS;
+    var until2 = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
     while (agnosai_orchestrator_tenant_active(o, str_from("busy")) != 0 && clock_now_ns() < until2) { sleep_ms(1); }
     assert_eq(agnosai_orchestrator_tenant_active(o, str_from("busy")), 0, "as does the one that completed");
     var d = agnosai_crew_with_tenant(_t_crew("tc-d", AGNOSAI_RISK_LOW), str_from("busy"));

@@ -280,20 +280,20 @@ fn _t_sp_large_dual_output(): i64 {
 #
 # The discriminating shape closes the output pipes in the grandchild too, so the
 # ONLY descriptor that could still hold the spawn open is the errno pipe's write
-# end — the one CLOEXEC is for. Measured 16 ms with the bit and 4003 ms without.
+# end — the one CLOEXEC is for. 16 ms with the bit, and the whole 30 s without.
 #
 # It only discriminates because the child now closes the descriptors it `dup2`'d
 # (the sibling fix of 2026-08-04); before that, the child's own leaked copies
 # held the output pipes open regardless.
 fn _t_sp_cloexec_is_what_lets_a_daemon_detach(): i64 {
     var t0 = clock_now_ms();
-    var r = _t_sh("(exec 0<&- 1>&- 2>&-; sleep 4) & echo detached");
+    var r = _t_sh("(exec 0<&- 1>&- 2>&-; sleep 30) & echo detached");
     var dt = clock_now_ms() - t0;
 
     assert(agnosai_spawn_status(r) == AGNOSAI_SPAWN_OK, "the child spawned");
     assert(str_contains_cstr(agnosai_spawn_stdout(r), "detached") == 1, "...and its output came back");
-    assert(dt < 2000,
-      "...in well under the grandchild's 4 s — nothing downstream inherited the errno pipe, \
+    assert(dt < 15000,
+      "...in well under the grandchild's 30 s — nothing downstream inherited the errno pipe, \
     because FD_CLOEXEC closed its write end at execve");
     return 0;
 }
@@ -664,7 +664,7 @@ fn _t_sp_timeout_kills(): i64 {
 
     # The whole point: the call RETURNED, rather than waiting out the sleep.
     # Without the deadline check this is 60_000.
-    assert(dt < 5000, "the deadline fires instead of waiting for the child");
+    assert(dt < 30000, "the deadline fires instead of waiting for the child");
     return 0;
 }
 
@@ -693,7 +693,7 @@ fn _t_sp_timeout_kills_a_child_that_traps_term(): i64 {
 
     assert(agnosai_spawn_timed_out(r) == 1, "a child IGNORING SIGTERM is still stopped");
     assert(agnosai_spawn_signal(r) == 9, "...by SIGKILL, which it cannot trap");
-    assert(dt < 5000, "...promptly, rather than blocking on a reap that never returns");
+    assert(dt < 30000, "...promptly, rather than blocking on a reap that never returns");
     return 0;
 }
 
@@ -740,73 +740,100 @@ fn _t_sp_idle_child_does_not_burn_the_cpu(): i64 {
 
 # 2.3.5: the loop waits in `ppoll` on the pipes, so a child that finishes at once is
 # answered at once. Through 2.3.4 it slept 5 ms on every idle turn, and the last turn after
-# both pipes closed too, so `/bin/true` took 10.3 ms. The fastest of ten is the measure, as
-# load moves the slow ones and not the floor.
+# both pipes closed too, so `/bin/true` took 10.3 ms.
+#
+# **One spawn under 4 ms is the proof**, as an idle sleep is paid by every one. On a busy machine it can take many
+# tries, so each is made beside a bare fork and exec of the same program, which says whether the machine was quick
+# just then. 200 quick moments and not one quick spawn is the sleep. If they never come, the machine is too busy to
+# tell, and the test says so rather than fail: the fastest of ten was held to 4 ms until 2.8.1, and at a load of 45
+# all ten were slower.
+fn _t_sp_bare_ns(argv, env): i64 {
+    var t0 = clock_now_ns();
+    var pid = sys_fork();
+    if (pid == 0) {
+        sys_execve("/bin/true", argv, env);
+        sys_exit(127);
+    }
+    var st[8];
+    store64(&st, 0);
+    if (pid < 0 || sys_waitpid(pid, &st, 0) != pid || load32(&st) != 0) { return 0 - 1; }
+    return clock_now_ns() - t0;
+}
+
 fn _t_sp_a_quick_child_is_answered_at_once(): i64 {
     var argv = alloc(16);
     store64(argv, "/bin/true");
     store64(argv + 8, 0);
     var env = agnosai_sanitized_envp();
-    var best = 1000000000;
-    for (var i = 0; i < 10; i = i + 1) {
+    var best = 1000000000000;
+    var quick = 0;
+    var until = clock_now_ms() + 30000;
+    while (best >= 4000000 && quick < 200 && clock_now_ms() < until) {
+        var bare = _t_sp_bare_ns(argv, env);
+        if (bare > 0 && bare < 2000000) { quick = quick + 1; }
         var t0 = clock_now_ns();
-        var r = agnosai_spawn_capture("/bin/true", argv, env, 5000, 0);
+        var r = agnosai_spawn_capture("/bin/true", argv, env, 60000, 0);
         var took = clock_now_ns() - t0;
         if (agnosai_spawn_exit_code(r) == 0 && took < best) { best = took; }
     }
-    # 4 ms: the 5 ms sleep this replaced put the floor at 5.5, and a wait after both pipes
-    # closed at a second. A fork and an exec are about 0.5 ms here.
-    assert(best < 4000000,
-      "the fastest of ten /bin/true spawns is under 4 ms: no idle sleep, and no wait after the pipes close");
+    # 4 ms: the 5 ms sleep this replaced put the floor at 5.5, and a wait after both pipes closed at a second. Both
+    # kinds take about 0.5 ms here.
+    if (best >= 4000000 && quick < 200) {
+        println("sandbox_spawn: the machine is too busy to time a spawn; that check says nothing here");
+    }
+    assert(best < 4000000 || quick < 200,
+      "a /bin/true spawn takes under 4 ms when a fork does: no idle sleep, and no wait after the pipes close");
     return 0;
 }
 
-# And it wakes for data, both ways, and for the deadline. Each case is timed against what a
-# wait missing that wake costs, measured on 2.3.5's tree: a full pipe, or one the child fills
-# after the loop is already waiting, stalls until the one-second ceiling, and a deadline inside
-# the ceiling fires at the ceiling.
+# And it wakes for data, both ways, and for the deadline. A wait missing one of those wakes stalls
+# until its ceiling, a second, measured on 2.3.5's tree. **So the ceiling is a minute here**: a missing
+# wake then costs far more than a busy machine can, and each case is held to half of it.
 fn _t_sp_the_loop_wakes_when_it_should(): i64 {
     var argv = alloc(32);
     store64(argv, "/bin/sh");
     store64(argv + 8, "-c");
     store64(argv + 24, 0);
     var env = agnosai_sanitized_envp();
+    var keep_max = AGNOSAI_SPAWN_WAIT_MAX_MS;
+    AGNOSAI_SPAWN_WAIT_MAX_MS = 60000;
 
     store64(argv + 16, "head -c 1048576 /dev/zero");
     var t0 = clock_now_ms();
     var out = agnosai_spawn_capture("/bin/sh", argv, env, 0, 0);
     var took = clock_now_ms() - t0;
     assert_eq(str_len(agnosai_spawn_stdout(out)), 1048576, "1 MiB comes back whole");
-    assert(took < 1000, "in under a second (8 ms here; 3 s with no wake for data)");
+    assert(took < 30000, "woken for data, not at the ceiling (8 ms here)");
 
     store64(argv + 16, "sleep 0.2; head -c 300000 /dev/zero");
     t0 = clock_now_ms();
     agnosai_spawn_capture("/bin/sh", argv, env, 0, 0);
     took = clock_now_ms() - t0;
-    assert(took < 700, "output the child writes while the loop waits wakes it (205 ms here; 1 s without)");
+    assert(took < 30000, "output the child writes while the loop waits wakes it (205 ms here)");
 
     var big = alloc(1048577);
     memset(big, 65, 1048576);
     store8(big + 1048576, 0);
     store64(argv + 16, "wc -c");
     t0 = clock_now_ms();
-    var fed = agnosai_spawn_capture_input("/bin/sh", argv, env, str_new(big, 1048576), 30000, 0);
+    var fed = agnosai_spawn_capture_input("/bin/sh", argv, env, str_new(big, 1048576), 0, 0);
     took = clock_now_ms() - t0;
     assert(str_eq_cstr(str_trim(agnosai_spawn_stdout(fed)), "1048576") == 1, "1 MiB goes in whole");
-    assert(took < 700, "and room in stdin wakes the loop (3 ms here; 1 s with no wake for it)");
+    assert(took < 30000, "and room in stdin wakes the loop (3 ms here)");
 
     store64(argv + 16, "sleep 0.2; wc -c");
     t0 = clock_now_ms();
-    agnosai_spawn_capture_input("/bin/sh", argv, env, str_new(big, 300000), 30000, 0);
+    agnosai_spawn_capture_input("/bin/sh", argv, env, str_new(big, 300000), 0, 0);
     took = clock_now_ms() - t0;
-    assert(took < 700, "and so does a child that starts reading late (204 ms here; 1 s without)");
+    assert(took < 30000, "and so does a child that starts reading late (204 ms here)");
 
-    store64(argv + 16, "sleep 5");
+    store64(argv + 16, "sleep 60");
     t0 = clock_now_ms();
     var killed = agnosai_spawn_capture("/bin/sh", argv, env, 300, 0);
     took = clock_now_ms() - t0;
+    AGNOSAI_SPAWN_WAIT_MAX_MS = keep_max;
     assert_eq(agnosai_spawn_timed_out(killed), 1, "a 300 ms deadline kills");
-    assert(took < 700, "on time: the wait ends at the deadline, not at its ceiling (300 ms here; 1 s without)");
+    assert(took < 30000, "the wait ends at the deadline, not at its ceiling (300 ms here)");
     return 0;
 }
 

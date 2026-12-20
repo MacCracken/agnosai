@@ -2,9 +2,25 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-19 (the 2.8.0 release gate).
+> Last refreshed: 2026-12-19 (the 2.8.1 release gate).
 
-## Now — 2.8.0
+## Now — 2.8.1
+
+| | |
+|---|---|
+| **version** | **2.8.1** (cut 2026-12-19, `version-bump.sh`'s UTC date): the release gate is in the repo, and a test no longer fails because the machine is busy. `src/` is 2.8.0's but for the version it says |
+| **cyrius pin** | **6.7.18**, unchanged |
+| **tests** | **125 suites, 14,908 assertions, 0 failed**, by `scripts/suites.py`. 2.8.0's read 14,905. **23 suites no longer hold anything to a time that load can cross**; [the testing guide](../guides/testing.md) says how. **Every suite ran three times on two shared CPUs, with the machine at a load of 35 to 53, and none failed** (`scripts/suites.py --busy --repeat 3`); `sandbox_wasm` took 28 s there, where its limit was 8. The busy mode was set against four tests known to have failed for load: 32 spinning processes on two CPUs fail all four, and the eight on one it began with failed none. **29 mutants put back the bugs those tests are for, and each fails a test** (`tests/mutants/waits.toml`). Two got through at first: a limit loosened past a default it had to be told from (`telemetry_otlp`), and a spawn held to a bare fork's time, which load stretched until a 5 ms sleep fitted in it (`sandbox_spawn`). Both tests were rewritten. On a machine too busy to time a fork, the second still cannot tell, and prints so. 2.8.0's 47 mutants, 47 killed |
+| **coverage** | **100%**: 120/120 files, 2,220/2,220, unchanged |
+| **dist** | `dist/agnosai.cyr` 56,418 lines + `dist/agnosai-guard.cyr` 1,340, both v2.8.1, by `wc -l`, as 2.8.0's. 129 modules |
+| **binary** | `build/agnosai` **3,518,032 B**, aarch64 **8,309,768 B**, both as 2.8.0's. ⚠ **The gate's tools first built with the wrong compiler**: 6.7.18's own driver, first on `PATH`, ran the 6.7.22 compiler that was installed that morning, and made a server of 1,287,176 B. Every run recorded here was made again with the pinned one (*`versions/<pin>/bin/cyrius` does NOT pin `cycc`*, below) |
+| **deps** | Unchanged from 2.8.0 |
+| **lock** | `cyrius.lock` unchanged: 120 files, 9 commit pins |
+| **gates** | `scripts/gate.py`: every step passed here in 11 minutes beside other work. `scripts/gate.py --container` (ubuntu:26.04, wasmtime 47.0.3, new user, all 9 pins from GitHub, `--network host`): every `ci.yml` step passed in 19, 125 suites, 14,750 assertions, coverage 100%, fuzz 4/4, 22 benchmark files. `check-symbols.sh`: 4,083 definitions across 130 files. `check-clean.sh`: as 2.8.0's |
+| **benchmarks** | `bench-history.csv` has 313 rows for 2.8.1, 2.8.0's 313, median **+0.9%**, taken by `scripts/bench.py record` while other projects used the machine. The code is the same, so that is what the recorder is worth. It turned `tool_loop` away three times at +20 to +25%; run in turn, 12 rounds, the two versions were within 3%, and the fourth reading was kept. A first set read 30% under 2.8.0's and was thrown away: it had been built with the 6.7.22 compiler |
+| **memory**, **build warnings**, **consumer**, **upstream filings** | Unchanged from 2.8.0 |
+
+### 2.8.0 — the release (2026-12-19)
 
 | | |
 |---|---|
@@ -1025,7 +1041,10 @@ stdlib → cyrius release → consumer pin bump`; a consumer sitting between ste
 and 4 fails this gate every time. Do not reach for a `[deps.patra]` hold or a
 `check-clean` allowance — bump the pin.
 
-**2. `~/.cyrius/versions/<pin>/bin/cyrius` does NOT pin `cycc`.** ⚠ **Stale as of 6.6.x** — on 2026-09-26 `cyrius build -v` under a 6.6.2 pin reported `compiler: ~/.cyrius/versions/6.6.2/bin/cycc`, and the build printed 6.6.2's own diagnostic text, so the pinned wrapper now resolves its own compiler. Kept for the history: It resolves the
+**2. `~/.cyrius/versions/<pin>/bin/cyrius` does NOT pin `cycc`.** ⚠ **True again at 2.8.1**, though a note here called it stale from 6.6.x:
+on 2026-12-19 6.7.18's own driver, first on `PATH`, ran `~/.cyrius/bin/cycc`, which was 6.7.22's, while saying `cyrius 6.7.18`. The server came out
+at 1,287,176 B where the release is 3,518,032. The launcher in `~/.cyrius/bin` does run the pinned compiler. `scripts/gate_common.py` builds the shim
+below for every tool of the gate, and `cyrius build -v` names the compiler that ran. It resolves the
 compiler through `$CYRIUS_HOME/bin` → `~/.cyrius/current`, not relative to itself
 and not via `PATH`. Build a `CYRIUS_HOME` shim (`bin`, `lib`, `versions`, `deps`
 symlinks + a `current` file) and read the drift line to confirm which compiler you

@@ -273,6 +273,7 @@ See the [docs/](docs/index.md) directory:
 - [API Reference](docs/guides/api-reference.md)
 - [Adding LLM Providers](docs/guides/adding-providers.md)
 - [Adding Native Tools](docs/guides/adding-tools.md)
+- [Testing](docs/guides/testing.md)
 - [Roadmap](docs/development/roadmap.md)
 
 ## Project Status

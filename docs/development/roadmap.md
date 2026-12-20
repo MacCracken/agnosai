@@ -6,7 +6,7 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.8.0 (2026-12-19).** 2.8.1 to 2.8.6 are next. The rest waits on another project, or on a
+**Status as of 2.8.1 (2026-12-19).** 2.8.2 to 2.8.6 are next. The rest waits on another project, or on a
 decision of the user's.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
@@ -50,7 +50,6 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 | Release | What it does |
 |---|---|
-| **2.8.1** | The release gate lives in the repo, and no test fails for a busy machine |
 | **2.8.2** | A refused crew request says which value was wrong |
 | **2.8.3** | An agent's fields are checked, as a task's are |
 | **2.8.4** | A crew request that would be misread is refused |
@@ -158,18 +157,13 @@ can leave; and the presets are embedded by the toolchain. The line is done.
 shown ([ADR 044](../adr/044-a-tasks-hints-rank-its-agents-and-the-model-is-not-shown-them.md)). agnostic can forward its own
 four with `agnosai_task_with_hint` once it re-pins, and its prompts then lose the turn the hints take up today.
 
-The order below is by what each needs and by how much the gap costs (the user, 2026-12-19). Every release goes through the gate, so
-its tools come first. Refusals learn to say why before two releases add more of them. The answer names an agent by its key, so it
-waits until a crew's keys are unique. What only a library caller meets comes last.
+2.8.1 brought the release gate into the repo (`scripts/gate.py`, with `suites.py`, `mutants.py` and `bench.py`) and wrote the
+[guide to testing](../guides/testing.md). 23 suites held something to a time a busy machine could miss, where two were known to, and
+none does now. Every release below goes through that gate.
 
-#### 2.8.1 — the release gate lives in the repo, and no test fails for a busy machine
-
-- **Four tools that every release has rebuilt from notes** go into `scripts/`: the CI replica in a container, the suites compiled side
-  by side, the mutation runner, and the benchmark recorder that waits for a quiet machine and throws away a reading taken in a busy one.
-- **One command runs the local gate.** `cyrius fuzz` is a CI step that no local script runs, so a failing harness is found in CI.
-- **Two suites still measure the clock**: `sandbox_spawn` wants a spawn under 4 ms, and `sandbox_wasm` a run inside 8 s. Each failed once at
-  a load of 45 and then passed 6 times in 6. They measure against something timed in the same run instead.
-- **A guide to testing** (`docs/guides/testing.md`), which `CLAUDE.md` lists and the repo does not have.
+The order below is by what each needs and by how much the gap costs (the user, 2026-12-19). Refusals learn to say why before two
+releases add more of them. The answer names an agent by its key, so it waits until a crew's keys are unique. What only a library
+caller meets comes last.
 
 #### 2.8.2 — a refused crew request says which value was wrong
 
