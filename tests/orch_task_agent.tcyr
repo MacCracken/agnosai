@@ -1,0 +1,433 @@
+# =========================================================================
+# orch_task_agent.tcyr — a crew's answer says which agent had each task (2.8.5).
+#
+# No oracle: the Rust line's results named none. For each way a task can end, in each process mode:
+#
+#   * its result names its agent, and it is the one `task_started` named;
+#   * so does the snapshot, from the runner and from the crew's state alone;
+#   * a task that did not start names none, nor does one no agent had;
+#   * the routes pass it on, and the manager's answer is the manager's.
+#
+# The two workers are told apart by what the tasks ask for, and neither is the crew's first agent, so a name
+# that is merely the first one's does not pass.
+#
+# Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
+# =========================================================================
+
+include "src/units.cyr"
+include "src/arena_pool.cyr"
+include "src/order.cyr"
+include "src/id.cyr"
+include "src/strcase.cyr"
+include "src/telemetry/mod.cyr"
+include "src/core/mod.cyr"
+include "src/learning/mod.cyr"
+include "src/llm/mod.cyr"
+include "src/server/ssrf.cyr"
+include "src/server/prompt_guard.cyr"
+include "src/server/output_filter.cyr"
+include "src/server/prometheus.cyr"
+include "src/server/auth.cyr"
+include "src/guarded_fetch.cyr"
+include "src/chan_lossy.cyr"
+include "src/server/sse.cyr"
+include "src/sandbox/mod.cyr"
+include "src/tools/mod.cyr"
+include "src/orchestrator/mod.cyr"
+include "src/server/state.cyr"
+include "src/server/routes/mod.cyr"
+include "src/server/routes/agents.cyr"
+include "src/server/routes/dashboard.cyr"
+include "src/server/routes/crews.cyr"
+include "tests/test_helpers.cyr"
+
+# The ways a task can end.
+enum AgnosaiTestEnd {
+    _T_ANSWERED = 0;
+    _T_REFUSED = 1;
+    _T_NO_TOOL = 2;
+    _T_REJECTED = 3;
+    _T_OVER_BUDGET = 4;
+    _T_NO_GATEWAY = 5;
+    _T_CANCELLED = 6;
+    _T_ENDS = 7;
+}
+
+fn _t_end_name(end): i64 {
+    if (end == _T_ANSWERED) { return "answered"; }
+    if (end == _T_REFUSED) { return "refused by the gateway"; }
+    if (end == _T_NO_TOOL) { return "stopped by its tools"; }
+    if (end == _T_REJECTED) { return "rejected by a reviewer"; }
+    if (end == _T_OVER_BUDGET) { return "over its budget"; }
+    if (end == _T_NO_GATEWAY) { return "with no gateway"; }
+    return "cancelled";
+}
+
+fn _t_mode_name(kind): i64 {
+    if (kind == AGNOSAI_PROCESS_PARALLEL) { return "parallel"; }
+    if (kind == AGNOSAI_PROCESS_DAG) { return "dag"; }
+    if (kind == AGNOSAI_PROCESS_HIERARCHICAL) { return "hierarchical"; }
+    return "sequential";
+}
+
+fn _t_process(kind): i64 {
+    if (kind == AGNOSAI_PROCESS_PARALLEL) { return agnosai_process_parallel(2); }
+    if (kind == AGNOSAI_PROCESS_DAG) { return agnosai_process_dag(); }
+    if (kind == AGNOSAI_PROCESS_HIERARCHICAL) { return agnosai_process_hierarchical(str_from("boss")); }
+    return agnosai_process_sequential();
+}
+
+# ── a stub gateway ─────────────────────────────────────────────────────────
+
+# The runner to take a snapshot of as the first call comes, or 0, and that snapshot.
+var _t_watch = 0;
+var _t_mid = 0;
+
+# Answers, or refuses a task that says FAILME with an error nothing retries.
+fn _t_chat(client, request, out_response, parent_sc): i64 {
+    if (_t_watch != 0 && _t_mid == 0) { _t_mid = agnosai_crew_runner_snapshot_a(default_alloc(), _t_watch); }
+    if (str_contains_cstr(agnosai_inference_request_to_json(request), "FAILME") == 1) {
+        return str_from("HTTP 401: no such key");
+    }
+    var body = str_cat(str_from("{\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"done\"}}],"),
+      str_from("\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost_micro_usd\":100,\"provider\":\"p\"}}"));
+    store64(out_response, agnosai_hoosh_response_from_body_a(agnosai_inference_request_alloc(request), body));
+    return 0;
+}
+
+# ── a crew whose tasks end as asked ────────────────────────────────────────
+
+fn _t_worker(key, domain, end): i64 {
+    var ag = agnosai_agent_new(str_from(key), str_from("worker"), str_from("work"));
+    agnosai_agent_with_domain(ag, str_from(domain));
+    if (end == _T_NO_TOOL) {
+        var held = vec_new();
+        vec_push(held, str_from("nobody-registered-this"));
+        agnosai_agent_with_tools(ag, held);
+    }
+    return ag;
+}
+
+fn _t_task(domain, end): i64 {
+    var text = "do it";
+    if (end == _T_REFUSED) { text = "do it FAILME"; }
+    var t = agnosai_task_new(str_from(text));
+    agnosai_task_with_hint(t, str_from("domain"), bayan_json_v_str_new(str_from(domain)));
+    if (end == _T_REJECTED) { agnosai_task_with_risk(t, AGNOSAI_RISK_HIGH); }
+    if (end == _T_OVER_BUDGET) { agnosai_task_with_budget(t, 0, AGNOSAI_NO_LIMIT); }
+    return t;
+}
+
+# The first task is `coder`'s and the second `writer`'s.
+fn _t_spec(kind, end): i64 {
+    var spec = agnosai_crew_new(str_from("who"));
+    var agents = vec_new();
+    vec_push(agents, _t_worker("boss", "people", end));
+    vec_push(agents, _t_worker("writer", "words", end));
+    vec_push(agents, _t_worker("coder", "code", end));
+    agnosai_crew_with_agents(spec, agents);
+    var tasks = vec_new();
+    vec_push(tasks, _t_task("code", end));
+    vec_push(tasks, _t_task("words", end));
+    agnosai_crew_with_tasks(spec, tasks);
+    agnosai_crew_with_process(spec, _t_process(kind));
+    return spec;
+}
+
+# A sender's tap runs as the event is sent, before the task's worker does: the crew is cancelled as its first task
+# starts.
+var _t_to_cancel = 0;
+
+fn _t_cancel_at_start(ctx, event): i64 {
+    if (str_eq_cstr(agnosai_crew_event_event_type(event), "task_started") == 1) {
+        agnosai_crew_runner_cancel(_t_to_cancel);
+    }
+    return 0;
+}
+
+# A runner for `spec` whose tasks end as `end` says, with its events on `out_sub`.
+fn _t_runner(spec, end, out_sub): i64 {
+    var bus = agnosai_event_bus_new();
+    store64(out_sub, agnosai_event_bus_subscribe(bus, agnosai_crew_id(spec)));
+    var tx = agnosai_event_bus_sender(bus, agnosai_crew_id(spec));
+    var r = agnosai_crew_runner_with_events(agnosai_crew_runner_new(spec), tx);
+    if (end != _T_NO_GATEWAY) {
+        agnosai_crew_runner_with_llm(r, agnosai_hoosh_client_with_chat(
+            agnosai_hoosh_client_new(str_from("http://127.0.0.1:1"), str_from("")), &_t_chat));
+    }
+    agnosai_crew_runner_with_tools(r, agnosai_tool_registry_new(), 0);
+    # A reviewer who never comes: the gate gives up after a millisecond, and rejects.
+    if (end == _T_REJECTED) { agnosai_crew_runner_with_approval(r, agnosai_approval_gate_with_timeout(1), 0); }
+    if (end == _T_CANCELLED) {
+        _t_to_cancel = r;
+        agnosai_event_sender_with_tap(tx, &_t_cancel_at_start, 0);
+    }
+    return r;
+}
+
+# ── what is read of it ─────────────────────────────────────────────────────
+
+fn _t_named(result): i64 {
+    var v = map_get(agnosai_task_result_metadata(result), str_from("agent"));
+    if (v == 0 || bayan_json_v_is_str(v) == 0) { return 0; }
+    return bayan_json_v_str(v);
+}
+
+# The agent `task_started` named for task `id`, or 0.
+fn _t_started(evs, id: Str): i64 {
+    for (var i = 0; i < vec_len(evs); i = i + 1) {
+        var ev = vec_get(evs, i);
+        if (str_eq_cstr(agnosai_crew_event_event_type(ev), "task_started") == 1) {
+            var d = agnosai_crew_event_data(ev);
+            if (str_eq(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(d, "task_id")), id) == 1) {
+                var who = bayan_json_v_obj_get_by_cstr(d, "agent");
+                if (bayan_json_v_is_str(who) == 0) { return 0; }
+                return bayan_json_v_str(who);
+            }
+        }
+    }
+    return 0;
+}
+
+fn _t_drain(sub): i64 {
+    var v = vec_new();
+    var ev = agnosai_event_sub_try_recv(sub);
+    while (ev != 0) {
+        vec_push(v, ev);
+        ev = agnosai_event_sub_try_recv(sub);
+    }
+    return v;
+}
+
+# The agent snapshot `snap` gives task `id`, or 0. -1 when it does not list the task.
+fn _t_in_snap(snap, id: Str): i64 {
+    var list = bayan_json_v_obj_get_by_cstr(snap, "tasks");
+    for (var i = 0; i < bayan_json_v_arr_len(list); i = i + 1) {
+        var e = bayan_json_v_arr_get(list, i);
+        if (str_eq(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(e, "task_id")), id) == 1) {
+            var who = bayan_json_v_obj_get_by_cstr(e, "agent");
+            if (who == 0) { return 0; }
+            return bayan_json_v_str(who);
+        }
+    }
+    return 0 - 1;
+}
+
+# Whether `got`, a Str or 0, is `want`.
+fn _t_is(got, want): i64 {
+    if (got == 0 || got == 0 - 1) { return 0; }
+    return str_eq_cstr(got, want);
+}
+
+# ── every end, in every mode ───────────────────────────────────────────────
+
+fn _t_end_in(kind, end): i64 {
+    var spec = _t_spec(kind, end);
+    var sub: i64[1];
+    var r = _t_runner(spec, end, &sub);
+    var err: i64[1];
+    store64(&err, 0);
+    var st = agnosai_crew_runner_run(r, &err);
+    var results = agnosai_crew_state_results(st);
+    var evs = _t_drain(load64(&sub));
+
+    # A crew that completes under a manager has its answer too. A cancelled one stops after the task it was on.
+    var want = 2;
+    if (end == _T_CANCELLED) { want = 1; }
+    var all_done = 0;
+    if (end == _T_ANSWERED || end == _T_NO_GATEWAY) { all_done = 1; }
+    if (kind == AGNOSAI_PROCESS_HIERARCHICAL && all_done == 1) { want = 3; }
+    assert_eq(vec_len(results), want, "each task that started has a result");
+    if (vec_len(results) != want) { return 0; }
+
+    var snap = agnosai_crew_runner_snapshot_a(default_alloc(), r);
+    var alone = _agnosai_orch_state_snapshot_a(default_alloc(), st);
+    for (var i = 0; i < want; i = i + 1) {
+        var key = "coder";
+        if (i == 1) { key = "writer"; }
+        if (i == 2) { key = "boss"; }
+        var res = vec_get(results, i);
+        var id = agnosai_task_result_task_id(res);
+        assert_eq(_t_is(_t_named(res), key), 1, "its result names the agent that had it");
+        assert_eq(_t_is(_t_started(evs, id), key), 1, "which is who `task_started` named");
+        assert_eq(_t_is(_t_in_snap(snap, id), key), 1, "and who the snapshot does");
+        assert_eq(_t_is(_t_in_snap(alone, id), key), 1, "from the crew's state alone too");
+    }
+    if (all_done == 1) {
+        assert_eq(agnosai_crew_state_status(st), AGNOSAI_CREW_COMPLETED, "the crew completed");
+    }
+    var first = agnosai_task_result_status(vec_get(results, 0));
+    var in_wave = 0;
+    if (kind == AGNOSAI_PROCESS_PARALLEL || kind == AGNOSAI_PROCESS_DAG) { in_wave = 1; }
+    if (end == _T_CANCELLED) {
+        # A wave's worker finds the cancel before it begins. One task at a time, the task under way ends as it would.
+        if (in_wave == 1) {
+            assert(str_eq_cstr(agnosai_task_result_output(vec_get(results, 0)), "crew cancelled") == 1,
+              "the task never began");
+        }
+        assert_eq(_t_in_snap(snap, agnosai_task_id(vec_get(agnosai_crew_tasks(spec), 1))), 0,
+          "and the one that did not start names nobody");
+    } elif (all_done == 0) {
+        assert_eq(first, AGNOSAI_STATUS_FAILED, "the task failed");
+    }
+    return 0;
+}
+
+fn test_every_end(): i64 {
+    var kinds: i64[4];
+    kinds[0] = AGNOSAI_PROCESS_SEQUENTIAL;
+    kinds[1] = AGNOSAI_PROCESS_PARALLEL;
+    kinds[2] = AGNOSAI_PROCESS_DAG;
+    kinds[3] = AGNOSAI_PROCESS_HIERARCHICAL;
+    for (var k = 0; k < 4; k = k + 1) {
+        for (var end = 0; end < _T_ENDS; end = end + 1) {
+            var sb = str_builder_new();
+            str_builder_add_cstr(sb, "a task ");
+            str_builder_add_cstr(sb, _t_end_name(end));
+            str_builder_add_cstr(sb, ", in a crew that is ");
+            str_builder_add_cstr(sb, _t_mode_name(kinds[k]));
+            test_group(str_cstr(str_builder_build(sb)));
+            _t_end_in(kinds[k], end);
+        }
+    }
+    return 0;
+}
+
+# ── before, and while ──────────────────────────────────────────────────────
+
+fn test_snapshot_while(): i64 {
+    test_group("a snapshot names a task's agent once it has started");
+    var spec = _t_spec(AGNOSAI_PROCESS_SEQUENTIAL, _T_ANSWERED);
+    var sub: i64[1];
+    var r = _t_runner(spec, _T_ANSWERED, &sub);
+    var id0 = agnosai_task_id(vec_get(agnosai_crew_tasks(spec), 0));
+    var id1 = agnosai_task_id(vec_get(agnosai_crew_tasks(spec), 1));
+    # Given to one and not started, as in the moment between the two: a reader is told as `task_started` tells it.
+    agnosai_task_with_run_by(vec_get(agnosai_crew_tasks(spec), 0), str_from("early"));
+    var before = agnosai_crew_runner_snapshot_a(default_alloc(), r);
+    assert_eq(_t_in_snap(before, id0), 0, "nobody before the run");
+    _t_watch = r;
+    _t_mid = 0;
+    var err: i64[1];
+    store64(&err, 0);
+    agnosai_crew_runner_run(r, &err);
+    _t_watch = 0;
+    assert_neq(_t_mid, 0, "one is taken as the first task's call comes");
+    assert_eq(_t_is(_t_in_snap(_t_mid, id0), "coder"), 1, "the task under way names its agent");
+    assert_eq(_t_in_snap(_t_mid, id1), 0, "and the one after it nobody yet");
+
+    # A task handed out again is the new agent's, and its JSON never says.
+    var t = agnosai_task_new(str_from("t"));
+    assert_eq(agnosai_task_run_by(t), 0, "a new task is nobody's");
+    assert_eq(agnosai_task_with_run_by(t, str_from("zed")), t, "saying whose answers the task");
+    assert(str_eq_cstr(agnosai_task_run_by(t), "zed") == 1, "and it is read back");
+    assert_eq(str_contains_cstr(agnosai_task_to_json(t), "zed"), 0, "but is not part of what the task is");
+    return 0;
+}
+
+# ── nobody ─────────────────────────────────────────────────────────────────
+
+fn test_nobody(): i64 {
+    test_group("a task no agent had names none");
+    for (var k = 0; k < 2; k = k + 1) {
+        var spec = agnosai_crew_new(str_from("empty"));
+        var tasks = vec_new();
+        vec_push(tasks, agnosai_task_new(str_from("do it")));
+        agnosai_crew_with_tasks(spec, tasks);
+        if (k == 1) { agnosai_crew_with_process(spec, agnosai_process_parallel(2)); }
+        var sub: i64[1];
+        var r = _t_runner(spec, _T_ANSWERED, &sub);
+        var err: i64[1];
+        store64(&err, 0);
+        var st = agnosai_crew_runner_run(r, &err);
+        assert_eq(agnosai_crew_state_status(st), AGNOSAI_CREW_COMPLETED, "a crew with no agents completes");
+        var res = vec_get(agnosai_crew_state_results(st), 0);
+        assert_eq(map_get(agnosai_task_result_metadata(res), str_from("agent")), 0, "its result has no `agent`");
+        var id = agnosai_task_result_task_id(res);
+        assert_eq(_t_in_snap(agnosai_crew_runner_snapshot_a(default_alloc(), r), id), 0, "nor its snapshot");
+        assert_eq(_t_in_snap(_agnosai_orch_state_snapshot_a(default_alloc(), st), id), 0, "nor its state's");
+    }
+    # A result read back from a log written before 2.8.5, which names an agent only if the model answered.
+    var old = agnosai_task_result_from_value(_t_parse_cstr(
+        "{\"task_id\":\"0191b3f0-1111-4222-8333-444455556666\",\"output\":\"o\",\"status\":\"failed\"}"));
+    assert_eq(_agnosai_crew_result_agent(old), 0, "an older result reads as naming none");
+    agnosai_task_result_with_metadata(old, str_from("agent"), bayan_json_v_int_new(7));
+    assert_eq(_agnosai_crew_result_agent(old), 0, "as does one whose `agent` is no name");
+    return 0;
+}
+
+# What a crew spent is charged to who spent it, as it was: a name on a failed result adds nobody.
+fn test_profile(): i64 {
+    test_group("a name on a result is not a charge");
+    var sub: i64[1];
+    var err: i64[1];
+    store64(&err, 0);
+    var st = agnosai_crew_runner_run(_t_runner(_t_spec(AGNOSAI_PROCESS_PARALLEL, _T_REFUSED), _T_REFUSED, &sub), &err);
+    assert_eq(map_size(agnosai_crew_profile_agent_cost(agnosai_crew_state_profile(st))), 0,
+      "refused tasks cost nobody");
+    st = agnosai_crew_runner_run(_t_runner(_t_spec(AGNOSAI_PROCESS_PARALLEL, _T_ANSWERED), _T_ANSWERED, &sub), &err);
+    assert_eq(map_size(agnosai_crew_profile_agent_cost(agnosai_crew_state_profile(st))), 2, "and answered ones two");
+    return 0;
+}
+
+# ── over the routes ────────────────────────────────────────────────────────
+
+fn _t_member(v, key): i64 {
+    var m = bayan_json_v_obj_get_by_cstr(v, key);
+    if (m == 0 || bayan_json_v_is_str(m) == 0) { return 0; }
+    return bayan_json_v_str(m);
+}
+
+fn test_routes(): i64 {
+    test_group("over the routes");
+    var o = agnosai_orchestrator_new(0);
+    var s = agnosai_app_state_new(o, agnosai_tool_registry_new(), agnosai_auth_config_new(), agnosai_event_bus_new(),
+      agnosai_audit_chain_new(), agnosai_approval_gate_new());
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"name\":\"c\",\"process\":\"hierarchical\",\"manager\":\"boss\",\"agents\":[");
+    str_builder_add_cstr(sb, "{\"agent_key\":\"boss\",\"name\":\"B\",\"role\":\"r\",\"goal\":\"g\"},");
+    str_builder_add_cstr(sb, "{\"agent_key\":\"writer\",\"name\":\"W\",\"role\":\"r\",\"goal\":\"g\",");
+    str_builder_add_cstr(sb, "\"domain\":\"words\"},");
+    str_builder_add_cstr(sb, "{\"agent_key\":\"coder\",\"name\":\"C\",\"role\":\"r\",\"goal\":\"g\",");
+    str_builder_add_cstr(sb, "\"domain\":\"code\"}],");
+    str_builder_add_cstr(sb, "\"tasks\":[{\"description\":\"d\",\"domain\":\"code\"},");
+    str_builder_add_cstr(sb, "{\"description\":\"d\",\"domain\":\"words\"}]}");
+    var r = agnosai_route_create_crew(s, str_builder_build(sb));
+    assert_eq(agnosai_route_status(r), HTTP_OK, "a crew is posted");
+    var results = bayan_json_v_obj_get_by_cstr(agnosai_route_body(r), "results");
+    assert_eq(_t_is(_t_member(bayan_json_v_arr_get(results, 0), "agent"), "coder"), 1, "its answer names each task's");
+    assert_eq(_t_is(_t_member(bayan_json_v_arr_get(results, 0), "assigned_by"), "boss"), 1, "beside who assigned it");
+    assert_eq(_t_is(_t_member(bayan_json_v_arr_get(results, 1), "agent"), "writer"), 1, "the second's");
+    assert_eq(_t_is(_t_member(bayan_json_v_arr_get(results, 2), "agent"), "boss"), 1, "and the manager on its own");
+    var id = _t_member(agnosai_route_body(r), "crew_id");
+
+    var got = bayan_json_v_obj_get_by_cstr(agnosai_route_body(agnosai_route_get_crew(s, id)), "results");
+    var md = bayan_json_v_obj_get_by_cstr(bayan_json_v_arr_get(got, 0), "metadata");
+    assert_eq(_t_is(_t_member(md, "agent"), "coder"), 1, "the crew read back names it in `metadata`");
+    var snap = agnosai_route_body(agnosai_route_crew_snapshot_a(default_alloc(), s, id));
+    var listed = bayan_json_v_obj_get_by_cstr(snap, "tasks");
+    assert_eq(_t_is(_t_member(bayan_json_v_arr_get(listed, 1), "agent"), "writer"), 1,
+      "and its snapshot by each task");
+    # The dashboard lists the agents that results name. It listed only those a model had answered.
+    var seen = agnosai_route_body(agnosai_route_agent_performance(s));
+    assert_eq(bayan_json_v_arr_len(seen), 3, "and the dashboard lists all three");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    sakshi_set_level(SK_FATAL);
+    agnosai_model_set_tier_override(AGNOSAI_TIER_FAST, str_from("stub-model"));
+    agnosai_model_set_tier_override(AGNOSAI_TIER_CAPABLE, str_from("stub-model"));
+    agnosai_model_set_tier_override(AGNOSAI_TIER_PREMIUM, str_from("stub-model"));
+    test_every_end();
+    test_snapshot_while();
+    test_nobody();
+    test_profile();
+    test_routes();
+    return assert_summary();
+}
+
+var f = main();
+if (f > 0) { f = 1; }
+sys_exit_group(f);

@@ -2,9 +2,27 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-20 (the 2.8.4 release gate).
+> Last refreshed: 2026-12-20 (the 2.8.5 release gate).
 
-## Now — 2.8.4
+## Now — 2.8.5
+
+| | |
+|---|---|
+| **version** | **2.8.5** (cut 2026-12-20, `version-bump.sh`'s UTC date): every result of a crew, and every started task of its snapshot, names the agent that had it, however the task ended |
+| **cyrius pin** | **6.7.18**, unchanged |
+| **tests** | **129 suites, 15,863 assertions, 0 failed**, `scripts/suites.py`. 2.8.4's read 15,556. New: `orch_task_agent`, which ends a task in each of seven ways in each of the four modes and holds the name on its result to the one `task_started` gave; `orch_resume` gained the same of a failed task through a crew's log. **15 mutants, all killed** (`tests/mutants/task_agent.toml`). Two of a first 16 got through: the resumed task had been answered before it was rejected, so it had a name anyway, and fails before any answer now; and a check of the reader's that bayan makes already, which is gone. No older test changed: the two shapes of metadata the Rust line's tests pin are those of the functions that build them, and the name goes on as a task ends |
+| **coverage** | **100%**: 121/121 files, 2,240/2,240 fns named by a test, from 2,238. The two are `agnosai_task_run_by` and `agnosai_task_with_run_by` |
+| **dist** | `dist/agnosai.cyr` 57,097 lines + `dist/agnosai-guard.cyr` 1,371, both v2.8.5, by `wc -l` (2.8.4's read 57,022 and 1,371). 130 modules |
+| **binary** | `build/agnosai` **3,536,424 B** (2.8.4: 3,536,408). aarch64 **8,377,304 B** (8,377,288), not compacted, built and not started. Against a stub gateway the native one named the agent of every task, answered, refused with a 401 or over its budget, in each mode, and again from the crew's log after a restart: 20 of 20 live probes |
+| **deps** | Unchanged from 2.8.4 |
+| **lock** | `cyrius.lock` unchanged: 120 files, 9 commit pins |
+| **gates** | `scripts/gate.py`: every step passed here in 9 minutes. `scripts/gate.py --container` (ubuntu:26.04, wasmtime 47.0.3, new user, all 9 pins from GitHub, `--network host`): every `ci.yml` step passed in 13, 129 suites, 15,705 assertions, coverage 100%, fuzz 4/4, 22 benchmark files. `check-symbols.sh`: 4,137 definitions across 131 files. `check-clean.sh`: fmt and lint 283 files, doc 132. The gate stops its container when it is stopped: `docker run` is a client, and the container went on without it |
+| **benchmarks** | Against 2.8.4 in turn, 10 rounds: **running a crew costs at most 1.6% more** (`crew_10_tasks_parallel_4` 430.6 → 437.5 µs, `rest_create_crew_2_tasks` 166.3 → 167.2, the median of 20 rows +0.5%), and **reading one back 12% more where its results named nobody before** (`rest_get_crew_2_tasks` 5.48 → 6.12 µs: two results with no gateway, each a member longer). `bench-history.csv` has 313 rows for 2.8.5, median −3.0% on 2.8.4's, which is a quieter machine and not the code |
+| **memory** | A crew still leaves 0 B on the global heap (`tests/orch_crew_arena.tcyr`). A task's record is 120 B, from 112 |
+| **consumer** | Not re-run. agnostic pins 2.3.7. It reads a result's `metadata.agent` when it is there, and will find it on failed tasks once it re-pins |
+| **build warnings**, **upstream filings** | Unchanged from 2.8.1 |
+
+### 2.8.4 — the release (2026-12-20)
 
 | | |
 |---|---|

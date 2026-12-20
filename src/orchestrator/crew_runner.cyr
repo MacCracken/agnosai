@@ -826,9 +826,10 @@ fn _agnosai_crew_emit_token_a(a, event_tx, task, crew_id: Str, text: Str): i64 {
 # (`crew_runner.rs:186-194` as of tag 2.1.4) and its success arm never wrote it
 # (`:820-841`), so the field was always empty there and here. Writing it
 # completes the design the oracle declared. Only a result the model answered
-# carries it, which since 2.2.5 includes one that never met its schema: those calls
-# were made and paid for. The placeholder and error results keep the metadata
-# shapes the oracle's tests pin, and neither has a cost to attribute.
+# is given it here, which since 2.2.5 includes one that never met its schema: those calls
+# were made and paid for. The placeholder and error results are built in the metadata
+# shapes the oracle's tests pin, and neither has a cost to attribute. A crew names the
+# agent on those too as their task ends (2.8.5, `_agnosai_crew_note_agent_a`).
 fn _agnosai_crew_answer_metadata(r, resp, start_ns, agent): i64 {
     return _agnosai_crew_answer_metadata_a(default_alloc(), r, resp, start_ns, agent);
 }
@@ -939,6 +940,8 @@ fn _agnosai_crew_invalid_result_a(a, task, content: Str, verr: Str, attempts, re
 # The keys of a result's metadata that say what it spent, read by its metrics, its budget and its span.
 var _AGN_CREW_K_TOKENS = str_from("tokens");
 var _AGN_CREW_K_COST = str_from("cost_micro_usd");
+# And the one that says who had its task.
+var _AGN_CREW_K_AGENT = str_from("agent");
 
 # The default retry policy every task shares: it is read and never written, and
 # minting one per task is 32 bytes for good on the global heap.
@@ -1635,8 +1638,10 @@ fn _agnosai_crew_carried(r, task): i64 {
     return agnosai_crew_replay_finished(rp, agnosai_task_id(task));
 }
 
-# Take a carried result as `task`'s: its status, with no event, as it finished before this run.
+# Take a carried result as `task`'s: its agent and its status, with no event, as it finished before this run. A
+# result from a log written before 2.8.5 may name none.
 fn _agnosai_crew_carry(r, task, result): i64 {
+    agnosai_task_with_run_by(task, _agnosai_crew_result_agent(result));
     return _agnosai_crew_move_task(r, task, agnosai_task_result_status(result), 0, 0);
 }
 
@@ -2003,6 +2008,39 @@ fn _agnosai_crew_audit(r, s, event: Str, level: Str, message: Str, metadata): i6
     return agnosai_audit_record_a(s, chain, event, level, message, 0, 0, metadata);
 }
 
+# ── who had a task (2.8.5) ─────────────────────────────────────────────────
+#
+# `task_started` names a task's agent to whoever watched. A crew's answer, its state and its snapshot are read by those
+# who did not, and who had a task matters most when it failed.
+
+# Say `task` is `agent`'s from here on, for a snapshot. ⚠ Before the move to RUNNING, which is what makes a snapshot
+# read it: under the bus lock, so no reader sees a started task with no agent.
+fn _agnosai_crew_hand_to(task, agent): i64 {
+    if (agent == 0) { return agnosai_task_with_run_by(task, 0); }
+    return agnosai_task_with_run_by(task, agnosai_agent_key(agent));
+}
+
+# Name `agent` on the `result` its task ended with, as its `agent`. Nothing for a task no agent had.
+#
+# **Called as a task ends, in the two places one can**: `_agnosai_crew_run_one_a`, and the wave as it hears of a job.
+# So a task that failed before any answer, was rejected, was cancelled or had no gateway names its agent as an answered
+# one does, whichever function built its result, and before its log keeps it. One the model answered has it already
+# (ADR 022).
+fn _agnosai_crew_note_agent_a(a, result, agent): i64 {
+    if (agent == 0) { return 0; }
+    if (map_get(agnosai_task_result_metadata(result), _AGN_CREW_K_AGENT) != 0) { return 0; }
+    agnosai_task_result_with_metadata_a(a, result, _AGN_CREW_K_AGENT,
+      bayan_json_v_str_new_a(a, agnosai_agent_key(agent)));
+    return 1;
+}
+
+# The key of the agent a result names, or 0: for one that names none, or whose `agent` is not a string.
+fn _agnosai_crew_result_agent(result): i64 {
+    var md = agnosai_task_result_metadata(result);
+    if (md == 0) { return 0; }
+    return bayan_json_v_str(map_get(md, _AGN_CREW_K_AGENT));
+}
+
 # The `task_started` payload: id, description, and the agent key or null.
 fn _agnosai_crew_started_data_a(a, task, agent): i64 {
     var d = bayan_json_v_obj_new_a(a);
@@ -2285,6 +2323,7 @@ fn _agnosai_crew_run_one_a(r, task, agent, by_id, loop, ev_started, ev_completed
     var task_tx = 0;
     if (wants_events == 1) { task_tx = load64(r + AGN_CR_EVENT_TX); }
     _agnosai_crew_move_task(r, task, AGNOSAI_STATUS_QUEUED, 0, 0);
+    _agnosai_crew_hand_to(task, agent);
     var started = 0;
     if (wants_events == 1) { started = _agnosai_crew_started_data_a(a, task, agent); }
     _agnosai_crew_move_task(r, task, AGNOSAI_STATUS_RUNNING, ev_started, started);
@@ -2293,6 +2332,7 @@ fn _agnosai_crew_run_one_a(r, task, agent, by_id, loop, ev_started, ev_completed
       task_tx, agnosai_crew_id(spec), load64(r + AGN_CR_TRACE), loop, load64(r + AGN_CR_BUDGET));
     result = _agnosai_crew_review_a(a, r, task, agent, result, task_tx);
     agnosai_task_with_handoff(task, 0);
+    _agnosai_crew_note_agent_a(a, result, agent);
     # A hierarchical crew's marks go on before the result is out (ADR 035, ADR 036): its log keeps
     # the result whole as `task_completed` goes, and a watcher may read it from then.
     var manager = load64(r + AGN_CR_MANAGER);
@@ -2526,6 +2566,7 @@ fn _agnosai_crew_run_wave(r, tasks, agents, results): i64 {
                 started = _agnosai_crew_started_data_a(a, load64(job + AGN_CJ_TASK),
                   load64(job + AGN_CJ_AGENT));
             }
+            _agnosai_crew_hand_to(load64(job + AGN_CJ_TASK), load64(job + AGN_CJ_AGENT));
             # ⚠ **RUNNING at dispatch, with its `task_started` (ADR 036).** Through 2.4.3 a wave's
             # task stayed QUEUED until it ended, which nothing read until a snapshot did.
             _agnosai_crew_move_task(r, load64(job + AGN_CJ_TASK), AGNOSAI_STATUS_RUNNING, ev_started,
@@ -2557,6 +2598,7 @@ fn _agnosai_crew_run_wave(r, tasks, agents, results): i64 {
             reported = reported + 1;
             var res = load64(jb + AGN_CJ_RESULT);
             if (res != 0) {
+                _agnosai_crew_note_agent_a(a, res, load64(jb + AGN_CJ_AGENT));
                 var completed = 0;
                 if (load64(jb + AGN_CJ_EVENT_TX) != 0) { completed = _agnosai_crew_completed_data_a(a, res); }
                 _agnosai_crew_move_task_x(r, load64(jb + AGN_CJ_TASK), agnosai_task_result_status(res),
@@ -2930,8 +2972,9 @@ fn agnosai_crew_runner_phase(r): i64 {
 # that fell behind its event ring takes every task as this says and goes on from the first event
 # after `seq`: no event at or before it is missing from what it read, and none after it is in it.
 #
-# `{"crew_id", "status", "seq", "tasks": [{"task_id", "status"}]}`: the spec's tasks in order, then a
-# hierarchical crew's manager task once it has one. The crew reads `awaiting_approval` while any of
+# `{"crew_id", "status", "seq", "tasks": [{"task_id", "status", "agent"}]}`: the spec's tasks in order, then a
+# hierarchical crew's manager task once it has one. `agent` is there once the task has started, as `task_started`
+# names it, and not for a task no agent has (2.8.5). The crew reads `awaiting_approval` while any of
 # its tasks does, as the registry's roll-up says. A runner with no sender has no `seq` to agree
 # with and reads 0. In `a`.
 fn agnosai_crew_runner_snapshot_a(a, r): i64 {
@@ -2945,6 +2988,7 @@ fn _agnosai_crew_runner_snapshot_ended_a(a, r, ended): i64 {
     var tasks = agnosai_crew_tasks(spec);
     var n = vec_len(tasks);
     var statuses = alloc_via(a, (n + 1) * 8);
+    var ran = alloc_via(a, (n + 1) * 8);
     var tx = load64(r + AGN_CR_EVENT_TX);
     var seq = 0;
     if (tx != 0) {
@@ -2952,9 +2996,15 @@ fn _agnosai_crew_runner_snapshot_ended_a(a, r, ended): i64 {
         seq = _agnosai_event_sender_seq_locked(tx);
     }
     var phase = load64(r + AGN_CR_PHASE);
-    for (var i = 0; i < n; i = i + 1) { store64(statuses + i * 8, agnosai_task_status(vec_get(tasks, i))); }
+    for (var i = 0; i < n; i = i + 1) {
+        store64(statuses + i * 8, agnosai_task_status(vec_get(tasks, i)));
+        store64(ran + i * 8, agnosai_task_run_by(vec_get(tasks, i)));
+    }
     var mt = load64(r + AGN_CR_MANAGER_TASK);
-    if (mt != 0) { store64(statuses + n * 8, agnosai_task_status(mt)); }
+    if (mt != 0) {
+        store64(statuses + n * 8, agnosai_task_status(mt));
+        store64(ran + n * 8, agnosai_task_run_by(mt));
+    }
     if (tx != 0) { _agnosai_event_sender_unlock(tx); }
 
     var list = bayan_json_v_arr_new_a(a);
@@ -2972,6 +3022,10 @@ fn _agnosai_crew_runner_snapshot_ended_a(a, r, ended): i64 {
           bayan_json_v_str_new_a(a, str_clone_a(a, agnosai_task_id(t))));
         bayan_json_v_obj_set_a(a, e, str_from_a(a, "status"),
           bayan_json_v_str_new_a(a, agnosai_task_status_to_wire_a(a, status)));
+        var who = load64(ran + j * 8);
+        if (who != 0 && status != AGNOSAI_STATUS_PENDING && status != AGNOSAI_STATUS_QUEUED) {
+            bayan_json_v_obj_set_a(a, e, str_from_a(a, "agent"), bayan_json_v_str_new_a(a, str_clone_a(a, who)));
+        }
         bayan_json_v_arr_push_a(a, list, e);
     }
     if (phase == AGNOSAI_CREW_RUNNING && waiting == 1) { phase = AGNOSAI_CREW_AWAITING_APPROVAL; }

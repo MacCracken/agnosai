@@ -6,7 +6,7 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.8.4 (2026-12-20).** 2.8.5 and 2.8.6 are next. The rest waits on another project, or on a
+**Status as of 2.8.5 (2026-12-20).** 2.8.6 is next. The rest waits on another project, or on a
 decision of the user's.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
@@ -50,7 +50,6 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 | Release | What it does |
 |---|---|
-| **2.8.5** | A crew's answer says which agent ran each task |
 | **2.8.6** | The library keeps the promises the server does |
 
 ### 2.3.x — the tool-calling harness (agnostic's M6 waits on this line)
@@ -169,35 +168,10 @@ and crews' logs are read as they were. A crew's keys are unique, which is what 2
 not, a `max_concurrency` out of range or on a crew that is not parallel, a dependency the mode does not keep, an empty description and an
 over-long `expected_output`. A 200 now means the crew that was asked for ran. A crew built in the library runs as it did.
 
-Of the two left, what only a library caller meets comes last.
+2.8.5 named the agent that had each task, on every result of a crew's answer and on every started task of its snapshot, however the task
+ended. agnostic already reads `metadata.agent` when it is there (`src/engine/outcome.cyr`), and will find it on failed tasks too.
 
-#### 2.8.5 — the answer says which agent ran each task
-
-**The gap.** Since 2.8.0 a caller can say what a task needs of an agent, and cannot see in the answer who got it. Found at
-2.8.0, and asked for by the user on 2026-12-19. Nothing blocks it.
-
-| Where | What it says of the agent today |
-|---|---|
-| `POST /api/v1/crews` | Nothing, for any task. A hierarchical crew's `assigned_by` is the manager that assigned it, not the worker that took it |
-| `GET /api/v1/crews/{id}` | `metadata.agent`, its key, only on a task the model answered. Not on one that failed before any answer, was cancelled, or ran with no gateway |
-| `GET /api/v1/crews/{id}/snapshot` | Nothing: each task is its id and its status |
-| The crew's events and its log | `task_started` names the agent of every task, in every mode, and is the only place that does |
-
-- **`agent` on each result of `POST /api/v1/crews`**, beside `assigned_by`: the `agent_key` of the agent that ran the task, and the
-  manager's on its own answer. Left out for a task no agent ran: one in a crew with no agents, as an A2A task's is.
-- **On every result, not only an answered one.** Who had a task matters most when it failed. Written in one place as a task
-  ends, for every mode, rather than in each of the functions that build a result.
-- **On each task of the snapshot** once the task has started, so a client that lost its stream can tell.
-- **What changes for a reader.** Every answer of a crew with agents gains a member, where `tool_calls` and `assigned_by` come only
-  when there is something to say. `GET`'s `metadata` gains `agent` on results that had none; agnostic already reads it when it is
-  there (`src/engine/outcome.cyr`). The profile's `agent_cost_usd` does not move: a result that cost anything names its agent
-  already. `tests/orch_crew_runner.tcyr` holds a placeholder's metadata to one key and an error's to two, the Rust line's
-  shapes, and changes on purpose.
-- **Tests.** Each way a task can end (answered, refused by the gateway, stopped by its tools, cancelled, rejected by a reviewer,
-  over its budget, no gateway) names its agent, in each mode. The agent named is the one `task_started` named. A resumed crew's
-  results keep theirs, and a result from a log written before 2.8.5 reads back without one. A crew still keeps 0 B on the
-  global heap.
-- **Text that says otherwise:** ADR 044's consequences, and the answers in `docs/guides/api-reference.md`.
+What only a library caller meets is left for last.
 
 #### 2.8.6 — the library keeps the promises the server does
 

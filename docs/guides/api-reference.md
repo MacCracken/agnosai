@@ -31,7 +31,7 @@ in the oracle), and left out `GET /api/v1/approvals`.
 | DELETE | `/api/v1/tools/{name}` | yes | Unregister a tool |
 | GET | `/api/v1/presets` | yes | List presets |
 | GET | `/api/v1/dashboard/crews` | yes | Crew history |
-| GET | `/api/v1/dashboard/agents` | yes | Per-agent performance |
+| GET | `/api/v1/dashboard/agents` | yes | The agents that had a task in any crew the registry holds (through 2.8.4, only those a model answered for) |
 | GET | `/api/v1/approvals` | yes | Pending human-in-the-loop decisions |
 | POST | `/api/v1/approvals` | yes | Submit a human-in-the-loop decision |
 | POST | `/api/v1/a2a/receive` | yes | Accept a delegated task |
@@ -375,16 +375,23 @@ empty name are a **422**. A string of more than 10,000 bytes, more than 64 tools
     {
       "task_id": "f0e1d2c3-b4a5-6789-0fed-cba987654321",
       "output": "Scan all dependencies for known CVEs",
-      "status": "completed"
+      "status": "completed",
+      "agent": "scanner"
     },
     {
       "task_id": "11223344-5566-7788-99aa-bbccddeeff00",
       "output": "Generate executive summary of findings",
-      "status": "completed"
+      "status": "completed",
+      "agent": "reporter"
     }
   ]
 }
 ```
+
+**`agent` is the `agent_key` of the agent that had the task** (2.8.5), however the task ended: answered, refused by the gateway,
+stopped by its tools, rejected by a reviewer, over its budget or cancelled. It is who `task_started` named. With it a caller that
+gave a task [hints](#post-apiv1crews) sees who they picked. A task that never started has no result, and one no agent had, as an
+A2A task's is, has no `agent`.
 
 **A refused request runs nothing, and its `error` says why** (2.8.2):
 
@@ -452,16 +459,17 @@ gains the same list as `tool_calls`, one entry per call in the order the model m
 
 **A hierarchical crew** (2.4.3, [ADR 035](../adr/035-a-manager-assigns-its-workers-and-writes-the-crews-answer.md))
 assigns each task to the best of its workers, every agent but its `manager`, and runs them in order, each handed the
-answers of the dependencies listed before it. Each worker's entry in `results` carries `assigned_by`, the manager's
-key, and `withheld_tools`, the tools its definition names that its manager does not hold, which it was not offered.
+answers of the dependencies listed before it. Each worker's entry in `results` carries its own key as `agent` and, as
+`assigned_by`, the manager's, and `withheld_tools`, the tools its definition names that its manager does not hold, which it was not offered.
 Then the manager writes the crew's answer from every worker's, offered no tool: **its entry is the last**, with
 `"role": "manager"`, so a crew of three tasks returns four results, and `crew_started`'s `task_count` says 4. A crew
 whose worker failed, or that was stopped, has no manager's answer and does not complete.
 
 An LLM-answered task's result `metadata` carries `model`, `tokens`, `task_duration_ms`, `provider`
 (the gateway's `usage.provider`, else the catalog's `owned_by` for the model, and omitted when neither
-says), `cost_micro_usd` (when the gateway reports a cost), and `agent` — the assigned agent's key — so
-the profile's `agent_cost_usd` is broken down per agent.
+says), and `cost_micro_usd` (when the gateway reports a cost). Every result's carries `agent`, the key of the
+agent that had the task (2.8.5; through 2.8.4 only one the model answered did). The profile's `agent_cost_usd` is
+broken down by it, and an agent whose tasks cost nothing is not in it.
 
 **Response (200 OK):**
 
@@ -541,15 +549,15 @@ before `seq` is missing from it, and none after is in it.
   "status": "running",
   "seq": 7,
   "tasks": [
-    {"task_id": "…", "status": "completed"},
-    {"task_id": "…", "status": "running"},
+    {"task_id": "…", "status": "completed", "agent": "scanner"},
+    {"task_id": "…", "status": "running", "agent": "reporter"},
     {"task_id": "…", "status": "pending"}
   ]
 }
 ```
 
 `status` is the crew's: `pending` before `crew_started`, `running`, `awaiting_approval` while a task waits on a
-reviewer, then its end with `crew_completed`. The tasks are the crew's in order, then a hierarchical crew's manager
+reviewer, then its end with `crew_completed`. A task has an `agent`, its agent's key, once it has started (2.8.5). The tasks are the crew's in order, then a hierarchical crew's manager
 task once it has one. A crew put back from its log after a restart has no events in this process and reads its state,
 at `seq` 0. 404 for a crew the registry does not hold, 422 for an id that is not a UUID.
 

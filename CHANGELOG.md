@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.5] — 2026-12-20
+
+A crew's answer says which agent had each task. Since 2.8.0 a request could say what a task needs of an agent, and nothing in the answer
+said who got it.
+
+### Added
+
+- **`agent` on each result of `POST /api/v1/crews`**: the `agent_key` of the agent that had the task, beside `assigned_by`, and the
+  manager's on its own answer. It is who `task_started` named. **It is there however the task ended**: answered, refused by the gateway,
+  stopped by its tools, rejected by a reviewer, over its budget, cancelled, or with no gateway. Who had a task matters most when it
+  failed. A task no agent had has none.
+- **`agent` on each task of `GET /api/v1/crews/{id}/snapshot`** once the task has started, so a client that lost its stream can tell.
+- `agnosai_task_run_by` and `agnosai_task_with_run_by`, which is where a run keeps it. It is not part of the task, and its JSON never
+  carries it.
+
+### Changed
+
+- **Every result's `metadata` has `agent`** in `GET /api/v1/crews/{id}`, in a crew's log and in the library, where only one the model
+  answered did. A crew resumed from its log keeps it. A result from a log written before this reads as it was.
+- `GET /api/v1/dashboard/agents` lists every agent that had a task, as it goes by that key. It listed those a model had answered for.
+- `scripts/gate.py --container` stops its container when it is stopped.
+
+### Performance
+
+- Running a crew costs at most 1.6% more, the best of 10 rounds in turn with 2.8.4: `crew_10_tasks_parallel_4` 430.6 → 437.5 µs,
+  `rest_create_crew_2_tasks` 166.3 → 167.2. Reading back a crew whose results named nobody costs 12% more, as each is a member longer:
+  `rest_get_crew_2_tasks` 5.48 → 6.12 µs.
+
 ## [2.8.4] — 2026-12-20
 
 A crew request is run as it reads, or refused. Until now a misspelt mode ran the crew in another one, and the answer was a 200

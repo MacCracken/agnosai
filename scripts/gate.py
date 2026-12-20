@@ -20,6 +20,7 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -138,12 +139,21 @@ def container(steps, cpus):
     for name, text in (("root.sh", _ROOT_SH), ("steps.py", _STEPS_PY), ("steps.json", json.dumps(steps))):
         with open(os.path.join(d, name), "w", encoding="utf-8") as f:
             f.write(text)
-    cmd = ["docker", "run", "--rm", f"--cpus={cpus}", "-v", f"{d}:/gate:ro"]
+    box = f"agnosai-gate-{os.getpid()}"
+    cmd = ["docker", "run", "--rm", "--name", box, f"--cpus={cpus}", "-v", f"{d}:/gate:ro"]
     if not os.path.isdir(f"/lib/modules/{os.uname().release}"):
         # The kernel was updated and not yet booted, so Docker cannot load `veth` for a network of the container's own.
         print("the running kernel's modules are gone, so the container shares this machine's network")
         cmd.append("--network=host")
     failed, seen, other = [], 0, []
+
+    def stopped(*_):
+        # `docker run` is only a client: the container goes on without it.
+        subprocess.run(["docker", "kill", box], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        sys.exit("stopped")
+
+    signal.signal(signal.SIGTERM, stopped)
+    signal.signal(signal.SIGINT, stopped)
     with subprocess.Popen(cmd + [IMAGE, "bash", "/gate/root.sh"], text=True, errors="replace",
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
         for line in p.stdout:
