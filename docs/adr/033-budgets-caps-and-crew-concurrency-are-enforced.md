@@ -44,6 +44,10 @@ Rust line's timeout wrapped only the run. A cancel ends the wait at once, as `ca
 ends `cancelled` with no events, as ADR 032's `pending` → `cancelled` says, and its channel closes.
 `agnosai_orchestrator_crews_queued` says how many wait.
 
+(Since 2.8.6 a submitted crew is behind those **submitted** before it. Its place is taken before `submit` returns, in the
+record its thread is handed, and the thread waits in it. Until then each thread took its own place, and of two crews submitted
+one after the other the second could be first. A crew whose thread cannot start leaves its place.)
+
 ### A parallel crew is a sliding window
 
 At most `max_concurrency` tasks run at once, and the next starts as soon as one ends. **A task awaiting a reviewer

@@ -1,0 +1,363 @@
+# =========================================================================
+# definitions_crew_manifest.tcyr — a `Crew` manifest holds what a crew can (2.8.6).
+#
+# No oracle: the Rust line's manifest had no budget, manager or hints, and its agents no model, GPU or personality.
+# `definitions_k8s_crd` has what it had.
+#
+#   * a manifest with none of it set has the bytes 2.8.5 wrote, the golden text here being 2.8.5's own;
+#   * each part goes out camelCase, only when it is set, and comes back as it was;
+#   * one that is not what it has to be refuses the manifest, and says where it is as the manifest spells it.
+#
+# Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
+# =========================================================================
+
+include "src/units.cyr"
+include "src/order.cyr"
+include "src/id.cyr"
+include "src/strcase.cyr"
+include "src/core/mod.cyr"
+include "src/definitions/mod.cyr"
+include "tests/test_helpers.cyr"
+
+fn _t_vec1(a): i64 {
+    var v = vec_new();
+    vec_push(v, a);
+    return v;
+}
+
+fn _t_agent(key): i64 {
+    return agnosai_agent_crd_spec_new(str_from(key), str_from("Agent A"), str_from("tester"), str_from("test things"));
+}
+
+fn test_old_bytes(): i64 {
+    test_group("a manifest with nothing new set has the bytes it had");
+    var ag = _t_agent("agent-a");
+    agnosai_agent_crd_spec_with_tools(ag, _t_vec1(str_from("echo")));
+    agnosai_agent_crd_spec_with_domain(ag, str_from("qa"));
+    var t = agnosai_task_crd_spec_new(str_from("do it"));
+    agnosai_task_crd_spec_with_expected_output(t, str_from("a report"));
+    agnosai_task_crd_spec_with_dependencies(t, _t_vec1(1));
+    var ts = _t_vec1(t);
+    vec_push(ts, agnosai_task_crd_spec_new(str_from("first")));
+    var s = agnosai_crew_crd_spec_new(str_from("Old Crew"));
+    agnosai_crew_crd_spec_with_agents(s, _t_vec1(ag));
+    agnosai_crew_crd_spec_with_tasks(s, ts);
+    agnosai_crew_crd_spec_with_process_mode(s, str_from("dag"));
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"apiVersion\":\"agnosai.io/v1\",\"kind\":\"Crew\",");
+    str_builder_add_cstr(sb, "\"metadata\":{\"name\":\"old-crew\",");
+    str_builder_add_cstr(sb, "\"namespace\":\"\",\"labels\":{},\"annotations\":{}},\"spec\":{\"name\":\"Old Crew\",");
+    str_builder_add_cstr(sb, "\"agents\":[{\"agentKey\":\"agent-a\",\"name\":\"Agent A\",\"role\":\"tester\",");
+    str_builder_add_cstr(sb, "\"goal\":\"test things\",\"tools\":[\"echo\"],\"complexity\":\"medium\",");
+    str_builder_add_cstr(sb, "\"domain\":\"qa\"}],");
+    str_builder_add_cstr(sb, "\"tasks\":[{\"description\":\"do it\",\"expectedOutput\":\"a report\",");
+    str_builder_add_cstr(sb, "\"priority\":\"normal\",\"risk\":\"low\",\"dependencies\":[1]},");
+    str_builder_add_cstr(sb, "{\"description\":\"first\",");
+    str_builder_add_cstr(sb, "\"expectedOutput\":null,\"priority\":\"normal\",\"risk\":\"low\",\"dependencies\":[]}],");
+    str_builder_add_cstr(sb, "\"processMode\":\"dag\",\"trustLevel\":\"basic\"}}");
+    var old = str_builder_build(sb);
+    var now = bayan_json_v_build(agnosai_crew_crd_to_value(agnosai_crew_crd_new(str_from("old-crew"), s)));
+    assert_eq(str_eq(now, old), 1, "to the byte");
+
+    # And one read, whose parts are null or false, goes out without them.
+    var read = agnosai_crew_crd_from_value(bayan_json_v_parse(old));
+    assert_eq(str_eq(bayan_json_v_build(agnosai_crew_crd_to_value(read)), old), 1, "read back, it is the same");
+    var rs = agnosai_crew_crd_spec(read);
+    assert_eq(agnosai_crew_crd_spec_max_tokens(rs), AGNOSAI_NO_LIMIT, "with no token limit");
+    assert_eq(agnosai_crew_crd_spec_max_cost_micro_usd(rs), AGNOSAI_NO_LIMIT, "no cost limit");
+    assert_eq(agnosai_crew_crd_spec_manager(rs), 0, "no manager");
+    assert_eq(agnosai_crew_crd_spec_max_concurrency(rs), 0, "and nothing said of how many at once");
+    var rt = vec_get(agnosai_crew_crd_spec_tasks(rs), 0);
+    assert_eq(agnosai_task_crd_spec_max_tokens(rt), AGNOSAI_NO_LIMIT, "its task has no token limit");
+    assert_eq(agnosai_task_crd_spec_max_cost_micro_usd(rt), AGNOSAI_NO_LIMIT, "nor a cost limit");
+    assert_eq(agnosai_task_crd_spec_hints(rt), 0, "and asks nothing of its agent");
+    var ra = vec_get(agnosai_crew_crd_spec_agents(rs), 0);
+    assert_eq(agnosai_agent_crd_spec_backstory(ra), 0, "which has no backstory");
+    assert_eq(agnosai_agent_crd_spec_llm_model(ra), 0, "no model");
+    assert_eq(agnosai_agent_crd_spec_gpu_required(ra), 0, "no need of a GPU");
+    assert_eq(agnosai_agent_crd_spec_gpu_preferred(ra), 0, "or wish for one");
+    assert_eq(agnosai_agent_crd_spec_gpu_memory_min_mb(ra), AGNOSAI_NO_LIMIT, "or for memory");
+    assert_eq(agnosai_agent_crd_spec_hardware(ra), 0, "no hardware");
+    assert_eq(agnosai_agent_crd_spec_personality(ra), 0, "and no personality");
+    return 0;
+}
+
+# The whole of what 2.8.6 added, as it goes out.
+fn _t_agent_tail(): i64 {
+    return "\"backstory\":\"Ten years of it.\",\"llmModel\":\"m-1\",\"gpuRequired\":true,\"gpuPreferred\":true,\"gpuMemoryMinMb\":8192,"; #skip-lint
+}
+
+fn _t_hardware(): i64 {
+    return "\"hardware\":{\"accelerators\":[\"cuda\",\"cpu\"],\"minMemoryMb\":4096,\"minDeviceCount\":2,\"minCpuCores\":8,\"requiredFamily\":\"gpu\"}"; #skip-lint
+}
+
+fn _t_task_tail(): i64 {
+    return "\"budget\":{\"maxTokens\":500,\"maxCostUsd\":0.25},\"requiredTools\":[\"echo\"],\"complexity\":\"high\",\"domain\":\"law\",\"gpuRequired\":false,\"personalityTrait\":\"risk_tolerance\",\"personalityGroup\":\"social\""; #skip-lint
+}
+
+fn _t_crew_tail(): i64 {
+    return "\"trustLevel\":\"basic\",\"manager\":\"agent-a\",\"maxConcurrency\":3,\"budget\":{\"maxTokens\":9000}}";
+}
+
+fn _t_full(): i64 {
+    var ag = _t_agent("agent-a");
+    agnosai_agent_crd_spec_with_backstory(ag, str_from("Ten years of it."));
+    agnosai_agent_crd_spec_with_llm_model(ag, str_from("m-1"));
+    agnosai_agent_crd_spec_with_gpu(ag, 1, 1, 8192);
+    var accels = vec_new();
+    vec_push(accels, AGNOSAI_ACCEL_CUDA);
+    vec_push(accels, AGNOSAI_ACCEL_CPU);
+    var hw = agnosai_hw_requirement_for_accelerators(accels);
+    agnosai_hw_requirement_with_min_memory(hw, 4096);
+    agnosai_hw_requirement_with_min_devices(hw, 2);
+    agnosai_hw_requirement_with_min_cpu_cores(hw, 8);
+    agnosai_hw_requirement_with_family(hw, AGNOSAI_FAMILY_GPU);
+    agnosai_agent_crd_spec_with_hardware(ag, hw);
+    var p: BhvPersonalityProfile;
+    agnosai_personality_read(bayan_json_v_parse(str_from(
+          "{\"name\":\"careful\",\"traits\":{\"RiskTolerance\":\"Lowest\"}}")), &p);
+    agnosai_agent_crd_spec_with_personality(ag, agnosai_personality_copy_a(default_alloc(), &p));
+
+    var t = agnosai_task_crd_spec_new(str_from("weigh it"));
+    agnosai_task_crd_spec_with_budget(t, 500, 250000);
+    # In another order than they go out in.
+    agnosai_task_crd_spec_with_hint(t, str_from("personality_group"), bayan_json_v_str_new(str_from("social")));
+    agnosai_task_crd_spec_with_hint(t, str_from("personality_trait"),
+      bayan_json_v_str_new(str_from("risk_tolerance")));
+    agnosai_task_crd_spec_with_hint(t, str_from("gpu_required"), bayan_json_v_bool_new(0));
+    agnosai_task_crd_spec_with_hint(t, str_from("domain"), bayan_json_v_str_new(str_from("law")));
+    agnosai_task_crd_spec_with_hint(t, str_from("complexity"), bayan_json_v_str_new(str_from("high")));
+    agnosai_task_crd_spec_with_hint(t, str_from("required_tools"), bayan_json_v_parse(str_from("[\"echo\"]")));
+
+    var s = agnosai_crew_crd_spec_new(str_from("Full Crew"));
+    agnosai_crew_crd_spec_with_agents(s, _t_vec1(ag));
+    agnosai_crew_crd_spec_with_tasks(s, _t_vec1(t));
+    agnosai_crew_crd_spec_with_process_mode(s, str_from("hierarchical"));
+    agnosai_crew_crd_spec_with_manager(s, str_from("agent-a"));
+    agnosai_crew_crd_spec_with_max_concurrency(s, 3);
+    agnosai_crew_crd_spec_with_budget(s, 9000, AGNOSAI_NO_LIMIT);
+    return agnosai_crew_crd_new(str_from("full-crew"), s);
+}
+
+fn test_round_trip(): i64 {
+    test_group("everything a crew can be told goes out, camelCase, and comes back");
+    var json = bayan_json_v_build(agnosai_crew_crd_to_value(_t_full()));
+    assert_eq(str_contains_cstr(json, _t_agent_tail()), 1, "an agent's backstory, model and GPU");
+    assert_eq(str_contains_cstr(json, _t_hardware()), 1, "its hardware");
+    assert_eq(str_contains_cstr(json, "\"personality\":{\"name\":\"careful\",\"description\":null,\"traits\":{"), 1,
+      "its personality");
+    assert_eq(str_contains_cstr(json, "\"RiskTolerance\":\"Lowest\""), 1, "whose traits are bhava's names");
+    assert_eq(str_contains_cstr(json, _t_task_tail()), 1, "a task's budget, and what it asks of its agent");
+    assert_eq(str_contains_cstr(json, _t_crew_tail()), 1, "the crew's manager, how many at once, and its budget");
+    assert_eq(str_contains_cstr(json, "max_"), 0, "and no member is spelled as the rest of the port spells it");
+    assert_eq(str_contains_cstr(json, "min_"), 0, "not one");
+
+    var read = agnosai_crew_crd_from_value(bayan_json_v_parse(json));
+    if (read == 0) { return assert(0, "it reads back"); }
+    assert_eq(str_eq(bayan_json_v_build(agnosai_crew_crd_to_value(read)), json), 1,
+      "read and written again, it is the same");
+    var s = agnosai_crew_crd_spec(read);
+    assert_eq(agnosai_crew_crd_spec_max_tokens(s), 9000, "the crew's tokens");
+    assert_eq(agnosai_crew_crd_spec_max_cost_micro_usd(s), AGNOSAI_NO_LIMIT, "its cost, which was not set");
+    assert(str_eq_cstr(agnosai_crew_crd_spec_manager(s), "agent-a") == 1, "its manager");
+    assert_eq(agnosai_crew_crd_spec_max_concurrency(s), 3, "and how many at once");
+    var t = vec_get(agnosai_crew_crd_spec_tasks(s), 0);
+    assert_eq(agnosai_task_crd_spec_max_tokens(t), 500, "the task's tokens");
+    assert_eq(agnosai_task_crd_spec_max_cost_micro_usd(t), 250000, "its cost, in micro-USD");
+    var a = vec_get(agnosai_crew_crd_spec_agents(s), 0);
+    assert(str_eq_cstr(agnosai_agent_crd_spec_backstory(a), "Ten years of it.") == 1, "the agent's backstory");
+    assert(str_eq_cstr(agnosai_agent_crd_spec_llm_model(a), "m-1") == 1, "its model");
+    assert_eq(agnosai_agent_crd_spec_gpu_required(a), 1, "the GPU it needs");
+    assert_eq(agnosai_agent_crd_spec_gpu_preferred(a), 1, "and would like");
+    assert_eq(agnosai_agent_crd_spec_gpu_memory_min_mb(a), 8192, "with its memory");
+    var hw = agnosai_agent_crd_spec_hardware(a);
+    assert_eq(agnosai_hw_requirement_min_memory_mb(hw), 4096, "the hardware's memory");
+    assert_eq(agnosai_hw_requirement_required_family(hw), AGNOSAI_FAMILY_GPU, "and its family");
+    var p: *BhvPersonalityProfile = agnosai_agent_crd_spec_personality(a);
+    assert_eq(bhv_personality_profile_get_trait(p, BHV_TRAIT_KIND_RISK_TOLERANCE), BHV_TRAIT_LEVEL_LOWEST,
+      "and the trait its personality has");
+
+    # What a task asks, given to a task as it is, is what the scorer reads.
+    var task = agnosai_task_with_hints(agnosai_task_new(str_from("t")), agnosai_task_crd_spec_hints(t));
+    var asked = map_get(agnosai_task_hints(task), str_from("required_tools"));
+    assert_eq(bayan_json_v_arr_len(asked), 1, "under the name a task has for it");
+    assert_eq(map_size(agnosai_task_crd_spec_hints(t)), 6, "all six");
+    return 0;
+}
+
+# A manifest of `crew`, the members of its spec after the name.
+fn _t_manifest(crew): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"apiVersion\":\"agnosai.io/v1\",\"kind\":\"Crew\",\"metadata\":{},");
+    str_builder_add_cstr(sb, "\"spec\":{\"name\":\"c\",");
+    str_builder_add_cstr(sb, crew);
+    str_builder_add_cstr(sb, "}}");
+    return bayan_json_v_parse(str_builder_build(sb));
+}
+
+# One whose agent, or whose second task, has `members` besides what it has to have.
+fn _t_with_agent(members): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "\"agents\":[{\"agentKey\":\"k\",\"name\":\"n\",\"role\":\"r\",\"goal\":\"g\",");
+    str_builder_add_cstr(sb, members);
+    str_builder_add_cstr(sb, "}]");
+    return _t_manifest(str_cstr(str_builder_build(sb)));
+}
+
+fn _t_with_task(members): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "\"tasks\":[{\"description\":\"a\"},{\"description\":\"b\",");
+    str_builder_add_cstr(sb, members);
+    str_builder_add_cstr(sb, "}]");
+    return _t_manifest(str_cstr(str_builder_build(sb)));
+}
+
+# Whether the manifest `v` is refused, saying `said`, and refused by the reader that does not say too.
+fn _t_says(v, said): i64 {
+    if (agnosai_crew_crd_from_value(v) != 0) { return 0; }
+    var why[AGNOSAI_REFUSAL_BYTES];
+    agnosai_refusal_start(&why, default_alloc());
+    if (agnosai_crew_crd_from_value_why(v, &why) != 0) { return 0; }
+    var text = agnosai_refusal_text(&why, "nothing");
+    if (str_eq_cstr(text, said) == 1) { return 1; }
+    println_str(text);
+    return 0;
+}
+
+fn test_refused_crew(): i64 {
+    test_group("a crew's members that are not what they have to be");
+    assert_eq(_t_says(_t_manifest("\"manager\":7"), "spec.manager is not a string"), 1, "a manager that is no name");
+    assert_eq(_t_says(_t_manifest("\"manager\":\"\""), "spec.manager is empty"), 1, "or an empty one");
+    var mc = "spec.maxConcurrency is not a whole number of 1 or more";
+    assert_eq(_t_says(_t_manifest("\"maxConcurrency\":0"), mc), 1, "none at once");
+    assert_eq(_t_says(_t_manifest("\"maxConcurrency\":1.5"), mc), 1, "or one and a half");
+    assert_eq(_t_says(_t_manifest("\"budget\":5"), "spec.budget is not an object"), 1, "a budget that is a number");
+    assert_eq(_t_says(_t_manifest("\"budget\":{\"maxTokens\":-1}"),
+        "spec.budget.maxTokens is not a whole number of 0 or more"), 1, "tokens below none");
+    assert_eq(_t_says(_t_manifest("\"budget\":{\"maxCostUsd\":\"1\"}"),
+        "spec.budget.maxCostUsd is not a number of 0 or more"), 1, "a cost in words");
+    return 0;
+}
+
+fn test_refused_task(): i64 {
+    test_group("a task's");
+    assert_eq(_t_says(_t_with_task("\"budget\":{\"maxTokens\":\"9\"}"),
+        "spec.tasks[1].budget.maxTokens is not a whole number of 0 or more"), 1, "its budget, and which task");
+    assert_eq(_t_says(_t_with_task("\"requiredTools\":[\"a\",7]"),
+        "spec.tasks[1].requiredTools[1] is not a string of 1 to 256 bytes"), 1, "a tool");
+    assert_eq(_t_says(_t_with_task("\"complexity\":\"hihg\""),
+        "spec.tasks[1].complexity is not low, medium or high"), 1,
+      "a level");
+    assert_eq(_t_says(_t_with_task("\"domain\":\"\""), "spec.tasks[1].domain is not a string of 1 to 10000 bytes"), 1,
+      "a domain");
+    assert_eq(_t_says(_t_with_task("\"gpuRequired\":1"), "spec.tasks[1].gpuRequired is not true or false"), 1, "a GPU");
+    assert_eq(_t_says(_t_with_task("\"personalityTrait\":\"riskTolerance\""),
+        "spec.tasks[1].personalityTrait is not a trait"), 1, "a trait, spelled as a member is");
+    assert_eq(_t_says(_t_with_task("\"personalityGroup\":\"x_y\""),
+        "spec.tasks[1].personalityGroup is not social, cognitive, behavioral or professional"), 1, "and a group");
+    return 0;
+}
+
+fn test_refused_agent(): i64 {
+    test_group("an agent's");
+    assert_eq(_t_says(_t_with_agent("\"backstory\":[]"), "spec.agents[0].backstory is not a string"), 1, "a backstory");
+    assert_eq(_t_says(_t_with_agent("\"llmModel\":\"\""), "spec.agents[0].llmModel is empty"), 1, "a model of no name");
+    assert_eq(_t_says(_t_with_agent("\"llmModel\":4"), "spec.agents[0].llmModel is not a string"), 1, "or a number");
+    assert_eq(_t_says(_t_with_agent("\"gpuRequired\":\"yes\""), "spec.agents[0].gpuRequired is not true or false"), 1,
+      "a GPU in words");
+    assert_eq(_t_says(_t_with_agent("\"gpuPreferred\":0"), "spec.agents[0].gpuPreferred is not true or false"), 1,
+      "or in numbers");
+    assert_eq(_t_says(_t_with_agent("\"gpuMemoryMinMb\":-1"),
+        "spec.agents[0].gpuMemoryMinMb is not a whole number of 0 or more"), 1, "less memory than none");
+    assert_eq(_t_says(_t_with_agent("\"hardware\":\"gpu\""), "spec.agents[0].hardware is not an object"), 1,
+      "hardware that is a word");
+    assert_eq(_t_says(_t_with_agent("\"hardware\":{\"accelerators\":[\"cudda\"]}"),
+        "spec.agents[0].hardware.accelerators[0] is not cpu, cuda, rocm, metal, vulkan or tpu"), 1,
+      "an accelerator there is not, which is read as a CPU");
+    assert_eq(_t_says(_t_with_agent("\"hardware\":{\"minCpuCores\":-2}"),
+        "spec.agents[0].hardware.minCpuCores is not a whole number of 0 or more"), 1, "a count below none");
+    assert_eq(_t_says(_t_with_agent("\"hardware\":{\"requiredFamily\":\"aiAsic\"}"),
+        "spec.agents[0].hardware.requiredFamily is not cpu, gpu, npu, tpu or ai_asic"), 1,
+      "a family, whose own names stay as they are");
+    assert_eq(_t_says(_t_with_agent("\"personality\":{\"name\":\"n\",\"traits\":{\"riskTolerance\":\"High\"}}"),
+        "spec.agents[0].personality has no trait \"riskTolerance\""), 1, "and a trait there is not");
+    return 0;
+}
+
+fn test_refused_rest(): i64 {
+    test_group("what was refused before says why too");
+    assert_eq(_t_says(bayan_json_v_parse(str_from("{\"apiVersion\":\"v\",\"metadata\":{},\"spec\":{\"name\":\"c\"}}")),
+        "kind is missing"), 1, "no kind");
+    assert_eq(_t_says(bayan_json_v_parse(str_from("{\"kind\":\"Crew\"}")), "apiVersion is missing"), 1, "no version");
+    assert_eq(_t_says(bayan_json_v_parse(str_from(
+            "{\"apiVersion\":\"v\",\"kind\":\"Crew\",\"spec\":{\"name\":\"c\"}}")),
+        "metadata is missing"), 1, "no metadata");
+    assert_eq(_t_says(bayan_json_v_parse(str_from("{\"apiVersion\":\"v\",\"kind\":\"Crew\",\"metadata\":{}}")),
+        "spec is missing"), 1, "no spec");
+    assert_eq(_t_says(bayan_json_v_parse(str_from(
+            "{\"apiVersion\":\"v\",\"kind\":\"Crew\",\"metadata\":{},\"spec\":{}}")), "spec.name is missing"), 1,
+      "a spec with no name");
+    assert_eq(_t_says(_t_manifest("\"agents\":[{\"name\":\"n\",\"role\":\"r\",\"goal\":\"g\"}]"),
+        "spec.agents[0].agentKey is missing"), 1, "an agent with no key");
+    assert_eq(_t_says(_t_manifest("\"tasks\":[{\"description\":3}]"), "spec.tasks[0].description is not a string"), 1,
+      "a task that is a number");
+    return 0;
+}
+
+fn test_not_set(): i64 {
+    test_group("a null is not set, and neither is another spelling");
+    var v = _t_manifest("\"manager\":null,\"maxConcurrency\":null,\"budget\":null");
+    var s = agnosai_crew_crd_spec(agnosai_crew_crd_from_value(v));
+    assert_eq(agnosai_crew_crd_spec_manager(s), 0, "no manager");
+    assert_eq(agnosai_crew_crd_spec_max_concurrency(s), 0, "nothing said of how many at once");
+    assert_eq(agnosai_crew_crd_spec_max_tokens(s), AGNOSAI_NO_LIMIT, "and no limit");
+
+    s = agnosai_crew_crd_spec(agnosai_crew_crd_from_value(_t_with_task(
+          "\"complexity\":null,\"required_tools\":7,\"budget\":{\"max_tokens\":-5,\"maxCostUsd\":null}")));
+    var t = vec_get(agnosai_crew_crd_spec_tasks(s), 1);
+    assert_eq(agnosai_task_crd_spec_hints(t), 0, "a task asking nothing, not even by a request's name for it");
+    assert_eq(agnosai_task_crd_spec_max_tokens(t), AGNOSAI_NO_LIMIT, "with no limit");
+
+    s = agnosai_crew_crd_spec(agnosai_crew_crd_from_value(_t_with_agent(
+          "\"backstory\":null,\"llmModel\":null,\"gpuRequired\":null,\"gpuMemoryMinMb\":null,\"hardware\":null,\"personality\":null"))); #skip-lint
+    var a = vec_get(agnosai_crew_crd_spec_agents(s), 0);
+    assert_eq(agnosai_agent_crd_spec_llm_model(a), 0, "an agent with no model");
+    assert_eq(agnosai_agent_crd_spec_gpu_memory_min_mb(a), AGNOSAI_NO_LIMIT, "no memory asked for");
+    assert_eq(agnosai_agent_crd_spec_hardware(a), 0, "no hardware");
+    assert_eq(agnosai_agent_crd_spec_personality(a), 0, "and no personality");
+
+    s = agnosai_crew_crd_spec(agnosai_crew_crd_from_value(_t_with_agent("\"hardware\":{},\"gpuPreferred\":false")));
+    a = vec_get(agnosai_crew_crd_spec_agents(s), 0);
+    var hw = agnosai_agent_crd_spec_hardware(a);
+    assert(hw != 0 && agnosai_hw_requirement_required_family(hw) == AGNOSAI_NO_LIMIT,
+      "hardware that asks for nothing is still there");
+    assert_eq(agnosai_agent_crd_spec_gpu_preferred(a), 0, "and a false is false");
+
+    # Needing a GPU and wishing for one are two things.
+    s = agnosai_crew_crd_spec(agnosai_crew_crd_from_value(_t_with_agent("\"gpuRequired\":true")));
+    a = vec_get(agnosai_crew_crd_spec_agents(s), 0);
+    assert_eq(agnosai_agent_crd_spec_gpu_required(a), 1, "one that needs a GPU");
+    assert_eq(agnosai_agent_crd_spec_gpu_preferred(a), 0, "has not said it would like one");
+    assert_eq(str_contains_cstr(bayan_json_v_build(agnosai_agent_crd_spec_to_value(a)), "gpuPreferred"), 0,
+      "and does not once it is written");
+    s = agnosai_crew_crd_spec(agnosai_crew_crd_from_value(_t_with_agent("\"gpuPreferred\":true")));
+    a = vec_get(agnosai_crew_crd_spec_agents(s), 0);
+    assert_eq(agnosai_agent_crd_spec_gpu_required(a), 0, "one that would like a GPU can do without");
+    assert_eq(agnosai_agent_crd_spec_gpu_preferred(a), 1, "and says so");
+    return 0;
+}
+
+fn main(): i64 {
+    test_old_bytes();
+    test_round_trip();
+    test_refused_crew();
+    test_refused_task();
+    test_refused_agent();
+    test_refused_rest();
+    test_not_set();
+    return assert_summary();
+}
+
+var f = main();
+if (f > 0) { f = 1; }
+sys_exit_group(f);

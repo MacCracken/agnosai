@@ -25,6 +25,20 @@
 #
 # Everything else is already one word and unchanged.
 #
+# ## What 2.8.6 added is left out when it is not set
+#
+# A crew's `budget`, `manager` and `maxConcurrency`; a task's `budget` and what it asks of its agent (`requiredTools`,
+# `complexity`, `domain`, `gpuRequired`, `personalityTrait`, `personalityGroup`); an agent's `backstory`, `llmModel`,
+# `gpuRequired`, `gpuPreferred`, `gpuMemoryMinMb`, `hardware` and `personality`. Each is written only when it is
+# set, so a manifest without them has the bytes it had, and each comes after the members that were there.
+#
+# **They are camelCase to the bottom**: `budget.maxTokens`, `hardware.minMemoryMb`. A `personality` is bhava's
+# profile, as an agent's definition has it, so its traits are bhava's names for them (`RiskTolerance`). The hint's
+# word for that one is `risk_tolerance`, here as in a request.
+#
+# **One that is not what it has to be refuses the manifest**, as a required one that is missing does, and
+# `agnosai_crew_crd_from_value_why` says which. Every other reader of them would take it for nothing set.
+#
 # ## Five defaults, applied on DESERIALIZE only
 #
 # `process_mode` "sequential", `trust_level` "basic", `complexity` "medium",
@@ -39,6 +53,13 @@
 # manifest that round-trips through serde but differs on the wire — and k8s
 # compares manifests.
 # =========================================================================
+
+# The limits, the hardware and the personality a manifest holds, and the hints of a task.
+include "src/core/resource.cyr"
+include "src/personality.cyr"
+include "src/task_hint.cyr"
+# Why a manifest is not one.
+include "src/refusal.cyr"
 
 # The CRD API group and version. `agnosai.io/v1` is what `apiVersion` carries.
 fn agnosai_crd_api_group(): i64 {
@@ -73,17 +94,23 @@ enum AgnosaiCrewCrdOff {
     AGN_CCRD_SIZE = 32;
 }
 
-# CrewCrdSpec heap layout — 40 bytes.
+# CrewCrdSpec heap layout — 72 bytes.
 enum AgnosaiCrewCrdSpecOff {
     AGN_CSPC_NAME = 0;
     AGN_CSPC_AGENTS = 8;
     AGN_CSPC_TASKS = 16;
     AGN_CSPC_PROCESS_MODE = 24;
     AGN_CSPC_TRUST_LEVEL = 32;
-    AGN_CSPC_SIZE = 40;
+    # Each `AGNOSAI_NO_LIMIT` for none, as a crew's are.
+    AGN_CSPC_MAX_TOKENS = 40;
+    AGN_CSPC_MAX_COST = 48;
+    # 0 for none, as is the next.
+    AGN_CSPC_MANAGER = 56;
+    AGN_CSPC_MAX_CONCURRENCY = 64;
+    AGN_CSPC_SIZE = 72;
 }
 
-# AgentCrdSpec heap layout — 56 bytes.
+# AgentCrdSpec heap layout — 112 bytes.
 enum AgnosaiAgentCrdSpecOff {
     AGN_ACRD_AGENT_KEY = 0;
     AGN_ACRD_NAME = 8;
@@ -93,10 +120,18 @@ enum AgnosaiAgentCrdSpecOff {
     AGN_ACRD_COMPLEXITY = 40;
     # 0 for the oracle's `None`.
     AGN_ACRD_DOMAIN = 48;
-    AGN_ACRD_SIZE = 56;
+    # 0 for none, but for the memory, which is `AGNOSAI_NO_LIMIT`.
+    AGN_ACRD_BACKSTORY = 56;
+    AGN_ACRD_LLM_MODEL = 64;
+    AGN_ACRD_GPU_REQUIRED = 72;
+    AGN_ACRD_GPU_PREFERRED = 80;
+    AGN_ACRD_GPU_MEMORY_MIN_MB = 88;
+    AGN_ACRD_HARDWARE = 96;
+    AGN_ACRD_PERSONALITY = 104;
+    AGN_ACRD_SIZE = 112;
 }
 
-# TaskCrdSpec heap layout — 40 bytes.
+# TaskCrdSpec heap layout — 64 bytes.
 enum AgnosaiTaskCrdSpecOff {
     AGN_TCRD_DESCRIPTION = 0;
     # 0 for the oracle's `None`.
@@ -104,7 +139,12 @@ enum AgnosaiTaskCrdSpecOff {
     AGN_TCRD_PRIORITY = 16;
     AGN_TCRD_RISK = 24;
     AGN_TCRD_DEPENDENCIES = 32;
-    AGN_TCRD_SIZE = 40;
+    # Each `AGNOSAI_NO_LIMIT` for none, as a task's are.
+    AGN_TCRD_MAX_TOKENS = 40;
+    AGN_TCRD_MAX_COST = 48;
+    # What it asks of its agent, as `agnosai_task_hints` has them, or 0 for nothing.
+    AGN_TCRD_HINTS = 56;
+    AGN_TCRD_SIZE = 64;
 }
 
 # --- the five serde defaults ---------------------------------------------
@@ -193,7 +233,82 @@ fn agnosai_agent_crd_spec_new(agent_key: Str, name: Str, role: Str, goal: Str): 
     store64(a + AGN_ACRD_TOOLS, vec_new());
     store64(a + AGN_ACRD_COMPLEXITY, agnosai_crd_default_complexity());
     store64(a + AGN_ACRD_DOMAIN, 0);
+    store64(a + AGN_ACRD_BACKSTORY, 0);
+    store64(a + AGN_ACRD_LLM_MODEL, 0);
+    store64(a + AGN_ACRD_GPU_REQUIRED, 0);
+    store64(a + AGN_ACRD_GPU_PREFERRED, 0);
+    store64(a + AGN_ACRD_GPU_MEMORY_MIN_MB, AGNOSAI_NO_LIMIT);
+    store64(a + AGN_ACRD_HARDWARE, 0);
+    store64(a + AGN_ACRD_PERSONALITY, 0);
     return a;
+}
+
+# Set the backstory its prompts open with.
+fn agnosai_agent_crd_spec_with_backstory(a, backstory: Str): i64 {
+    store64(a + AGN_ACRD_BACKSTORY, backstory);
+    return a;
+}
+
+# Set the model it asks for.
+fn agnosai_agent_crd_spec_with_llm_model(a, model: Str): i64 {
+    store64(a + AGN_ACRD_LLM_MODEL, model);
+    return a;
+}
+
+# Set what it needs of a GPU, as `agnosai_agent_with_gpu` does: whether it must have one, whether it would rather, and
+# the least memory in MB, or `AGNOSAI_NO_LIMIT`.
+fn agnosai_agent_crd_spec_with_gpu(a, required, preferred, memory_min_mb): i64 {
+    store64(a + AGN_ACRD_GPU_REQUIRED, required);
+    store64(a + AGN_ACRD_GPU_PREFERRED, preferred);
+    store64(a + AGN_ACRD_GPU_MEMORY_MIN_MB, memory_min_mb);
+    return a;
+}
+
+# Set the hardware it has to run on, an `agnosai_hw_requirement_*`, or 0 for any.
+fn agnosai_agent_crd_spec_with_hardware(a, hw): i64 {
+    store64(a + AGN_ACRD_HARDWARE, hw);
+    return a;
+}
+
+# Set its personality, a bhava profile, or 0 for none. ⚠ Not copied: it has to live as long as the spec.
+fn agnosai_agent_crd_spec_with_personality(a, profile): i64 {
+    store64(a + AGN_ACRD_PERSONALITY, profile);
+    return a;
+}
+
+# Its backstory, or 0 for none.
+fn agnosai_agent_crd_spec_backstory(a): i64 {
+    return load64(a + AGN_ACRD_BACKSTORY);
+}
+
+# The model it asks for, or 0 for none.
+fn agnosai_agent_crd_spec_llm_model(a): i64 {
+    return load64(a + AGN_ACRD_LLM_MODEL);
+}
+
+# Whether it must have a GPU.
+fn agnosai_agent_crd_spec_gpu_required(a): i64 {
+    return load64(a + AGN_ACRD_GPU_REQUIRED);
+}
+
+# Whether it would rather have one.
+fn agnosai_agent_crd_spec_gpu_preferred(a): i64 {
+    return load64(a + AGN_ACRD_GPU_PREFERRED);
+}
+
+# The least GPU memory it needs in MB, or `AGNOSAI_NO_LIMIT`.
+fn agnosai_agent_crd_spec_gpu_memory_min_mb(a): i64 {
+    return load64(a + AGN_ACRD_GPU_MEMORY_MIN_MB);
+}
+
+# The hardware it has to run on, or 0 for any.
+fn agnosai_agent_crd_spec_hardware(a): i64 {
+    return load64(a + AGN_ACRD_HARDWARE);
+}
+
+# Its personality, a bhava profile, or 0 for none.
+fn agnosai_agent_crd_spec_personality(a): i64 {
+    return load64(a + AGN_ACRD_PERSONALITY);
 }
 
 # Set the tools.
@@ -259,7 +374,45 @@ fn agnosai_task_crd_spec_new(description: Str): i64 {
     store64(t + AGN_TCRD_PRIORITY, agnosai_crd_default_priority());
     store64(t + AGN_TCRD_RISK, agnosai_crd_default_risk());
     store64(t + AGN_TCRD_DEPENDENCIES, vec_new());
+    store64(t + AGN_TCRD_MAX_TOKENS, AGNOSAI_NO_LIMIT);
+    store64(t + AGN_TCRD_MAX_COST, AGNOSAI_NO_LIMIT);
+    store64(t + AGN_TCRD_HINTS, 0);
     return t;
+}
+
+# Set what the task may spend, each `AGNOSAI_NO_LIMIT` for no limit.
+fn agnosai_task_crd_spec_with_budget(t, max_tokens, max_cost_micro_usd): i64 {
+    store64(t + AGN_TCRD_MAX_TOKENS, max_tokens);
+    store64(t + AGN_TCRD_MAX_COST, max_cost_micro_usd);
+    return t;
+}
+
+# Say what the task asks of its agent, as `agnosai_task_with_hint` does: `required_tools` and the rest by those
+# names, and `value` a bayan JSON value, kept as it is. One `agnosai_task_hint_check` does not take makes a manifest
+# nothing reads.
+fn agnosai_task_crd_spec_with_hint(t, key: Str, value): i64 {
+    var hints = load64(t + AGN_TCRD_HINTS);
+    if (hints == 0) {
+        hints = map_new_str();
+        store64(t + AGN_TCRD_HINTS, hints);
+    }
+    map_set(hints, key, value);
+    return t;
+}
+
+# The most tokens the task may spend, or `AGNOSAI_NO_LIMIT`.
+fn agnosai_task_crd_spec_max_tokens(t): i64 {
+    return load64(t + AGN_TCRD_MAX_TOKENS);
+}
+
+# The most it may cost in micro-USD, or `AGNOSAI_NO_LIMIT`.
+fn agnosai_task_crd_spec_max_cost_micro_usd(t): i64 {
+    return load64(t + AGN_TCRD_MAX_COST);
+}
+
+# What it asks of its agent, a map `agnosai_task_with_hints` takes as it is, or 0 for nothing.
+fn agnosai_task_crd_spec_hints(t): i64 {
+    return load64(t + AGN_TCRD_HINTS);
 }
 
 # Set the expected output.
@@ -321,7 +474,50 @@ fn agnosai_crew_crd_spec_new(name: Str): i64 {
     store64(s + AGN_CSPC_TASKS, vec_new());
     store64(s + AGN_CSPC_PROCESS_MODE, agnosai_crd_default_process_mode());
     store64(s + AGN_CSPC_TRUST_LEVEL, agnosai_crd_default_trust());
+    store64(s + AGN_CSPC_MAX_TOKENS, AGNOSAI_NO_LIMIT);
+    store64(s + AGN_CSPC_MAX_COST, AGNOSAI_NO_LIMIT);
+    store64(s + AGN_CSPC_MANAGER, 0);
+    store64(s + AGN_CSPC_MAX_CONCURRENCY, 0);
     return s;
+}
+
+# Set what the crew may spend, each `AGNOSAI_NO_LIMIT` for no limit.
+fn agnosai_crew_crd_spec_with_budget(s, max_tokens, max_cost_micro_usd): i64 {
+    store64(s + AGN_CSPC_MAX_TOKENS, max_tokens);
+    store64(s + AGN_CSPC_MAX_COST, max_cost_micro_usd);
+    return s;
+}
+
+# Set the key of the agent that leads a hierarchical crew.
+fn agnosai_crew_crd_spec_with_manager(s, agent_key: Str): i64 {
+    store64(s + AGN_CSPC_MANAGER, agent_key);
+    return s;
+}
+
+# Set how many of a parallel crew's tasks run at once, or 0 to leave it to the server.
+fn agnosai_crew_crd_spec_with_max_concurrency(s, n): i64 {
+    store64(s + AGN_CSPC_MAX_CONCURRENCY, n);
+    return s;
+}
+
+# The most tokens the crew may spend, or `AGNOSAI_NO_LIMIT`.
+fn agnosai_crew_crd_spec_max_tokens(s): i64 {
+    return load64(s + AGN_CSPC_MAX_TOKENS);
+}
+
+# The most it may cost in micro-USD, or `AGNOSAI_NO_LIMIT`.
+fn agnosai_crew_crd_spec_max_cost_micro_usd(s): i64 {
+    return load64(s + AGN_CSPC_MAX_COST);
+}
+
+# The key of the agent that leads it, or 0 for none.
+fn agnosai_crew_crd_spec_manager(s): i64 {
+    return load64(s + AGN_CSPC_MANAGER);
+}
+
+# How many of its tasks run at once, or 0 where it does not say.
+fn agnosai_crew_crd_spec_max_concurrency(s): i64 {
+    return load64(s + AGN_CSPC_MAX_CONCURRENCY);
 }
 
 # Set the agents.
@@ -414,6 +610,53 @@ fn agnosai_crew_crd_spec(c): i64 {
 # between a manifest `kubectl apply` accepts and one it rejects. The suite
 # asserts each key literally for exactly that reason.
 
+# `name` spelled as a manifest spells it: `max_tokens` is `maxTokens`. Up to `n` bytes of it are, and the rest is as
+# it is.
+fn _agnosai_crd_camel(name: Str, n): i64 {
+    var sb = str_builder_new();
+    var up = 0;
+    for (var i = 0; i < str_len(name); i = i + 1) {
+        var c = load8(str_data(name) + i);
+        if (i < n && c == 95) {
+            up = 1;
+        } else {
+            if (up == 1 && c >= 97 && c <= 122) { c = c - 32; }
+            up = 0;
+            str_builder_add_byte(sb, c);
+        }
+    }
+    return str_builder_build(sb);
+}
+
+# The object `v`, of a writer that spells its members as the rest of the port does, with each as a manifest's.
+fn _agnosai_crd_camel_members(v): i64 {
+    var out = bayan_json_v_obj_new();
+    for (var i = 0; i < bayan_json_v_obj_len(v); i = i + 1) {
+        var key = bayan_json_v_obj_key(v, i);
+        bayan_json_v_obj_set(out, _agnosai_crd_camel(key, str_len(key)), bayan_json_v_obj_val(v, i));
+    }
+    return out;
+}
+
+# Write the limits as `budget`, when there is one.
+fn _agnosai_crd_put_budget(obj, max_tokens, max_cost_micro_usd): i64 {
+    var b = agnosai_spend_limits_to_value_a(default_alloc(), max_tokens, max_cost_micro_usd);
+    if (b != 0) { bayan_json_v_obj_set(obj, str_from("budget"), _agnosai_crd_camel_members(b)); }
+    return 0;
+}
+
+# Write `s` as `key`, when there is one.
+fn _agnosai_crd_put_str(obj, key, s): i64 {
+    if (s != 0) { bayan_json_v_obj_set(obj, str_from(key), bayan_json_v_str_new(s)); }
+    return 0;
+}
+
+# Write `key` as true, when it is.
+fn _agnosai_crd_put_true(obj, key, b): i64 {
+    if (b != 0) { bayan_json_v_obj_set(obj, str_from(key), bayan_json_v_bool_new(1)); }
+    return 0;
+}
+
 # A Str-keyed map as a JSON object of strings.
 fn _agnosai_crd_map_to_value(m): i64 {
     var obj = bayan_json_v_obj_new();
@@ -462,6 +705,22 @@ fn agnosai_agent_crd_spec_to_value(a): i64 {
     # ⚠ `null`, not an absent key — no `skip_serializing_if` upstream.
     bayan_json_v_obj_set(obj, str_from("domain"),
       _agnosai_opt_str_to_value(load64(a + AGN_ACRD_DOMAIN)));
+    _agnosai_crd_put_str(obj, "backstory", load64(a + AGN_ACRD_BACKSTORY));
+    _agnosai_crd_put_str(obj, "llmModel", load64(a + AGN_ACRD_LLM_MODEL));
+    _agnosai_crd_put_true(obj, "gpuRequired", load64(a + AGN_ACRD_GPU_REQUIRED));
+    _agnosai_crd_put_true(obj, "gpuPreferred", load64(a + AGN_ACRD_GPU_PREFERRED));
+    if (load64(a + AGN_ACRD_GPU_MEMORY_MIN_MB) != AGNOSAI_NO_LIMIT) {
+        bayan_json_v_obj_set(obj, str_from("gpuMemoryMinMb"),
+          bayan_json_v_int_new(load64(a + AGN_ACRD_GPU_MEMORY_MIN_MB)));
+    }
+    if (load64(a + AGN_ACRD_HARDWARE) != 0) {
+        bayan_json_v_obj_set(obj, str_from("hardware"),
+          _agnosai_crd_camel_members(agnosai_hw_requirement_to_value(load64(a + AGN_ACRD_HARDWARE))));
+    }
+    if (load64(a + AGN_ACRD_PERSONALITY) != 0) {
+        bayan_json_v_obj_set(obj, str_from("personality"),
+          agnosai_personality_to_value_a(default_alloc(), load64(a + AGN_ACRD_PERSONALITY)));
+    }
     return obj;
 }
 
@@ -482,6 +741,15 @@ fn agnosai_task_crd_spec_to_value(t): i64 {
         bayan_json_v_arr_push(dv, bayan_json_v_int_new(vec_get(deps, i)));
     }
     bayan_json_v_obj_set(obj, str_from("dependencies"), dv);
+    _agnosai_crd_put_budget(obj, load64(t + AGN_TCRD_MAX_TOKENS), load64(t + AGN_TCRD_MAX_COST));
+    var hints = load64(t + AGN_TCRD_HINTS);
+    if (hints != 0) {
+        for (var h = 0; h < AGNOSAI_TASK_HINTS; h = h + 1) {
+            var key = _agnosai_hint_key(h);
+            var asked = map_get(hints, key);
+            if (asked != 0) { bayan_json_v_obj_set(obj, _agnosai_crd_camel(key, str_len(key)), asked); }
+        }
+    }
     return obj;
 }
 
@@ -506,6 +774,12 @@ fn agnosai_crew_crd_spec_to_value(s): i64 {
       bayan_json_v_str_new(load64(s + AGN_CSPC_PROCESS_MODE)));
     bayan_json_v_obj_set(obj, str_from("trustLevel"),
       bayan_json_v_str_new(load64(s + AGN_CSPC_TRUST_LEVEL)));
+    _agnosai_crd_put_str(obj, "manager", load64(s + AGN_CSPC_MANAGER));
+    if (load64(s + AGN_CSPC_MAX_CONCURRENCY) != 0) {
+        bayan_json_v_obj_set(obj, str_from("maxConcurrency"),
+          bayan_json_v_int_new(load64(s + AGN_CSPC_MAX_CONCURRENCY)));
+    }
+    _agnosai_crd_put_budget(obj, load64(s + AGN_CSPC_MAX_TOKENS), load64(s + AGN_CSPC_MAX_COST));
     return obj;
 }
 
@@ -568,19 +842,114 @@ fn agnosai_object_meta_from_value(v): i64 {
     return m;
 }
 
+# The member a manifest has for what the rest of the port calls `name`, or 0 when it is not there or is null.
+fn _agnosai_crd_member(v, name: Str): i64 {
+    var m = bayan_json_v_obj_get_by_str(v, _agnosai_crd_camel(name, str_len(name)));
+    if (m == 0 || bayan_json_v_is_null(m) == 1) { return 0; }
+    return m;
+}
+
+# Copy what a manifest's object `v` has for `name` into `out`, under `name`.
+fn _agnosai_crd_take(out, v, name): i64 {
+    var m = _agnosai_crd_member(v, str_from(name));
+    if (m != 0) { bayan_json_v_obj_set(out, str_from(name), m); }
+    return 0;
+}
+
+# Say of a reason noted by a reader of the port's own members what the manifest calls them. They come first in it,
+# so it is respelled up to the first space: `budget.max_tokens is not ..` is `budget.maxTokens is not ..`. Answers
+# 0.
+fn _agnosai_crd_respell(why): i64 {
+    if (why == 0) { return 0; }
+    var said = load64(why + AGN_RF_TEXT);
+    if (said == 0) { return 0; }
+    var n = 0;
+    while (n < str_len(said) && load8(str_data(said) + n) != 32) { n = n + 1; }
+    store64(why + AGN_RF_TEXT, _agnosai_crd_camel(said, n));
+    return 0;
+}
+
+# Read `budget` into `out`, as `agnosai_spend_limits_from_value_why` does.
+fn _agnosai_crd_read_budget(v, out, why): i64 {
+    var b = bayan_json_v_obj_get_by_cstr(v, "budget");
+    if (b != 0 && bayan_json_v_is_obj(b) == 1) {
+        var own = bayan_json_v_obj_new();
+        _agnosai_crd_take(own, b, "max_tokens");
+        _agnosai_crd_take(own, b, "max_cost_usd");
+        b = own;
+    }
+    if (agnosai_spend_limits_from_value_why(b, out, why) == 1) { return 1; }
+    return _agnosai_crd_respell(why);
+}
+
+# Read the string `key` into the word at `out`, 0 when it is not there. 1, or 0 for one that is no string.
+fn _agnosai_crd_read_str(v, key, out, why): i64 {
+    store64(out, 0);
+    var m = _agnosai_opt_member(v, key);
+    if (m == 0) { return 1; }
+    if (bayan_json_v_is_str(m) == 0) { return agnosai_refuse_member(why, m, key, "a string"); }
+    store64(out, bayan_json_v_str(m));
+    return 1;
+}
+
+# The same of a name, which an empty string is not.
+fn _agnosai_crd_read_name(v, key, out, why): i64 {
+    if (_agnosai_crd_read_str(v, key, out, why) == 0) { return 0; }
+    if (load64(out) == 0 || str_len(load64(out)) > 0) { return 1; }
+    agnosai_refuse(why, " is empty");
+    return agnosai_refusal_before(why, key);
+}
+
+# The member `key`, a string that has to be there, or 0.
+fn _agnosai_crd_need_str(v, key, why): i64 {
+    var m = bayan_json_v_obj_get_by_cstr(v, key);
+    if (m == 0 || bayan_json_v_is_str(m) == 0) { return agnosai_refuse_member(why, m, key, "a string"); }
+    return bayan_json_v_str(m);
+}
+
+# Read an agent's `hardware` and `personality`, 1, or 0 for one that is neither.
+fn _agnosai_crd_read_body(a, v, why): i64 {
+    var h = _agnosai_opt_member(v, "hardware");
+    if (h != 0) {
+        if (bayan_json_v_is_obj(h) == 1) {
+            var own = bayan_json_v_obj_new();
+            _agnosai_crd_take(own, h, "accelerators");
+            _agnosai_crd_take(own, h, "min_memory_mb");
+            _agnosai_crd_take(own, h, "min_device_count");
+            _agnosai_crd_take(own, h, "min_cpu_cores");
+            _agnosai_crd_take(own, h, "required_family");
+            h = own;
+        }
+        if (agnosai_hw_requirement_check(h, why) == 0) { return _agnosai_crd_respell(why); }
+        store64(a + AGN_ACRD_HARDWARE, agnosai_hw_requirement_from_value(h));
+    }
+    var p = _agnosai_opt_member(v, "personality");
+    if (p != 0) {
+        var pers: BhvPersonalityProfile;
+        if (agnosai_personality_read_why(p, &pers, why) == 0) { return 0; }
+        store64(a + AGN_ACRD_PERSONALITY, agnosai_personality_copy_a(default_alloc(), &pers));
+    }
+    return 1;
+}
+
 # `AgentCrdSpec` from a JSON value, or 0 when a required field is missing.
 #
 # ⚠ `agentKey`, `name`, `role` and `goal` have no `#[serde(default)]`, so serde
 # **fails** the whole deserialize when one is absent. Answering a struct with an
 # empty key instead would let a malformed manifest through.
 fn agnosai_agent_crd_spec_from_value(v): i64 {
-    var key = _agnosai_str_field(v, "agentKey");
-    var name = _agnosai_str_field(v, "name");
-    var role = _agnosai_str_field(v, "role");
-    var goal = _agnosai_str_field(v, "goal");
+    return _agnosai_agent_crd_read(v, 0);
+}
+
+# `agnosai_agent_crd_spec_from_value`, noting in `why` the first member that refuses it.
+fn _agnosai_agent_crd_read(v, why): i64 {
+    var key = _agnosai_crd_need_str(v, "agentKey", why);
     if (key == 0) { return 0; }
+    var name = _agnosai_crd_need_str(v, "name", why);
     if (name == 0) { return 0; }
+    var role = _agnosai_crd_need_str(v, "role", why);
     if (role == 0) { return 0; }
+    var goal = _agnosai_crd_need_str(v, "goal", why);
     if (goal == 0) { return 0; }
 
     var a = agnosai_agent_crd_spec_new(key, name, role, goal);
@@ -596,12 +965,25 @@ fn agnosai_agent_crd_spec_from_value(v): i64 {
     store64(a + AGN_ACRD_COMPLEXITY, _agnosai_crd_str_or(v, "complexity",
         agnosai_crd_default_complexity()));
     store64(a + AGN_ACRD_DOMAIN, _agnosai_str_field(v, "domain"));
+    if (_agnosai_crd_read_str(v, "backstory", a + AGN_ACRD_BACKSTORY, why) == 0) { return 0; }
+    if (_agnosai_crd_read_name(v, "llmModel", a + AGN_ACRD_LLM_MODEL, why) == 0) { return 0; }
+    if (_agnosai_opt_bool_ok(v, "gpuRequired", why) == 0) { return 0; }
+    if (_agnosai_opt_bool_ok(v, "gpuPreferred", why) == 0) { return 0; }
+    if (_agnosai_opt_count_ok(v, "gpuMemoryMinMb", "gpuMemoryMinMb", why) == 0) { return 0; }
+    agnosai_agent_crd_spec_with_gpu(a, _agnosai_bool_field(v, "gpuRequired"), _agnosai_bool_field(v, "gpuPreferred"),
+      _agnosai_opt_int_field(v, "gpuMemoryMinMb"));
+    if (_agnosai_crd_read_body(a, v, why) == 0) { return 0; }
     return a;
 }
 
 # `TaskCrdSpec` from a JSON value, or 0 without a `description`.
 fn agnosai_task_crd_spec_from_value(v): i64 {
-    var d = _agnosai_str_field(v, "description");
+    return _agnosai_task_crd_read(v, 0);
+}
+
+# `agnosai_task_crd_spec_from_value`, noting in `why` the first member that refuses it.
+fn _agnosai_task_crd_read(v, why): i64 {
+    var d = _agnosai_crd_need_str(v, "description", why);
     if (d == 0) { return 0; }
     var t = agnosai_task_crd_spec_new(d);
     store64(t + AGN_TCRD_EXPECTED_OUTPUT, _agnosai_str_field(v, "expectedOutput"));
@@ -618,6 +1000,14 @@ fn agnosai_task_crd_spec_from_value(v): i64 {
         }
         store64(t + AGN_TCRD_DEPENDENCIES, dv);
     }
+    if (_agnosai_crd_read_budget(v, t + AGN_TCRD_MAX_TOKENS, why) == 0) { return 0; }
+    for (var h = 0; h < AGNOSAI_TASK_HINTS; h = h + 1) {
+        var asked = _agnosai_crd_member(v, _agnosai_hint_key(h));
+        if (asked != 0) {
+            if (agnosai_task_hint_check(_agnosai_hint_key(h), asked, why) == 0) { return _agnosai_crd_respell(why); }
+            agnosai_task_crd_spec_with_hint(t, _agnosai_hint_key(h), asked);
+        }
+    }
     return t;
 }
 
@@ -627,7 +1017,12 @@ fn agnosai_task_crd_spec_from_value(v): i64 {
 # skipped — serde aborts the deserialize, and silently dropping one would apply
 # a manifest missing the agent the operator asked for.
 fn agnosai_crew_crd_spec_from_value(v): i64 {
-    var name = _agnosai_str_field(v, "name");
+    return _agnosai_crew_crd_spec_read(v, 0);
+}
+
+# `agnosai_crew_crd_spec_from_value`, noting in `why` the first member that refuses it.
+fn _agnosai_crew_crd_spec_read(v, why): i64 {
+    var name = _agnosai_crd_need_str(v, "name", why);
     if (name == 0) { return 0; }
     var s = agnosai_crew_crd_spec_new(name);
 
@@ -635,8 +1030,8 @@ fn agnosai_crew_crd_spec_from_value(v): i64 {
     if (agents != 0) {
         var av = vec_new();
         for (var i = 0; i < bayan_json_v_arr_len(agents); i = i + 1) {
-            var a = agnosai_agent_crd_spec_from_value(bayan_json_v_arr_get(agents, i));
-            if (a == 0) { return 0; }
+            var a = _agnosai_agent_crd_read(bayan_json_v_arr_get(agents, i), why);
+            if (a == 0) { return agnosai_refusal_within(why, "agents[", i, "]."); }
             vec_push(av, a);
         }
         store64(s + AGN_CSPC_AGENTS, av);
@@ -646,8 +1041,8 @@ fn agnosai_crew_crd_spec_from_value(v): i64 {
     if (tasks != 0) {
         var tv = vec_new();
         for (var i = 0; i < bayan_json_v_arr_len(tasks); i = i + 1) {
-            var t = agnosai_task_crd_spec_from_value(bayan_json_v_arr_get(tasks, i));
-            if (t == 0) { return 0; }
+            var t = _agnosai_task_crd_read(bayan_json_v_arr_get(tasks, i), why);
+            if (t == 0) { return agnosai_refusal_within(why, "tasks[", i, "]."); }
             vec_push(tv, t);
         }
         store64(s + AGN_CSPC_TASKS, tv);
@@ -657,6 +1052,15 @@ fn agnosai_crew_crd_spec_from_value(v): i64 {
         agnosai_crd_default_process_mode()));
     store64(s + AGN_CSPC_TRUST_LEVEL, _agnosai_crd_str_or(v, "trustLevel",
         agnosai_crd_default_trust()));
+    if (_agnosai_crd_read_name(v, "manager", s + AGN_CSPC_MANAGER, why) == 0) { return 0; }
+    var mc = _agnosai_opt_member(v, "maxConcurrency");
+    if (mc != 0) {
+        if (bayan_json_v_is_int(mc) == 0 || bayan_json_v_int(mc) < 1) {
+            return agnosai_refuse(why, "maxConcurrency is not a whole number of 1 or more");
+        }
+        store64(s + AGN_CSPC_MAX_CONCURRENCY, bayan_json_v_int(mc));
+    }
+    if (_agnosai_crd_read_budget(v, s + AGN_CSPC_MAX_TOKENS, why) == 0) { return 0; }
     return s;
 }
 
@@ -665,16 +1069,22 @@ fn agnosai_crew_crd_spec_from_value(v): i64 {
 # ⚠ `apiVersion`, `kind`, `metadata` and `spec` carry no defaults upstream, so
 # all four are required — a manifest without `kind` is not a Crew.
 fn agnosai_crew_crd_from_value(v): i64 {
-    var api = _agnosai_str_field(v, "apiVersion");
-    var kind = _agnosai_str_field(v, "kind");
+    return agnosai_crew_crd_from_value_why(v, 0);
+}
+
+# `agnosai_crew_crd_from_value`, noting in `why` (`src/refusal.cyr`) the first member that refuses it and where it
+# is, as the manifest spells it: `spec.tasks[0].budget.maxTokens is not a whole number of 0 or more` (2.8.6).
+fn agnosai_crew_crd_from_value_why(v, why): i64 {
+    var api = _agnosai_crd_need_str(v, "apiVersion", why);
     if (api == 0) { return 0; }
+    var kind = _agnosai_crd_need_str(v, "kind", why);
     if (kind == 0) { return 0; }
     var meta_v = bayan_json_v_obj_get_by_cstr(v, "metadata");
-    if (meta_v == 0) { return 0; }
+    if (meta_v == 0) { return agnosai_refuse(why, "metadata is missing"); }
     var spec_v = bayan_json_v_obj_get_by_cstr(v, "spec");
-    if (spec_v == 0) { return 0; }
-    var spec = agnosai_crew_crd_spec_from_value(spec_v);
-    if (spec == 0) { return 0; }
+    if (spec_v == 0) { return agnosai_refuse(why, "spec is missing"); }
+    var spec = _agnosai_crew_crd_spec_read(spec_v, why);
+    if (spec == 0) { return agnosai_refusal_before(why, "spec."); }
 
     var c = alloc(AGN_CCRD_SIZE);
     store64(c + AGN_CCRD_API_VERSION, api);

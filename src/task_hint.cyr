@@ -1,0 +1,170 @@
+# =========================================================================
+# task_hint — what a task can ask of the agent it goes to: the six names, and what each may say (ADR 044).
+#
+# Port-local. The names and the two lookups were the scorer's and the checks were the route's, until 2.8.6. A library
+# caller had only the scorer, which reads a misspelt name, or a trait there is not, as nothing asked:
+# `agnosai_task_with_hint` kept it, no agent was ranked by it, and nothing said so. Now there is one check, and
+# whoever takes a hint from someone asks it: the route, a `Crew` manifest, and a consumer
+# (`agnosai_task_hint_check`).
+# =========================================================================
+
+# The member names a task shares with its request, and bhava's traits.
+include "src/core/json.cyr"
+include "src/personality.cyr"
+# What is wrong with a hint that is not one.
+include "src/refusal.cyr"
+
+# The six names, as the scorer looks them up and a request spells them, minted once at startup.
+#
+# Each component used to `str_from` its key on every call (complexity its
+# "medium" default too), and the domain compare copied the task's domain into a
+# C string: up to six global allocations per agent scored, which nothing freed.
+# These are read-only `map_get` probes, so a process-lifetime `Str` is all they
+# need — the `core/json.cyr` hoisting rule, applied because this is the crew
+# runner's per-task path (`benches/orch.bcyr` `score_agent_*`, `rank_agents_*`).
+var AGN_JK_REQUIRED_TOOLS = str_from("required_tools");
+var AGN_JK_COMPLEXITY = str_from("complexity");
+var AGN_JK_GPU_REQUIRED = str_from("gpu_required");
+var AGN_JK_DOMAIN = str_from("domain");
+var AGN_JK_PERSONALITY_GROUP = str_from("personality_group");
+var AGN_JK_PERSONALITY_TRAIT = str_from("personality_trait");
+
+# How many there are, and each in the order a request's are read.
+const AGNOSAI_TASK_HINTS = 6;
+
+fn _agnosai_hint_keys(): i64 {
+    var t = alloc(AGNOSAI_TASK_HINTS * 8);
+    store64(t, AGN_JK_REQUIRED_TOOLS);
+    store64(t + 8, AGN_JK_COMPLEXITY);
+    store64(t + 16, AGN_JK_DOMAIN);
+    store64(t + 24, AGN_JK_GPU_REQUIRED);
+    store64(t + 32, AGN_JK_PERSONALITY_TRAIT);
+    store64(t + 40, AGN_JK_PERSONALITY_GROUP);
+    return t;
+}
+
+var _AGN_HINT_KEYS = _agnosai_hint_keys();
+
+# The name of hint `i`, 0 to 5.
+fn _agnosai_hint_key(i): i64 {
+    return load64(_AGN_HINT_KEYS + i * 8);
+}
+
+# The most tools a task may ask its agent for, and the longest name of one in bytes (2.8.0, ADR 044).
+var AGNOSAI_CREW_MAX_REQUIRED_TOOLS = 64;
+var AGNOSAI_CREW_MAX_TOOL_NAME_LEN = 256;
+# The longest domain it may ask for, as any string of an agent's.
+var AGNOSAI_TASK_HINT_MAX_DOMAIN_LEN = 10000;
+
+# Case-insensitive ASCII compare of a Str against a C string — the oracle's
+# `eq_ignore_ascii_case`.
+fn _agnosai_hint_ieq(s: Str, c): i64 {
+    var n = str_len(s);
+    if (n != strlen(c)) { return 0; }
+    var d = str_data(s);
+    for (var i = 0; i < n; i = i + 1) {
+        var a = load8(d + i) & 255;
+        var b = load8(c + i) & 255;
+        if (a >= 65 && a <= 90) { a = a + 32; }
+        if (b >= 65 && b <= 90) { b = b + 32; }
+        if (a != b) { return 0; }
+    }
+    return 1;
+}
+
+# The member of `n` whose name, as `name_of` gives it, is the string `v` in any case; -1 for none, or
+# for a `v` that is no string.
+fn _agnosai_hint_member(v, name_of, n): i64 {
+    if (v == 0 || bayan_json_v_is_str(v) == 0) { return 0 - 1; }
+    var s = bayan_json_v_str(v);
+    for (var i = 0; i < n; i = i + 1) {
+        if (_agnosai_hint_ieq(s, fncall1(name_of, i)) == 1) { return i; }
+    }
+    return 0 - 1;
+}
+
+# The trait `v` names, a `BHV_TRAIT_KIND_*`, or -1 for a name bhava does not have. In any case.
+fn _agnosai_hint_trait(v): i64 {
+    return _agnosai_hint_member(v, &bhv_trait_kind_str, AGN_PERSONALITY_TRAITS);
+}
+
+# The group of traits `v` names, or -1 for a name bhava does not have. In any case.
+fn _agnosai_hint_group(v): i64 {
+    return _agnosai_hint_member(v, &bhv_trait_group_str, BHV_TRAIT_GROUP_COUNT);
+}
+
+# Whether `h` is a string of 1 to `max` bytes.
+fn _agnosai_hint_str_ok(h, max): i64 {
+    if (bayan_json_v_is_str(h) == 0) { return 0; }
+    var n = str_len(bayan_json_v_str(h));
+    if (n < 1 || n > max) { return 0; }
+    return 1;
+}
+
+# `required_tools`: names, at most `AGNOSAI_CREW_MAX_REQUIRED_TOOLS` of them. An empty list asks for none.
+fn _agnosai_hint_tools_ok(h, why): i64 {
+    if (bayan_json_v_is_arr(h) == 0) { return agnosai_refuse(why, "required_tools is not an array"); }
+    var n = bayan_json_v_arr_len(h);
+    if (n > AGNOSAI_CREW_MAX_REQUIRED_TOOLS) {
+        return agnosai_refuse_num(why, "required_tools holds more than ", AGNOSAI_CREW_MAX_REQUIRED_TOOLS, " names");
+    }
+    for (var i = 0; i < n; i = i + 1) {
+        if (_agnosai_hint_str_ok(bayan_json_v_arr_get(h, i), AGNOSAI_CREW_MAX_TOOL_NAME_LEN) == 0) {
+            agnosai_refuse_num(why, " is not a string of 1 to ", AGNOSAI_CREW_MAX_TOOL_NAME_LEN, " bytes");
+            return agnosai_refusal_within(why, "required_tools[", i, "]");
+        }
+    }
+    return 1;
+}
+
+# `complexity`: spelled in lower case, as `priority` and `risk` are.
+fn _agnosai_hint_complexity_ok(h, why): i64 {
+    if (bayan_json_v_is_str(h) == 1) {
+        var s = bayan_json_v_str(h);
+        if (str_eq_cstr(s, "low") == 1) { return 1; }
+        if (str_eq_cstr(s, "medium") == 1) { return 1; }
+        if (str_eq_cstr(s, "high") == 1) { return 1; }
+    }
+    return agnosai_refuse(why, "complexity is not low, medium or high");
+}
+
+fn _agnosai_hint_domain_ok(h, why): i64 {
+    if (_agnosai_hint_str_ok(h, AGNOSAI_TASK_HINT_MAX_DOMAIN_LEN) == 1) { return 1; }
+    return agnosai_refuse_num(why, "domain is not a string of 1 to ", AGNOSAI_TASK_HINT_MAX_DOMAIN_LEN, " bytes");
+}
+
+fn _agnosai_hint_gpu_ok(h, why): i64 {
+    if (bayan_json_v_is_bool(h) == 1) { return 1; }
+    return agnosai_refuse(why, "gpu_required is not true or false");
+}
+
+# `personality_trait`: one the scorer finds, so in any case, as it compares them.
+fn _agnosai_hint_trait_ok(h, why): i64 {
+    if (_agnosai_hint_trait(h) >= 0) { return 1; }
+    return agnosai_refuse(why, "personality_trait is not a trait");
+}
+
+fn _agnosai_hint_group_ok(h, why): i64 {
+    if (_agnosai_hint_group(h) >= 0) { return 1; }
+    return agnosai_refuse(why, "personality_group is not social, cognitive, behavioral or professional");
+}
+
+# Whether `value`, a bayan JSON value, is one the hint `key` can have: what `agnosai_task_with_hint` is given and the
+# scorer reads. 1, or 0 for a value it cannot or a name that is no hint's, with which and why noted in `why`
+# (`src/refusal.cyr`), or 0 for a caller that does not ask:
+#
+#     var why[AGNOSAI_REFUSAL_BYTES];
+#     agnosai_refusal_start(&why, a);
+#     if (agnosai_task_hint_check(key, value, &why) == 0) { ... agnosai_refusal_text(&why, "not a hint") ... }
+#
+# A JSON null is no value: leave the hint out. Nor is 0, what `bayan_json_v_parse` answers for a text that is not JSON.
+# It allocates nothing but the reason.
+fn agnosai_task_hint_check(key: Str, value, why): i64 {
+    if (str_eq(key, AGN_JK_REQUIRED_TOOLS) == 1) { return _agnosai_hint_tools_ok(value, why); }
+    if (str_eq(key, AGN_JK_COMPLEXITY) == 1) { return _agnosai_hint_complexity_ok(value, why); }
+    if (str_eq(key, AGN_JK_DOMAIN) == 1) { return _agnosai_hint_domain_ok(value, why); }
+    if (str_eq(key, AGN_JK_GPU_REQUIRED) == 1) { return _agnosai_hint_gpu_ok(value, why); }
+    if (str_eq(key, AGN_JK_PERSONALITY_TRAIT) == 1) { return _agnosai_hint_trait_ok(value, why); }
+    if (str_eq(key, AGN_JK_PERSONALITY_GROUP) == 1) { return _agnosai_hint_group_ok(value, why); }
+    return agnosai_refuse_name(why, "no hint is called \"", key, "\"");
+}

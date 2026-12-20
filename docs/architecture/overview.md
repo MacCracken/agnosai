@@ -71,6 +71,9 @@ and in `orchestrator/scoring` (ADR 043).
 caller's, and whoever called that reader adds where it was, so `risk is not low, medium or high` becomes `task 3: risk is …`. The crew
 and agent routes put it in their answer and their log.
 
+2.8.6 added `task_hint`: the six things a task can ask of its agent, and the one check of each, which the crews route, a `Crew` manifest
+and a library caller all ask. The names and the lookups of a trait and a group were the scorer's, and the scorer uses them from there.
+
 ⚠ The `[feature: …]` markers describe **the Rust line's `Cargo.toml`**, which is
 useful when reading the oracle. They are **not** the Cyrius port's scope: the
 port builds every module unconditionally, because a cargo feature gate is not a

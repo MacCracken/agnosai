@@ -2,9 +2,27 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-20 (the 2.8.5 release gate).
+> Last refreshed: 2026-12-20 (the 2.8.6 release gate).
 
-## Now — 2.8.5
+## Now — 2.8.6
+
+| | |
+|---|---|
+| **version** | **2.8.6** (cut 2026-12-20, `version-bump.sh`'s UTC date): the library keeps the promises the server does. Crews submitted in turn get their turns in that order, a caller can ask whether a hint is one, the scorer's warning names the task, and a `Crew` manifest holds what a crew can |
+| **cyrius pin** | **6.7.18**, unchanged |
+| **tests** | **131 suites, 16,068 assertions, 0 failed**, `scripts/suites.py`. 2.8.5's read 15,863. New: `task_hint`, which asks the check what each hint can be and what it says of the rest, and `definitions_crew_manifest`, which holds a manifest to the bytes 2.8.5 wrote, takes each new part there and back, and refuses each wrong one by its place. `orch_caps` submits 24 crews with nothing waited for between them, cancels every third of another 24, and starts one with no room for a thread's stack; `semaphore` has its places waited in last first; `orch_scoring` reads the warning. **35 mutants, all killed** (`tests/mutants/library_promises.toml`). One of a first 35 got through, a GPU needed taken for a GPU wished for, as the test set both; and one was not the old bug and was replaced with it. The 142 of the four older lists that touch this code are killed too, 36 of them brought to where it is now |
+| **coverage** | **100%**: 122/122 files, 2,270/2,270 fns named by a test, from 2,240 |
+| **dist** | `dist/agnosai.cyr` 57,619 lines + `dist/agnosai-guard.cyr` 1,371, both v2.8.6, by `wc -l` (2.8.5's read 57,097 and 1,371). 131 modules, `task_hint` the new one |
+| **binary** | `build/agnosai` **3,540,840 B** (2.8.5: 3,536,424). aarch64 **8,377,632 B** (8,377,304), not compacted, built and not started. Beside 2.8.5's server, 2.8.6's gave the same answer to 24 hints and 11 forms of an agent's `hardware`, right and wrong: 37 of 37 live probes |
+| **deps** | Unchanged from 2.8.5 |
+| **lock** | `cyrius.lock` unchanged: 120 files, 9 commit pins |
+| **gates** | `scripts/gate.py`: every step passed here in 8 minutes. `scripts/gate.py --container` (ubuntu:26.04, wasmtime 47.0.3, new user, all 9 pins from GitHub, `--network host`): every `ci.yml` step passed in 16, 131 suites, 15,910 assertions, coverage 100%, fuzz 4/4, 22 benchmark files. A first local pass read 2,269 of 2,270 functions named by a test, which nothing but that line says: `agnosai_hw_requirement_check` was tested through the route and the manifest, and is tested by name now. Both were run again after. `check-symbols.sh`: 4,187 definitions across 132 files. `check-clean.sh`: fmt and lint 286 files, doc 133 |
+| **benchmarks** | Against 2.8.5 in turn: **running a crew costs what it did**, the 12 rows of `crew_runner` −1.9% to +0.8% over 10 rounds, and the five of `rest_crews` +1.3% to +3.1% by the best round, −0.1% to +2.4% by the median. **A free turn taken and given back is 103 → 126 ns**, as it is two steps now, once a crew. `orch`'s 92 rows are −0.3% at the median over 24 rounds, with scoring an agent +1% to +5%. Timed by itself, 12 rounds of each tree with seven amounts of padding ahead of the scorer, a full context is 885 → 862 ns and a bare task 162 → 166, and the padding alone moves a row by up to 8%: it is where the code lands, not what it does. `bench-history.csv` has 313 rows for 2.8.6, median +6.9% on 2.8.5's, recorded through a night of other projects' work |
+| **memory** | A crew still leaves 0 B on the global heap (`tests/orch_crew_arena.tcyr`). A submitted crew's job is 48 B, from 32, in the crew's own allocator |
+| **consumer** | Not re-run. agnostic pins 2.3.7 and builds its crews in the library, so it gets the order of its queue, and can ask `agnosai_task_hint_check`, once it re-pins |
+| **build warnings**, **upstream filings** | Unchanged from 2.8.1 |
+
+### 2.8.5 — the release (2026-12-20)
 
 | | |
 |---|---|

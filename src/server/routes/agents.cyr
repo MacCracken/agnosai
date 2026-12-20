@@ -117,14 +117,6 @@ var _AGN_AGENT_FIELDS = _agnosai_agent_fields();
 var _AGN_AGENT_HW_FIELDS = _agnosai_agent_hw_fields();
 var _AGN_AGENT_PERSON_FIELDS = _agnosai_agent_person_fields();
 
-# The member `name` of `v`, or 0 when it is not there or is null, which are the same: an answer writes null for what
-# an agent has not.
-fn _agnosai_agent_opt(v, name): i64 {
-    var m = bayan_json_v_obj_get_by_cstr(v, name);
-    if (m == 0 || bayan_json_v_is_null(m) == 1) { return 0; }
-    return m;
-}
-
 # Whether the string `m` holds anything. `member` is what to call it.
 fn _agnosai_agent_filled(m, member, why): i64 {
     if (str_len(bayan_json_v_str(m)) > 0) { return 1; }
@@ -141,29 +133,14 @@ fn _agnosai_agent_name_ok(v, name, why): i64 {
 
 # Whether the member `name` is a name, or not there.
 fn _agnosai_agent_opt_name_ok(v, name, why): i64 {
-    var m = _agnosai_agent_opt(v, name);
+    var m = _agnosai_opt_member(v, name);
     if (m == 0) { return 1; }
     if (bayan_json_v_is_str(m) == 0) { return agnosai_refuse_member(why, m, name, "a string"); }
     return _agnosai_agent_filled(m, name, why);
 }
 
-# Whether the member `name` is true or false, or not there.
-fn _agnosai_agent_opt_bool_ok(v, name, why): i64 {
-    var m = _agnosai_agent_opt(v, name);
-    if (m == 0 || bayan_json_v_is_bool(m) == 1) { return 1; }
-    return agnosai_refuse_member(why, m, name, "true or false");
-}
-
-# Whether the member `name` is a count, or not there. `member` is what to call it.
-fn _agnosai_agent_opt_count_ok(v, name, member, why): i64 {
-    var m = _agnosai_agent_opt(v, name);
-    if (m == 0) { return 1; }
-    if (bayan_json_v_is_int(m) == 1 && bayan_json_v_int(m) >= 0) { return 1; }
-    return agnosai_refuse_member(why, m, member, "a whole number of 0 or more");
-}
-
 fn _agnosai_agent_tools_ok(v, why): i64 {
-    var m = _agnosai_agent_opt(v, "tools");
+    var m = _agnosai_opt_member(v, "tools");
     if (m == 0) { return 1; }
     if (bayan_json_v_is_arr(m) == 0) { return agnosai_refuse(why, "tools is not an array"); }
     for (var i = 0; i < bayan_json_v_arr_len(m); i = i + 1) {
@@ -183,7 +160,7 @@ fn _agnosai_agent_tools_ok(v, why): i64 {
 # `complexity`: any word the model router or the scorer reads, in any case, as they do. Anything else they take for
 # medium.
 fn _agnosai_agent_complexity_ok(v, why): i64 {
-    var m = _agnosai_agent_opt(v, "complexity");
+    var m = _agnosai_opt_member(v, "complexity");
     if (m == 0) { return 1; }
     if (bayan_json_v_is_str(m) == 1) {
         var s = bayan_json_v_str(m);
@@ -193,36 +170,15 @@ fn _agnosai_agent_complexity_ok(v, why): i64 {
     return agnosai_refuse(why, "complexity is not low, medium or high");
 }
 
-# `hardware`, whose reader takes an accelerator or a family it does not know for a CPU.
+# `hardware`, whose members are checked where it is read (`agnosai_hw_requirement_check`).
 fn _agnosai_agent_hardware_ok(v, why): i64 {
-    var h = _agnosai_agent_opt(v, "hardware");
+    var h = _agnosai_opt_member(v, "hardware");
     if (h == 0) { return 1; }
-    if (bayan_json_v_is_obj(h) == 0) { return agnosai_refuse(why, "hardware is not an object"); }
-    var extra = agnosai_route_unknown_field(h, _AGN_AGENT_HW_FIELDS);
-    if (extra != 0) { return agnosai_refuse_name(why, "unknown member \"hardware.", extra, "\""); }
-    var ac = _agnosai_agent_opt(h, "accelerators");
-    if (ac != 0) {
-        if (bayan_json_v_is_arr(ac) == 0) { return agnosai_refuse(why, "hardware.accelerators is not an array"); }
-        for (var i = 0; i < bayan_json_v_arr_len(ac); i = i + 1) {
-            var e = bayan_json_v_arr_get(ac, i);
-            if (bayan_json_v_is_str(e) == 0
-              || (agnosai_accelerator_type_from_wire(bayan_json_v_str(e)) == AGNOSAI_ACCEL_CPU
-                && str_eq_cstr(bayan_json_v_str(e), "cpu") == 0)) {
-                agnosai_refuse(why, " is not cpu, cuda, rocm, metal, vulkan or tpu");
-                return agnosai_refusal_within(why, "hardware.accelerators[", i, "]");
-            }
-        }
+    if (bayan_json_v_is_obj(h) == 1) {
+        var extra = agnosai_route_unknown_field(h, _AGN_AGENT_HW_FIELDS);
+        if (extra != 0) { return agnosai_refuse_name(why, "unknown member \"hardware.", extra, "\""); }
     }
-    if (_agnosai_agent_opt_count_ok(h, "min_memory_mb", "hardware.min_memory_mb", why) == 0) { return 0; }
-    if (_agnosai_agent_opt_count_ok(h, "min_device_count", "hardware.min_device_count", why) == 0) { return 0; }
-    if (_agnosai_agent_opt_count_ok(h, "min_cpu_cores", "hardware.min_cpu_cores", why) == 0) { return 0; }
-    var f = _agnosai_agent_opt(h, "required_family");
-    if (f == 0) { return 1; }
-    if (bayan_json_v_is_str(f) == 1) {
-        if (agnosai_accelerator_family_from_wire(bayan_json_v_str(f)) != AGNOSAI_FAMILY_CPU) { return 1; }
-        if (str_eq_cstr(bayan_json_v_str(f), "cpu") == 1) { return 1; }
-    }
-    return agnosai_refuse(why, "hardware.required_family is not cpu, gpu, npu, tpu or ai_asic");
+    return agnosai_hw_requirement_check(h, why);
 }
 
 # Whether `v`, an agent in a request, is one that would be read whole. 1, or 0 with the first thing wrong noted in `why`
@@ -239,17 +195,17 @@ fn agnosai_route_agent_check(v, why): i64 {
     if (_agnosai_agent_name_ok(v, "name", why) == 0) { return 0; }
     if (_agnosai_agent_name_ok(v, "role", why) == 0) { return 0; }
     if (_agnosai_agent_str(v, "goal", why) == 0) { return 0; }
-    var bs = _agnosai_agent_opt(v, "backstory");
+    var bs = _agnosai_opt_member(v, "backstory");
     if (bs != 0 && bayan_json_v_is_str(bs) == 0) { return agnosai_refuse(why, "backstory is not a string"); }
     if (_agnosai_agent_opt_name_ok(v, "domain", why) == 0) { return 0; }
     if (_agnosai_agent_tools_ok(v, why) == 0) { return 0; }
     if (_agnosai_agent_complexity_ok(v, why) == 0) { return 0; }
     if (_agnosai_agent_opt_name_ok(v, "llm_model", why) == 0) { return 0; }
-    if (_agnosai_agent_opt_bool_ok(v, "gpu_required", why) == 0) { return 0; }
-    if (_agnosai_agent_opt_bool_ok(v, "gpu_preferred", why) == 0) { return 0; }
-    if (_agnosai_agent_opt_count_ok(v, "gpu_memory_min_mb", "gpu_memory_min_mb", why) == 0) { return 0; }
+    if (_agnosai_opt_bool_ok(v, "gpu_required", why) == 0) { return 0; }
+    if (_agnosai_opt_bool_ok(v, "gpu_preferred", why) == 0) { return 0; }
+    if (_agnosai_opt_count_ok(v, "gpu_memory_min_mb", "gpu_memory_min_mb", why) == 0) { return 0; }
     if (_agnosai_agent_hardware_ok(v, why) == 0) { return 0; }
-    var p = _agnosai_agent_opt(v, "personality");
+    var p = _agnosai_opt_member(v, "personality");
     if (p != 0 && bayan_json_v_is_obj(p) == 1) {
         extra = agnosai_route_unknown_field(p, _AGN_AGENT_PERSON_FIELDS);
         if (extra != 0) { return agnosai_refuse_name(why, "unknown member \"personality.", extra, "\""); }

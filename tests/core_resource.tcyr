@@ -58,6 +58,47 @@ fn _t_spend_limits(): i64 {
     return 0;
 }
 
+# Whether the JSON text `h` is refused as a hardware requirement, saying `said`, or taken and nothing said for 0.
+fn _t_hw_check(h, said): i64 {
+    var v = _t_parse_cstr(h);
+    var why[AGNOSAI_REFUSAL_BYTES];
+    agnosai_refusal_start(&why, default_alloc());
+    var ok = agnosai_hw_requirement_check(v, &why);
+    if (agnosai_hw_requirement_check(v, 0) != ok) { return 0; }
+    var text = agnosai_refusal_text(&why, "nothing");
+    if (said == 0) { return ok == 1 && str_eq_cstr(text, "nothing") == 1; }
+    return ok == 0 && str_eq_cstr(text, said) == 1;
+}
+
+# What `agnosai_hw_requirement_from_value` would read as something else is what the check is for (2.8.6).
+fn _t_hw_checked(): i64 {
+    test_group("a hardware requirement can be asked of before it is read");
+    assert(_t_hw_check("{}", 0), "one that asks for nothing is one");
+    assert(_t_hw_check("{\"accelerators\":[\"cpu\",\"cuda\",\"rocm\",\"metal\",\"vulkan\",\"tpu\"]}", 0),
+      "every accelerator there is");
+    assert(_t_hw_check("{\"min_memory_mb\":0,\"min_device_count\":2,\"min_cpu_cores\":null}", 0), "counts, and a null");
+    assert(_t_hw_check("{\"required_family\":\"ai_asic\"}", 0), "a family");
+    assert(_t_hw_check("{\"required_family\":\"cpu\"}", 0), "and the CPU's, which is what a wrong one is read as");
+    assert(_t_hw_check("[]", "hardware is not an object"), "a list is none");
+    assert(_t_hw_check("{\"accelerators\":\"cuda\"}", "hardware.accelerators is not an array"), "nor one bare name");
+
+    var misspelt = "{\"accelerators\":[\"cuda\",\"cudda\"]}";
+    assert(_t_hw_check(misspelt, "hardware.accelerators[1] is not cpu, cuda, rocm, metal, vulkan or tpu"),
+      "a misspelt accelerator is refused by its place");
+    var read = agnosai_hw_requirement_from_value(_t_parse_cstr(misspelt));
+    assert_eq(vec_get(agnosai_hw_requirement_accelerators(read), 1), AGNOSAI_ACCEL_CPU,
+      "where the reader takes it for a CPU");
+    assert(_t_hw_check("{\"min_memory_mb\":-1}", "hardware.min_memory_mb is not a whole number of 0 or more"),
+      "less memory than none");
+    assert(_t_hw_check("{\"min_device_count\":\"2\"}", "hardware.min_device_count is not a whole number of 0 or more"),
+      "a count in words");
+    assert(_t_hw_check("{\"min_cpu_cores\":1.5}", "hardware.min_cpu_cores is not a whole number of 0 or more"),
+      "or a part of one");
+    assert(_t_hw_check("{\"required_family\":\"asic\"}",
+        "hardware.required_family is not cpu, gpu, npu, tpu or ai_asic"), "and a family there is not");
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -587,6 +628,7 @@ fn main() {
       "a bigger estimate is more bytes");
 
     _t_spend_limits();
+    _t_hw_checked();
     return assert_summary();
 }
 

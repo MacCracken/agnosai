@@ -19,6 +19,8 @@
 # =========================================================================
 
 include "src/order.cyr"
+# What a member is that is not what it has to be.
+include "src/refusal.cyr"
 
 # The shared "absent" sentinel for optional numeric fields across core. Every
 # such field is a non-negative count, limit or amount, so -1 is unambiguous and
@@ -160,6 +162,29 @@ fn _agnosai_str_field(v, key): i64 {
     if (f == 0) { return 0; }
     if (bayan_json_v_is_str(f) == 0) { return 0; }
     return bayan_json_v_str(f);
+}
+
+# The member `name` of `v`, or 0 when it is not there or is null, which are the same: an answer writes null for what
+# there is not.
+fn _agnosai_opt_member(v, name): i64 {
+    var m = bayan_json_v_obj_get_by_cstr(v, name);
+    if (m == 0 || bayan_json_v_is_null(m) == 1) { return 0; }
+    return m;
+}
+
+# Whether the member `name` is true or false, or not there.
+fn _agnosai_opt_bool_ok(v, name, why): i64 {
+    var m = _agnosai_opt_member(v, name);
+    if (m == 0 || bayan_json_v_is_bool(m) == 1) { return 1; }
+    return agnosai_refuse_member(why, m, name, "true or false");
+}
+
+# Whether the member `name` is a count, or not there. `member` is what to call it.
+fn _agnosai_opt_count_ok(v, name, member, why): i64 {
+    var m = _agnosai_opt_member(v, name);
+    if (m == 0) { return 1; }
+    if (bayan_json_v_is_int(m) == 1 && bayan_json_v_int(m) >= 0) { return 1; }
+    return agnosai_refuse_member(why, m, member, "a whole number of 0 or more");
 }
 
 # Serialize a Str-keyed map of JSON values into a bayan object.

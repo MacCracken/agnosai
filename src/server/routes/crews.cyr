@@ -21,6 +21,8 @@
 
 # One log event, with this module's target and its span (ADR 042).
 include "src/log.cyr"
+# What a task may ask of its agent (2.8.6).
+include "src/task_hint.cyr"
 # What an agent in a request is checked for, as a definition is (2.8.3).
 include "src/server/routes/agents.cyr"
 
@@ -28,9 +30,6 @@ include "src/server/routes/agents.cyr"
 var AGNOSAI_CREW_MAX_AGENTS = 100;
 var AGNOSAI_CREW_MAX_TASKS = 1000;
 var AGNOSAI_CREW_MAX_STRING_LEN = 10000;
-# The most tools a task may ask its agent for, and the longest name of one in bytes (2.8.0, ADR 044).
-var AGNOSAI_CREW_MAX_REQUIRED_TOOLS = 64;
-var AGNOSAI_CREW_MAX_TOOL_NAME_LEN = 256;
 # How many of a parallel crew's tasks run at once when it does not say, and the most it may say. The oracle's
 # `req.max_concurrency.unwrap_or(4).clamp(1, 64)` (`crews.rs:168`), but for the clamp: what is past it is
 # refused (2.8.4, ADR 045).
@@ -222,83 +221,21 @@ fn agnosai_task_req_from_value(v): i64 {
 # list holding a number scores every agent full coverage, another complexity counts as medium, and a
 # trait bhava does not have is left out. Sent by mistake, none of them would show in the answer.
 fn _agnosai_task_req_hints_a(a, t, v, why): i64 {
-    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_REQUIRED_TOOLS, &_agnosai_hint_tools_ok, why) == 0) { return 0; }
-    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_COMPLEXITY, &_agnosai_hint_complexity_ok, why) == 0) { return 0; }
-    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_DOMAIN, &_agnosai_hint_domain_ok, why) == 0) { return 0; }
-    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_GPU_REQUIRED, &_agnosai_hint_gpu_ok, why) == 0) { return 0; }
-    if (_agnosai_task_req_hint_a(a, t, v, AGN_JK_PERSONALITY_TRAIT, &_agnosai_hint_trait_ok, why) == 0) { return 0; }
-    return _agnosai_task_req_hint_a(a, t, v, AGN_JK_PERSONALITY_GROUP, &_agnosai_hint_group_ok, why);
-}
-
-# Read the one under `key`: 0 when it is there and `ok` refuses it, saying why. An absent one and a null ask
-# for nothing. What is kept is a copy in `a`, as the rest of the request is.
-fn _agnosai_task_req_hint_a(a, t, v, key: Str, ok, why): i64 {
-    var h = bayan_json_v_obj_get_by_str(v, key);
-    if (h == 0 || bayan_json_v_is_null(h) == 1) { return 1; }
-    if (fncall2(ok, h, why) == 0) { return 0; }
-    var hints = load64(t + AGN_TREQ_HINTS);
-    if (hints == 0) {
-        hints = map_new_str_a(a);
-        store64(t + AGN_TREQ_HINTS, hints);
-    }
-    map_set_a(a, hints, key, agnosai_json_copy_a(a, h));
-    return 1;
-}
-
-# Whether `h` is a string of 1 to `max` bytes.
-fn _agnosai_hint_str_ok(h, max): i64 {
-    if (bayan_json_v_is_str(h) == 0) { return 0; }
-    var n = str_len(bayan_json_v_str(h));
-    if (n < 1 || n > max) { return 0; }
-    return 1;
-}
-
-# `required_tools`: names, at most `AGNOSAI_CREW_MAX_REQUIRED_TOOLS` of them. An empty list asks for none.
-fn _agnosai_hint_tools_ok(h, why): i64 {
-    if (bayan_json_v_is_arr(h) == 0) { return agnosai_refuse(why, "required_tools is not an array"); }
-    var n = bayan_json_v_arr_len(h);
-    if (n > AGNOSAI_CREW_MAX_REQUIRED_TOOLS) {
-        return agnosai_refuse_num(why, "required_tools holds more than ", AGNOSAI_CREW_MAX_REQUIRED_TOOLS, " names");
-    }
-    for (var i = 0; i < n; i = i + 1) {
-        if (_agnosai_hint_str_ok(bayan_json_v_arr_get(h, i), AGNOSAI_CREW_MAX_TOOL_NAME_LEN) == 0) {
-            agnosai_refuse_num(why, " is not a string of 1 to ", AGNOSAI_CREW_MAX_TOOL_NAME_LEN, " bytes");
-            return agnosai_refusal_within(why, "required_tools[", i, "]");
+    for (var i = 0; i < AGNOSAI_TASK_HINTS; i = i + 1) {
+        var key = _agnosai_hint_key(i);
+        var h = bayan_json_v_obj_get_by_str(v, key);
+        # An absent one and a null ask for nothing. What is kept is a copy in `a`, as the rest of the request is.
+        if (h != 0 && bayan_json_v_is_null(h) == 0) {
+            if (agnosai_task_hint_check(key, h, why) == 0) { return 0; }
+            var hints = load64(t + AGN_TREQ_HINTS);
+            if (hints == 0) {
+                hints = map_new_str_a(a);
+                store64(t + AGN_TREQ_HINTS, hints);
+            }
+            map_set_a(a, hints, key, agnosai_json_copy_a(a, h));
         }
     }
     return 1;
-}
-
-# `complexity`: spelled in lower case, as `priority` and `risk` are.
-fn _agnosai_hint_complexity_ok(h, why): i64 {
-    if (bayan_json_v_is_str(h) == 1) {
-        var s = bayan_json_v_str(h);
-        if (str_eq_cstr(s, "low") == 1) { return 1; }
-        if (str_eq_cstr(s, "medium") == 1) { return 1; }
-        if (str_eq_cstr(s, "high") == 1) { return 1; }
-    }
-    return agnosai_refuse(why, "complexity is not low, medium or high");
-}
-
-fn _agnosai_hint_domain_ok(h, why): i64 {
-    if (_agnosai_hint_str_ok(h, AGNOSAI_CREW_MAX_STRING_LEN) == 1) { return 1; }
-    return agnosai_refuse_num(why, "domain is not a string of 1 to ", AGNOSAI_CREW_MAX_STRING_LEN, " bytes");
-}
-
-fn _agnosai_hint_gpu_ok(h, why): i64 {
-    if (bayan_json_v_is_bool(h) == 1) { return 1; }
-    return agnosai_refuse(why, "gpu_required is not true or false");
-}
-
-# `personality_trait`: one the scorer finds, so in any case, as it compares them.
-fn _agnosai_hint_trait_ok(h, why): i64 {
-    if (_agnosai_scoring_trait(h) >= 0) { return 1; }
-    return agnosai_refuse(why, "personality_trait is not a trait");
-}
-
-fn _agnosai_hint_group_ok(h, why): i64 {
-    if (_agnosai_scoring_group(h) >= 0) { return 1; }
-    return agnosai_refuse(why, "personality_group is not social, cognitive, behavioral or professional");
 }
 
 # Whether a string is one of `TaskPriority`'s five wire spellings. Needed

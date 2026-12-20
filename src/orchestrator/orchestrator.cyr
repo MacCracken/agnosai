@@ -1116,11 +1116,15 @@ fn _agnosai_orch_audit_finished(o, crew_id: Str, crew_name: Str, state): i64 {
     return e;
 }
 
-fn _agnosai_orch_finish(o, runner, crew_id: Str, crew_name: Str): i64 {
-    return _agnosai_orch_finish_err(o, runner, crew_id, crew_name, 0);
+# Run a registered crew on this thread, joining the queue for its turn now.
+fn _agnosai_orch_finish_err(o, runner, crew_id: Str, crew_name: Str, out_err): i64 {
+    var place: i64[2];
+    agnosai_semaphore_join(load64(o + AGN_OR_CREW_SEM), &place);
+    return _agnosai_orch_finish_in_turn(o, runner, crew_id, crew_name, out_err, &place);
 }
 
-fn _agnosai_orch_finish_err(o, runner, crew_id: Str, crew_name: Str, out_err): i64 {
+# `_agnosai_orch_finish_err`, for a crew that has joined the queue already, in `place`.
+fn _agnosai_orch_finish_in_turn(o, runner, crew_id: Str, crew_name: Str, out_err, place): i64 {
     var mtx = load64(o + AGN_OR_MUTEX);
     var bus = load64(o + AGN_OR_EVENTS);
     var a = load64(runner + AGN_CR_ALLOC);
@@ -1133,7 +1137,7 @@ fn _agnosai_orch_finish_err(o, runner, crew_id: Str, crew_name: Str, out_err): i
     # arrived with it goes back.
     var sem = load64(o + AGN_OR_CREW_SEM);
     var flag = agnosai_crew_runner_cancel_flag(runner);
-    var turn = agnosai_semaphore_acquire_until(sem, 0, flag);
+    var turn = agnosai_semaphore_await(sem, place, 0, flag);
     if (turn == 1 && atomic_load(flag) != 0) {
         agnosai_semaphore_release(sem);
         turn = 0;
@@ -1276,7 +1280,9 @@ enum AgnosaiOrchJobOff {
     AGN_OJ_RUNNER = 8;
     AGN_OJ_CREW_ID = 16;
     AGN_OJ_NAME = 24;
-    AGN_OJ_SIZE = 32;
+    # Its place in the queue for a turn, `AGN_SEMW_SIZE` bytes, taken as it was submitted (2.8.6).
+    AGN_OJ_PLACE = 32;
+    AGN_OJ_SIZE = 48;
 }
 
 # The thread body: run the registered crew and store its outcome.
@@ -1288,7 +1294,7 @@ fn _agnosai_orch_submit_thread(job): i64 {
     var runner = load64(job + AGN_OJ_RUNNER);
     var crew_id = load64(job + AGN_OJ_CREW_ID);
     var crew_name = load64(job + AGN_OJ_NAME);
-    _agnosai_orch_finish(o, runner, crew_id, crew_name);
+    _agnosai_orch_finish_in_turn(o, runner, crew_id, crew_name, 0, job + AGN_OJ_PLACE);
     return 0;
 }
 
@@ -1381,7 +1387,13 @@ fn _agnosai_orch_launch(o, spec, runner, out_err): i64 {
     store64(job + AGN_OJ_CREW_ID, crew_id);
     store64(job + AGN_OJ_NAME, agnosai_crew_name(spec));
 
+    # ⚠ **Its place in the queue, before this returns (2.8.6)**, so crews submitted in turn get their turns in
+    # that order. Through 2.8.5 its thread took it, and of two submitted one after the other the second's could
+    # get there first: four runs in ten on a busy machine.
+    var sem = load64(o + AGN_OR_CREW_SEM);
+    agnosai_semaphore_join(sem, job + AGN_OJ_PLACE);
     if (thread_create_detached(&_agnosai_orch_submit_thread, job) == 0) {
+        agnosai_semaphore_leave(sem, job + AGN_OJ_PLACE);
         _agnosai_orch_abandon(o, runner, crew_id);
         _agnosai_orch_tenant_done(o, spec);
         if (out_err != 0) { store64(out_err, agnosai_error_scheduling(str_from("could not start the crew's thread"))); }

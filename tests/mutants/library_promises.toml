@@ -1,0 +1,293 @@
+# What 2.8.6 broke on purpose in what the library promises as the server does: a crew's place in the queue, the check of a
+# hint, the scorer's warning, and the rest of a crew in a `Crew` manifest. Run with
+# `scripts/mutants.py tests/mutants/library_promises.toml`.
+
+[[mutant]]
+name = "place: a left one keeps its permit"
+file = "src/semaphore.cyr"
+suites = ["semaphore"]
+old = '''if (_agnosai_semaphore_give_up(s, node) == 1) { return agnosai_semaphore_release(s); }'''
+new = '''_agnosai_semaphore_give_up(s, node);'''
+
+[[mutant]]
+name = "place: a left one stays queued"
+file = "src/semaphore.cyr"
+suites = ["semaphore"]
+old = '''if (_agnosai_semaphore_give_up(s, node) == 1) { return'''
+new = '''if (load64(node + AGN_SEMW_GRANTED) == 1) { return'''
+
+[[mutant]]
+name = "place: not counted"
+file = "src/semaphore.cyr"
+suites = ["semaphore"]
+old = '''store64(s + AGN_SEM_WAITING, load64(s + AGN_SEM_WAITING) + 1);'''
+new = '''store64(s + AGN_SEM_WAITING, load64(s + AGN_SEM_WAITING));'''
+
+[[mutant]]
+name = "place: a free permit is not taken"
+file = "src/semaphore.cyr"
+suites = ["semaphore"]
+old = '''        store64(s + AGN_SEM_FREE, load64(s + AGN_SEM_FREE) - 1);
+        store64(node'''
+new = '''        store64(node'''
+
+[[mutant]]
+name = "submit: the thread takes its own place"
+file = "src/orchestrator/orchestrator.cyr"
+suites = ["orch_caps"]
+old = '''fn _agnosai_orch_launch(o, spec, runner, out_err): i64 {
+    var crew_id = agnosai_crew_id(spec);
+    var job = alloc_via(agnosai_crew_alloc(spec), AGN_OJ_SIZE);
+    store64(job + AGN_OJ_ORCH, o);
+    store64(job + AGN_OJ_RUNNER, runner);
+    store64(job + AGN_OJ_CREW_ID, crew_id);
+    store64(job + AGN_OJ_NAME, agnosai_crew_name(spec));
+
+    # ⚠ **Its place in the queue, before this returns (2.8.6)**, so crews submitted in turn get their turns in
+    # that order. Through 2.8.5 its thread took it, and of two submitted one after the other the second's could
+    # get there first: four runs in ten on a busy machine.
+    var sem = load64(o + AGN_OR_CREW_SEM);
+    agnosai_semaphore_join(sem, job + AGN_OJ_PLACE);
+    if (thread_create_detached(&_agnosai_orch_submit_thread, job) == 0) {
+'''
+new = '''fn _agnosai_orch_submit_late(job): i64 {
+    _agnosai_orch_finish_err(load64(job + AGN_OJ_ORCH), load64(job + AGN_OJ_RUNNER), load64(job + AGN_OJ_CREW_ID),
+      load64(job + AGN_OJ_NAME), 0);
+    return 0;
+}
+
+fn _agnosai_orch_launch(o, spec, runner, out_err): i64 {
+    var crew_id = agnosai_crew_id(spec);
+    var job = alloc_via(agnosai_crew_alloc(spec), AGN_OJ_SIZE);
+    store64(job + AGN_OJ_ORCH, o);
+    store64(job + AGN_OJ_RUNNER, runner);
+    store64(job + AGN_OJ_CREW_ID, crew_id);
+    store64(job + AGN_OJ_NAME, agnosai_crew_name(spec));
+
+    # ⚠ **Its place in the queue, before this returns (2.8.6)**, so crews submitted in turn get their turns in
+    # that order. Through 2.8.5 its thread took it, and of two submitted one after the other the second's could
+    # get there first: four runs in ten on a busy machine.
+    var sem = load64(o + AGN_OR_CREW_SEM);
+    store64(job + AGN_OJ_PLACE, 0);
+    if (thread_create_detached(&_agnosai_orch_submit_late, job) == 0) {
+'''
+
+[[mutant]]
+name = "submit: a crew with no thread keeps its place"
+file = "src/orchestrator/orchestrator.cyr"
+suites = ["orch_caps"]
+old = '''        agnosai_semaphore_leave(sem, job + AGN_OJ_PLACE);
+'''
+new = ''''''
+
+[[mutant]]
+name = "warning: a hint is called context"
+file = "src/orchestrator/scoring.cyr"
+suites = ["orch_scoring"]
+old = '''{ from = "hint"; }'''
+new = '''{ from = "context"; }'''
+
+[[mutant]]
+name = "warning: any hint is the tools"
+file = "src/orchestrator/scoring.cyr"
+suites = ["orch_scoring"]
+old = '''if (map_get(hints, AGN_JK_REQUIRED_TOOLS) != 0) {'''
+new = '''if (1 == 1) {'''
+
+[[mutant]]
+name = "warning: names no task"
+file = "src/orchestrator/scoring.cyr"
+suites = ["orch_scoring"]
+old = '''agnosai_log_fields_start(&f, agnosai_task_id(task));'''
+new = '''agnosai_log_fields_start(&f, agnosai_task_description(task));'''
+
+[[mutant]]
+name = "check: any name is a hint"
+file = "src/task_hint.cyr"
+suites = ["task_hint"]
+old = '''return agnosai_refuse_name(why, "no hint is called \"", key, "\"");'''
+new = '''return 1;'''
+
+[[mutant]]
+name = "check: a group is asked for as a trait"
+file = "src/task_hint.cyr"
+suites = ["task_hint"]
+old = '''{ return _agnosai_hint_group_ok(value, why); }'''
+new = '''{ return _agnosai_hint_trait_ok(value, why); }'''
+
+[[mutant]]
+name = "check: gpu unchecked"
+file = "src/task_hint.cyr"
+suites = ["task_hint"]
+old = '''{ return _agnosai_hint_gpu_ok(value, why); }'''
+new = '''{ return 1; }'''
+
+[[mutant]]
+name = "check: domain unchecked"
+file = "src/task_hint.cyr"
+suites = ["task_hint"]
+old = '''{ return _agnosai_hint_domain_ok(value, why); }'''
+new = '''{ return 1; }'''
+
+[[mutant]]
+name = "check: domain one shorter"
+file = "src/task_hint.cyr"
+suites = ["task_hint"]
+old = '''AGNOSAI_TASK_HINT_MAX_DOMAIN_LEN = 10000;'''
+new = '''AGNOSAI_TASK_HINT_MAX_DOMAIN_LEN = 9999;'''
+
+[[mutant]]
+name = "write: a task's budget dropped"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''    _agnosai_crd_put_budget(obj, load64(t + AGN_TCRD_MAX_TOKENS), load64(t + AGN_TCRD_MAX_COST));
+'''
+new = ''''''
+
+[[mutant]]
+name = "write: the crew's budget dropped"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''    _agnosai_crd_put_budget(obj, load64(s + AGN_CSPC_MAX_TOKENS), load64(s + AGN_CSPC_MAX_COST));
+'''
+new = ''''''
+
+[[mutant]]
+name = "write: a false is written"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''if (b != 0) { bayan_json_v_obj_set(obj, str_from(key), bayan_json_v_bool_new(1)); }'''
+new = '''bayan_json_v_obj_set(obj, str_from(key), bayan_json_v_bool_new(b));'''
+
+[[mutant]]
+name = "write: a string not set is written"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''if (s != 0) { bayan_json_v_obj_set(obj, str_from(key), bayan_json_v_str_new(s)); }'''
+new = '''bayan_json_v_obj_set(obj, str_from(key), _agnosai_opt_str_to_value(s));'''
+
+[[mutant]]
+name = "write: hardware as a definition spells it"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''_agnosai_crd_camel_members(agnosai_hw_requirement_to_value(load64(a + AGN_ACRD_HARDWARE)))'''
+new = '''agnosai_hw_requirement_to_value(load64(a + AGN_ACRD_HARDWARE))'''
+
+[[mutant]]
+name = "write: a hint as a request spells it"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''bayan_json_v_obj_set(obj, _agnosai_crd_camel(key, str_len(key)), asked);'''
+new = '''bayan_json_v_obj_set(obj, key, asked);'''
+
+[[mutant]]
+name = "write: no memory is written"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''if (load64(a + AGN_ACRD_GPU_MEMORY_MIN_MB) != AGNOSAI_NO_LIMIT) {'''
+new = '''if (1 == 1) {'''
+
+[[mutant]]
+name = "write: no concurrency is written"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''if (load64(s + AGN_CSPC_MAX_CONCURRENCY) != 0) {'''
+new = '''if (1 == 1) {'''
+
+[[mutant]]
+name = "read: a hint unchecked"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''if (agnosai_task_hint_check(_agnosai_hint_key(h), asked, why) == 0) { return _agnosai_crd_respell(why); }'''
+new = ''''''
+
+[[mutant]]
+name = "read: hardware unchecked"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''if (agnosai_hw_requirement_check(h, why) == 0) { return _agnosai_crd_respell(why); }'''
+new = ''''''
+
+[[mutant]]
+name = "read: a personality refused is left out"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''if (agnosai_personality_read_why(p, &pers, why) == 0) { return 0; }'''
+new = '''if (agnosai_personality_read_why(p, &pers, why) == 0) { return 1; }'''
+
+[[mutant]]
+name = "read: a null is a value"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''    if (m == 0 || bayan_json_v_is_null(m) == 1) { return 0; }
+    return m;
+}
+
+# Copy what'''
+new = '''    return m;
+}
+
+# Copy what'''
+
+[[mutant]]
+name = "read: an empty name taken"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''if (load64(out) == 0 || str_len(load64(out)) > 0) { return 1; }'''
+new = '''return 1;'''
+
+[[mutant]]
+name = "read: none at once taken"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''bayan_json_v_int(mc) < 1) {'''
+new = '''bayan_json_v_int(mc) < 0) {'''
+
+[[mutant]]
+name = "read: no memory is none needed"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''_agnosai_opt_int_field(v, "gpuMemoryMinMb"));'''
+new = '''_agnosai_int_field(v, "gpuMemoryMinMb", 0));'''
+
+[[mutant]]
+name = "read: required taken for preferred"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''agnosai_agent_crd_spec_with_gpu(a, _agnosai_bool_field(v, "gpuRequired"),'''
+new = '''agnosai_agent_crd_spec_with_gpu(a, _agnosai_bool_field(v, "gpuPreferred"),'''
+
+[[mutant]]
+name = "why: spelled as a request's"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''store64(why + AGN_RF_TEXT, _agnosai_crd_camel(said, n));'''
+new = ''''''
+
+[[mutant]]
+name = "why: every word respelled"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''store64(why + AGN_RF_TEXT, _agnosai_crd_camel(said, n));'''
+new = '''store64(why + AGN_RF_TEXT, _agnosai_crd_camel(said, str_len(said)));'''
+
+[[mutant]]
+name = "why: which task is not said"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''return agnosai_refusal_within(why, "tasks[", i, "].");'''
+new = '''return 0;'''
+
+[[mutant]]
+name = "why: which agent is not said"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''return agnosai_refusal_within(why, "agents[", i, "].");'''
+new = '''return 0;'''
+
+[[mutant]]
+name = "why: the spec is not said"
+file = "src/definitions/k8s_crd.cyr"
+suites = ["definitions_crew_manifest"]
+old = '''return agnosai_refusal_before(why, "spec.");'''
+new = '''return 0;'''

@@ -8,16 +8,17 @@
 # **First come, first served.** A waiter joins a queue, and a release hands its permit straight to
 # the oldest waiter rather than putting it back for anyone to take. So a caller that arrives while
 # others wait queues behind them even if a permit has just come free, and no waiter can be passed
-# over for good, however busy the semaphore is. A crew that reached the queue earlier runs earlier: each gets
-# there on its own thread, so two submitted at once may do so in either order.
+# over for good, however busy the semaphore is. A place can be taken before there is anyone to wait in it
+# (`agnosai_semaphore_join`, 2.8.6), so crews submitted in turn run in that order, though each waits on a
+# thread of its own.
 #
 # **A waiter may give up**, at a deadline or when a word it names turns nonzero, and gives up
 # nothing it did not hold: it leaves the queue under the lock, so a permit cannot be handed to a
 # waiter that has gone. A waiter that a release reached first holds the permit, and is told so.
 #
-# A waiter's place in the queue is a node on its own stack. ⚠ **A release's grant is its last
-# touch of that node** (`agnosai_done_word_set_value`): once the waiter reads it, it may return and
-# its frame may be reused. The wake reads nothing through the address, so a late one is spurious.
+# A waiter's place in the queue is a node of its own: on its stack, or where whoever joined for it put it. ⚠ **A
+# release's grant is its last touch of that node** (`agnosai_done_word_set_value`): once the waiter reads it, it may
+# return and its frame may be reused. The wake reads nothing through the address, so a late one is spurious.
 #
 # Linux only, as `src/done_word.cyr` is: it parks on `SYS_FUTEX` directly.
 # =========================================================================
@@ -36,7 +37,7 @@ enum AgnosaiSemaphoreOff {
     AGN_SEM_SIZE = 48;
 }
 
-# A waiter's node, on its stack: the word a release grants through, and the next waiter.
+# A waiter's node: the word a release grants through, and the next waiter.
 enum AgnosaiSemaphoreWaiterOff {
     AGN_SEMW_GRANTED = 0;
     AGN_SEMW_NEXT = 8;
@@ -117,33 +118,41 @@ fn _agnosai_semaphore_unlink_locked(s, node): i64 {
     return 0;
 }
 
-# Take a permit, waiting in turn for one, until `deadline_ns` (`clock_now_ns`, 0 for none) or
-# until the word at `cancel` (0 for none) is nonzero. Returns 1 holding a permit, or 0 holding
-# none.
+# Take a place in the queue, and do not wait (2.8.6). `node` is `AGN_SEMW_SIZE` bytes of the caller's, which have to
+# stay as they are until `agnosai_semaphore_await` or `_leave` has answered for them. Returns 1 when the permit is
+# the caller's at once, or 0 when it is behind others.
 #
-# ⚠ **A 1 means a permit is held even if `cancel` is set by then**: a release may have handed it
-# over as the cancel landed. The caller that sees its cancel after a 1 releases what it holds.
-fn agnosai_semaphore_acquire_until(s, deadline_ns, cancel): i64 {
+# **This is what an order can be given by**: callers that join one after another are served in that order, whenever each
+# comes to wait. Either way `agnosai_semaphore_await` or `agnosai_semaphore_leave` has to follow, once.
+fn agnosai_semaphore_join(s, node): i64 {
     var mtx = load64(s + AGN_SEM_MUTEX);
+    store64(node + AGN_SEMW_NEXT, 0);
     mutex_lock(mtx);
     if (load64(s + AGN_SEM_FREE) > 0 && load64(s + AGN_SEM_HEAD) == 0) {
         store64(s + AGN_SEM_FREE, load64(s + AGN_SEM_FREE) - 1);
+        store64(node + AGN_SEMW_GRANTED, 1);
         mutex_unlock(mtx);
         return 1;
     }
-    var node: i64[2];
-    store64(&node + AGN_SEMW_GRANTED, 0);
-    store64(&node + AGN_SEMW_NEXT, 0);
+    store64(node + AGN_SEMW_GRANTED, 0);
     var tail = load64(s + AGN_SEM_TAIL);
-    if (tail == 0) { store64(s + AGN_SEM_HEAD, &node); }
-    else { store64(tail + AGN_SEMW_NEXT, &node); }
-    store64(s + AGN_SEM_TAIL, &node);
+    if (tail == 0) { store64(s + AGN_SEM_HEAD, node); }
+    else { store64(tail + AGN_SEMW_NEXT, node); }
+    store64(s + AGN_SEM_TAIL, node);
     store64(s + AGN_SEM_WAITING, load64(s + AGN_SEM_WAITING) + 1);
     mutex_unlock(mtx);
+    return 0;
+}
 
+# Wait for the permit `node` joined for, until `deadline_ns` (`clock_now_ns`, 0 for none) or until the word at `cancel`
+# (0 for none) is nonzero. Returns 1 holding a permit, or 0 holding none and out of the queue. On any thread, once.
+#
+# ⚠ **A 1 means a permit is held even if `cancel` is set by then**: a release may have handed it
+# over as the cancel landed. The caller that sees its cancel after a 1 releases what it holds.
+fn agnosai_semaphore_await(s, node, deadline_ns, cancel): i64 {
     var ts: i64[2];
     while (1 == 1) {
-        if (atomic_load(&node + AGN_SEMW_GRANTED) != 0) {
+        if (atomic_load(node + AGN_SEMW_GRANTED) != 0) {
             atomic_fence();
             return 1;
         }
@@ -159,31 +168,51 @@ fn agnosai_semaphore_acquire_until(s, deadline_ns, cancel): i64 {
         # The kernel compares the word to 0 as it parks, so a grant that lands before the park
         # reads as EAGAIN and the loop sees it.
         if (wait_ns == 0) {
-            syscall(SYS_FUTEX, &node + AGN_SEMW_GRANTED, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, 0, 0, 0);
+            syscall(SYS_FUTEX, node + AGN_SEMW_GRANTED, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, 0, 0, 0);
         } else {
             store64(&ts, wait_ns / 1000000000);
             store64(&ts + 8, wait_ns % 1000000000);
-            syscall(SYS_FUTEX, &node + AGN_SEMW_GRANTED, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, &ts, 0, 0);
+            syscall(SYS_FUTEX, node + AGN_SEMW_GRANTED, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, &ts, 0, 0);
         }
     }
+    return _agnosai_semaphore_give_up(s, node);
+}
 
-    # Giving up, under the lock, so no release can grant to a node that has left. One that got here
-    # first has granted already, and the permit is this caller's.
+# Take `node` out of the queue: 0, or 1 when a release got to it first and the permit is its caller's.
+#
+# Under the lock, so no release can grant to a node that has left.
+fn _agnosai_semaphore_give_up(s, node): i64 {
+    var mtx = load64(s + AGN_SEM_MUTEX);
     mutex_lock(mtx);
-    if (load64(&node + AGN_SEMW_GRANTED) != 0) {
+    if (load64(node + AGN_SEMW_GRANTED) != 0) {
         mutex_unlock(mtx);
         return 1;
     }
-    _agnosai_semaphore_unlink_locked(s, &node);
+    _agnosai_semaphore_unlink_locked(s, node);
     mutex_unlock(mtx);
     return 0;
+}
+
+# Give up the place `node` joined for, without waiting: for a caller whose waiter will never come. A permit it had been
+# handed goes on to the next.
+fn agnosai_semaphore_leave(s, node): i64 {
+    if (_agnosai_semaphore_give_up(s, node) == 1) { return agnosai_semaphore_release(s); }
+    return 0;
+}
+
+# Take a permit, waiting in turn for one, until `deadline_ns` or `cancel`, as `agnosai_semaphore_await` has them:
+# joining and waiting in one. Returns 1 holding a permit, or 0 holding none.
+fn agnosai_semaphore_acquire_until(s, deadline_ns, cancel): i64 {
+    var node: i64[2];
+    agnosai_semaphore_join(s, &node);
+    return agnosai_semaphore_await(s, &node, deadline_ns, cancel);
 }
 
 # Wake every waiter to look at its word again, without granting anything: call it after setting
 # a word a waiter watches, so the waiter gives up at once rather than at its next poll. A waiter
 # whose word is not set goes back to sleep in its place. Returns how many were woken.
 #
-# Under the lock, so every node it touches is still queued, and so still on its waiter's stack.
+# Under the lock, so every node it touches is still queued, and so still its waiter's.
 fn agnosai_semaphore_wake_waiters(s): i64 {
     var mtx = load64(s + AGN_SEM_MUTEX);
     mutex_lock(mtx);

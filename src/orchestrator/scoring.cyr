@@ -46,6 +46,9 @@
 
 # One log event, with this module's target and its span (ADR 042).
 include "src/log.cyr"
+include "src/log_fields.cyr"
+# The names a task asks by, and the lookups of a trait and a group.
+include "src/task_hint.cyr"
 
 # The oracle's five weights. They sum to exactly 1.0.
 fn agnosai_weight_tool_coverage(): i64 {
@@ -72,21 +75,6 @@ fn agnosai_weight_personality(): i64 {
     return f64_div(f64_from(15), f64_from(100));
 }
 
-# The keys the scorer reads of a task, minted once at startup.
-#
-# Each component used to `str_from` its key on every call (complexity its
-# "medium" default too), and the domain compare copied the task's domain into a
-# C string: up to six global allocations per agent scored, which nothing freed.
-# These are read-only `map_get` probes, so a process-lifetime `Str` is all they
-# need — the `core/json.cyr` hoisting rule, applied because this is the crew
-# runner's per-task path (`benches/orch.bcyr` `score_agent_*`, `rank_agents_*`).
-var AGN_JK_REQUIRED_TOOLS = str_from("required_tools");
-var AGN_JK_COMPLEXITY = str_from("complexity");
-var AGN_JK_GPU_REQUIRED = str_from("gpu_required");
-var AGN_JK_DOMAIN = str_from("domain");
-var AGN_JK_PERSONALITY_GROUP = str_from("personality_group");
-var AGN_JK_PERSONALITY_TRAIT = str_from("personality_trait");
-
 # What `task` asks for under `key`: its hint, else what its context holds there, or 0 for neither.
 fn _agnosai_scoring_ask(task, key: Str): i64 {
     var hints = agnosai_task_hints(task);
@@ -98,22 +86,6 @@ fn _agnosai_scoring_ask(task, key: Str): i64 {
     var ctx = agnosai_task_context(task);
     if (ctx == 0 || map_size(ctx) == 0) { return 0; }
     return map_get(ctx, key);
-}
-
-# Case-insensitive ASCII compare of a Str against a C string — the oracle's
-# `eq_ignore_ascii_case`.
-fn _agnosai_scoring_ieq(s: Str, c): i64 {
-    var n = str_len(s);
-    if (n != strlen(c)) { return 0; }
-    var d = str_data(s);
-    for (var i = 0; i < n; i = i + 1) {
-        var a = load8(d + i) & 255;
-        var b = load8(c + i) & 255;
-        if (a >= 65 && a <= 90) { a = a + 32; }
-        if (b >= 65 && b <= 90) { b = b + 32; }
-        if (a != b) { return 0; }
-    }
-    return 1;
 }
 
 # Map a complexity string to a level: low or simple = 1, high or complex = 3, anything else = 2.
@@ -128,23 +100,31 @@ fn _agnosai_scoring_ieq(s: Str, c): i64 {
 fn agnosai_complexity_level(s: Str): i64 {
     var n = str_len(s);
     if (n == 3) {
-        if (_agnosai_scoring_ieq(s, "low") == 1) { return 1; }
+        if (_agnosai_hint_ieq(s, "low") == 1) { return 1; }
     } elif (n == 4) {
-        if (_agnosai_scoring_ieq(s, "high") == 1) { return 3; }
+        if (_agnosai_hint_ieq(s, "high") == 1) { return 3; }
     } elif (n == 6) {
-        if (_agnosai_scoring_ieq(s, "simple") == 1) { return 1; }
+        if (_agnosai_hint_ieq(s, "simple") == 1) { return 1; }
     } elif (n == 7) {
-        if (_agnosai_scoring_ieq(s, "complex") == 1) { return 3; }
+        if (_agnosai_hint_ieq(s, "complex") == 1) { return 3; }
     }
     return 2;
 }
 
-# The oracle's `warn!` for a malformed required_tools. Its text says "context", as the oracle's did,
-# for a hint too.
-fn _agnosai_scoring_warn_tools(): i64 {
+# The oracle's `warn!` for a malformed required_tools. It named no task, and said `context` of a hint too: since
+# 2.8.6 it says which task, and which of the two held it.
+fn _agnosai_scoring_warn_tools(task): i64 {
     if (sakshi_get_level() < SK_WARN) { return 0; }
-    agnosai_log_kv("agnosai::orchestrator::scoring", 0, SK_WARN, "task has malformed required_tools context", 41,
-      "field", 5, "required_tools", 14);
+    var from = "context";
+    var hints = agnosai_task_hints(task);
+    if (hints != 0) {
+        if (map_get(hints, AGN_JK_REQUIRED_TOOLS) != 0) { from = "hint"; }
+    }
+    var f[AGNOSAI_LOG_FIELDS_BYTES];
+    var n = agnosai_log_fields_start(&f, agnosai_task_id(task));
+    n = agnosai_log_field_cstr(&f, n, "from", from);
+    agnosai_log_kv("agnosai::orchestrator::scoring", 0, SK_WARN, "task has malformed required_tools", 33, "task_id", 7,
+      &f, n);
     return 0;
 }
 
@@ -183,7 +163,7 @@ fn _agnosai_extract_required_tools_a(a, task): i64 {
     var val = _agnosai_scoring_ask(task, AGN_JK_REQUIRED_TOOLS);
     if (val == 0) { return 0; }
     if (bayan_json_v_is_arr(val) == 0) {
-        _agnosai_scoring_warn_tools();
+        _agnosai_scoring_warn_tools(task);
         return 0;
     }
 
@@ -192,7 +172,7 @@ fn _agnosai_extract_required_tools_a(a, task): i64 {
     for (var i = 0; i < bayan_json_v_arr_len(val); i = i + 1) {
         var e = bayan_json_v_arr_get(val, i);
         if (e == 0 || bayan_json_v_is_str(e) == 0) {
-            _agnosai_scoring_warn_tools();
+            _agnosai_scoring_warn_tools(task);
             return 0;
         }
         if (vec_push_a(a, out, bayan_json_v_str(e)) < 0) { return 0 - 1; }
@@ -276,27 +256,6 @@ fn agnosai_domain_score(agent, task): i64 {
     return f64_from(0);
 }
 
-# The member of `n` whose name, as `name_of` gives it, is the string `v` in any case; -1 for none, or
-# for a `v` that is no string.
-fn _agnosai_scoring_member(v, name_of, n): i64 {
-    if (v == 0 || bayan_json_v_is_str(v) == 0) { return 0 - 1; }
-    var s = bayan_json_v_str(v);
-    for (var i = 0; i < n; i = i + 1) {
-        if (_agnosai_scoring_ieq(s, fncall1(name_of, i)) == 1) { return i; }
-    }
-    return 0 - 1;
-}
-
-# The trait `v` names, a `BHV_TRAIT_KIND_*`, or -1 for a name bhava does not have. In any case.
-fn _agnosai_scoring_trait(v): i64 {
-    return _agnosai_scoring_member(v, &bhv_trait_kind_str, AGN_PERSONALITY_TRAITS);
-}
-
-# The group of traits `v` names, or -1 for a name bhava does not have. In any case.
-fn _agnosai_scoring_group(v): i64 {
-    return _agnosai_scoring_member(v, &bhv_trait_group_str, BHV_TRAIT_GROUP_COUNT);
-}
-
 # Personality fit, 0.0 to 1.0: how high the agent's profile stands in what the task asks for.
 # `personality_trait` names one trait (`precision`, `risk_tolerance`), `personality_group` a group of them
 # (`social`, `cognitive`, `behavioral`, `professional`), whose average it takes. A trait wins over a
@@ -313,12 +272,12 @@ fn agnosai_personality_score(agent, task): i64 {
 
     var kinds: i64[4];
     var n = 0;
-    var kind = _agnosai_scoring_trait(_agnosai_scoring_ask(task, AGN_JK_PERSONALITY_TRAIT));
+    var kind = _agnosai_hint_trait(_agnosai_scoring_ask(task, AGN_JK_PERSONALITY_TRAIT));
     if (kind >= 0) {
         kinds[0] = kind;
         n = 1;
     } else {
-        n = bhv_trait_group_traits(_agnosai_scoring_group(_agnosai_scoring_ask(task, AGN_JK_PERSONALITY_GROUP)),
+        n = bhv_trait_group_traits(_agnosai_hint_group(_agnosai_scoring_ask(task, AGN_JK_PERSONALITY_GROUP)),
           &kinds);
     }
     if (n == 0) { return half; }

@@ -49,7 +49,7 @@ Two things this does **not** change:
   binary.
 
 Port-local modules with no `rust-old/` counterpart (`units`, `order`, `id`,
-`guarded_fetch`, `chan_lossy`, `arena_pool`, `mapped_arena`, `crew_arena`, `done_word`, `log_fields`, `semaphore`, `tls_permit`, `handoff`, `crew_log`, `http_headers`, `jcs`, `a2a_v1`, `shutdown`, `log`, `personality`, `refusal`) stay at `src/` root — the directory tree means
+`guarded_fetch`, `chan_lossy`, `arena_pool`, `mapped_arena`, `crew_arena`, `done_word`, `log_fields`, `semaphore`, `tls_permit`, `handoff`, `crew_log`, `http_headers`, `jcs`, `a2a_v1`, `shutdown`, `log`, `personality`, `refusal`, `task_hint`) stay at `src/` root — the directory tree means
 "this mirrors rust-old", and inventing a home for them would dilute that.
 
 Anything walking `src/` must recurse: `find src -name '*.cyr'`, not `src/*.cyr`,

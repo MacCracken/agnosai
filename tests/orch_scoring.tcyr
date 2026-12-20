@@ -88,6 +88,57 @@ fn _t_person(a, kind): i64 {
     return a;
 }
 
+# The last `task has malformed required_tools` line: the field it names the task with, and its text.
+var _t_warned = 0;
+var _t_warnings = 0;
+
+fn _t_warn_hook(ts, level, category, msg, msg_len, fields): i64 {
+    if (fields == 0 || msg_len != 33 || memeq(msg, "task has malformed required_tools", 33) == 0) { return 0; }
+    _t_warnings = _t_warnings + 1;
+    for (var i = 0; i < load64(fields); i = i + 1) {
+        var kp = fields + 8 + i * 32;
+        if (load64(kp + 8) == 7 && memeq(load64(kp), "task_id", 7) == 1) {
+            _t_warned = str_clone(str_new(load64(kp + 16), load64(kp + 24)));
+        }
+    }
+    return 0;
+}
+
+# Whether reading the tools of `task` warns once, naming it and `from`.
+fn _t_warns(task, from): i64 {
+    var was = sakshi_get_level();
+    sakshi_set_level(SK_WARN);
+    sakshi_set_emit_hook(&_t_warn_hook);
+    _t_warned = 0;
+    _t_warnings = 0;
+    agnosai_extract_required_tools(task);
+    sakshi_clear_emit_hook();
+    sakshi_set_level(was);
+    if (_t_warnings != 1 || _t_warned == 0) { return 0; }
+    var sb = str_builder_new();
+    str_builder_add(sb, agnosai_task_id(task));
+    str_builder_add_cstr(sb, " from=");
+    str_builder_add_cstr(sb, from);
+    return str_eq(_t_warned, str_builder_build(sb));
+}
+
+fn _t_warning_suite(): i64 {
+    test_group("the warning of a malformed required_tools says which task, and where it was said");
+    var bad = bayan_json_v_parse(str_from("[\"lint\",7]"));
+    var word = bayan_json_v_parse(str_from("\"lint\""));
+    assert_eq(_t_warns(_t_task("{\"required_tools\":[\"lint\",7]}"), "context"), 1, "in its context");
+    assert_eq(_t_warns(agnosai_task_with_hint(_t_task("{}"), str_from("required_tools"), bad), "hint"), 1,
+      "as a hint");
+    assert_eq(_t_warns(agnosai_task_with_hint(_t_task("{}"), str_from("required_tools"), word), "hint"), 1,
+      "and as a hint that is no list");
+    assert_eq(_t_warns(agnosai_task_with_hint(_t_task("{\"required_tools\":[\"lint\"]}"), str_from("required_tools"),
+          bad), "hint"), 1, "the hint is the one scored, so it is the one named");
+    assert_eq(_t_warns(agnosai_task_with_hint(_t_task("{\"required_tools\":[7]}"), str_from("domain"), word),
+        "context"), 1, "another hint is not it");
+    assert_eq(_t_warns(_t_task("{\"required_tools\":[\"lint\"]}"), "context"), 0, "a list that is one does not warn");
+    return 0;
+}
+
 fn _t_hints_suite(): i64 {
     test_group("a hint is scored as a context value is (ADR 044)");
     var roster = vec_new();
@@ -724,6 +775,7 @@ fn main() {
     assert_eq(sweeps, 0, "no exhausted allocation, anywhere, yields a partial explanation");
 
     _t_hints_suite();
+    _t_warning_suite();
     return assert_summary();
 }
 

@@ -34,7 +34,9 @@ does not have is ignored. None of it shows in the answer.
   lookup, so the two cannot come to disagree. A null is an absent hint. The limits are 422 too, where a description that is too
   long is a 400: a hint is refused in one place, for any reason.
 - **They rank, and do not gate.** A tool no agent holds costs every agent the same, and the task still runs.
-- **In the library it is `agnosai_task_with_hint`.** A context value under one of the six names is scored as it was and is
+- **In the library it is `agnosai_task_with_hint`**, which keeps what it is given. (Since 2.8.6 the route's check is
+  `agnosai_task_hint_check`, for a library caller too, and the trait and group lookups are the scorer's and the check's in one
+  place, `src/task_hint.cyr`.) A context value under one of the six names is scored as it was and is
   still shown to the model, so no consumer's prompt changes. With both, the hint is scored.
 - **A task's JSON has `hints` when it has some**, and then only. A crew's log is made of it, so a crew that resumes picks the
   agents it would have. Hints there that are not an object refuse the task, as a malformed budget does.

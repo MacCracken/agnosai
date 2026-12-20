@@ -196,6 +196,80 @@ fn _t_deadline_and_cancel(): i64 {
     return 0;
 }
 
+# What a waiter for a place someone else took is handed: `_T_ARG` is the place.
+fn _t_take_place(j): i64 {
+    var s = load64(j + _T_SEM);
+    store64(j + _T_GOT, agnosai_semaphore_await(s, load64(j + _T_ARG), 0, 0));
+    store64(j + _T_ORDER, atomic_fetch_add(&_t_turn, 1));
+    agnosai_semaphore_release(s);
+    agnosai_done_word_set(j + _T_DONE);
+    return 0;
+}
+
+fn _t_places(): i64 {
+    test_group("a place is taken by joining, whoever waits in it and whenever");
+    var s = agnosai_semaphore_new(1);
+    var first: i64[2];
+    assert_eq(agnosai_semaphore_join(s, &first), 1, "the first to join a free one has its permit at once");
+    assert_eq(agnosai_semaphore_available(s), 0, "before it waits for it");
+    assert_eq(agnosai_semaphore_waiting(s), 0, "and nobody is queued");
+    assert_eq(agnosai_semaphore_await(s, &first, 0, 0), 1, "waiting for it says so");
+
+    # Six places, taken here in order. Their waiters come last place first, each well after the one before.
+    var n = 6;
+    var places = alloc(n * AGN_SEMW_SIZE);
+    for (var i = 0; i < n; i = i + 1) {
+        assert_eq(agnosai_semaphore_join(s, places + i * AGN_SEMW_SIZE), 0, "a place behind the holder");
+        assert_eq(agnosai_semaphore_waiting(s), i + 1, "is counted as it is taken");
+    }
+    atomic_store(&_t_turn, 0);
+    var jobs: i64[6];
+    for (var k = n - 1; k >= 0; k = k - 1) {
+        jobs[k] = _t_job(s, places + k * AGN_SEMW_SIZE);
+        assert_neq(thread_create_detached(&_t_take_place, jobs[k]), 0, "its waiter comes later");
+        sleep_ms(2);
+    }
+    agnosai_semaphore_release(s);
+    for (var d = 0; d < n; d = d + 1) {
+        agnosai_done_word_wait(jobs[d] + _T_DONE);
+        assert_eq(load64(jobs[d] + _T_GOT), 1, "each gets its permit");
+        assert_eq(load64(jobs[d] + _T_ORDER), d, "in the order the places were taken");
+    }
+    assert_eq(agnosai_semaphore_available(s), 1, "and all are given back");
+    return 0;
+}
+
+fn _t_leave(): i64 {
+    test_group("a place nobody will wait in is left");
+    var s = agnosai_semaphore_new(1);
+    var a: i64[2];
+    var b: i64[2];
+    var c: i64[2];
+    agnosai_semaphore_join(s, &a);
+    agnosai_semaphore_join(s, &b);
+    agnosai_semaphore_join(s, &c);
+    agnosai_semaphore_leave(s, &b);
+    assert_eq(agnosai_semaphore_waiting(s), 1, "one that left is not counted");
+    agnosai_semaphore_release(s);
+    assert_eq(agnosai_semaphore_await(s, &c, clock_now_ns() + 30000000000, 0), 1, "and the turn goes past it");
+    assert_eq(agnosai_semaphore_waiting(s), 0, "to the last in the queue");
+
+    # One that had been handed the permit passes it on, to the next or back.
+    agnosai_semaphore_join(s, &a);
+    agnosai_semaphore_join(s, &b);
+    agnosai_semaphore_release(s);
+    agnosai_semaphore_leave(s, &a);
+    assert_eq(agnosai_semaphore_await(s, &b, clock_now_ns() + 30000000000, 0), 1,
+      "a permit given to a place that is left goes to the next");
+    agnosai_semaphore_release(s);
+    assert_eq(agnosai_semaphore_available(s), 1, "and is free once that is done");
+    assert_eq(agnosai_semaphore_join(s, &a), 1, "one taken at once");
+    agnosai_semaphore_leave(s, &a);
+    assert_eq(agnosai_semaphore_available(s), 1, "is free again when its place is left");
+    assert_eq(agnosai_semaphore_release(s), 0 - 1, "and nothing more is held");
+    return 0;
+}
+
 fn _t_handoff(): i64 {
     test_group("a release hands its permit to the oldest waiter");
     var s = agnosai_semaphore_new(1);
@@ -286,6 +360,8 @@ fn main(): i64 {
     alloc_init();
     _t_counts();
     _t_deadline_and_cancel();
+    _t_places();
+    _t_leave();
     _t_handoff();
     _t_fifo();
     _t_contended();

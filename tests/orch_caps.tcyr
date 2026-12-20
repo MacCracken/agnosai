@@ -162,11 +162,9 @@ fn test_turns(): i64 {
     assert_eq(_t_wait_pending(g, 2), 2, "both run, each to its reviewer");
     assert_eq(_t_free(o), 0, "holding both turns");
     assert_neq(agnosai_orchestrator_submit_crew(o, c), 0, "a third is submitted");
-    # A crew joins the queue from its own thread, so one submitted right after another may get there first. The order
-    # this checks is the queue's.
-    assert_eq(_t_wait_queued(o, 1), 1, "and waits");
+    assert_eq(agnosai_orchestrator_crews_queued(o), 1, "and is in the queue as that returns");
     assert_neq(agnosai_orchestrator_submit_crew(o, d), 0, "and a fourth");
-    assert_eq(_t_wait_queued(o, 2), 2, "and both wait");
+    assert_eq(agnosai_orchestrator_crews_queued(o), 2, "behind it");
     sleep_ms(30);
     assert_eq(agnosai_approval_gate_pending_count(g), 2, "neither runs while the first two hold their turns");
     assert_eq(_t_status(o, agnosai_crew_id(c)), AGNOSAI_CREW_PENDING, "the third reads pending");
@@ -207,26 +205,24 @@ fn test_turns(): i64 {
     return 0;
 }
 
+# How many crews are submitted at once, for one turn at a time.
+const _T_BURST = 24;
+
 fn test_first_come(): i64 {
     test_group("waiting crews run in the order they came");
     var o = agnosai_orchestrator_new(_t_budget(1));
     var g = agnosai_orchestrator_approval_gate(o);
-    var names = vec_new();
-    vec_push(names, "fifo-0");
-    vec_push(names, "fifo-1");
-    vec_push(names, "fifo-2");
-    vec_push(names, "fifo-3");
     var specs = vec_new();
-    for (var i = 0; i < 4; i = i + 1) {
-        var s = _t_crew(vec_get(names, i), AGNOSAI_RISK_HIGH);
-        vec_push(specs, s);
-        agnosai_orchestrator_submit_crew(o, s);
-        # Each is in the queue before the next comes, so the order they came is known.
-        if (i == 0) { _t_wait_pending(g, 1); }
-        else { _t_wait_queued(o, i); }
+    for (var i = 0; i < _T_BURST; i = i + 1) { vec_push(specs, _t_crew("fifo", AGNOSAI_RISK_HIGH)); }
+    # One after another, with nothing waited for between them: each has its place as its submit returns (2.8.6).
+    var placed = 1;
+    for (var p = 0; p < _T_BURST; p = p + 1) {
+        agnosai_orchestrator_submit_crew(o, vec_get(specs, p));
+        if (_t_free(o) != 0 || agnosai_orchestrator_crews_queued(o) != p) { placed = 0; }
     }
+    assert_eq(placed, 1, "a crew has its turn, or its place in the queue, when its submit returns");
     var in_order = 1;
-    for (var k = 0; k < 4; k = k + 1) {
+    for (var k = 0; k < _T_BURST; k = k + 1) {
         _t_wait_pending(g, 1);
         var tid = _t_only_pending(g);
         if (tid == 0 || str_eq(tid, _t_task_of(vec_get(specs, k))) == 0) { in_order = 0; }
@@ -235,6 +231,84 @@ fn test_first_come(): i64 {
     }
     assert_eq(in_order, 1, "each crew got its turn in the order it was submitted");
     assert_eq(agnosai_orchestrator_crews_queued(o), 0, "and none is left waiting");
+    return 0;
+}
+
+# A crew whose thread cannot start gives up the place it was submitted into, and its turn if it had that.
+#
+# ⚠ With no address space to grow into, the new thread has no stack, and everything else fits in what is mapped.
+var _T_RLIMIT_AS = 9;
+var _T_SYS_GETRLIMIT = 97;
+var _T_SYS_SETRLIMIT = 160;
+
+fn _t_submit_with_no_room(o, spec): i64 {
+    var was: i64[2];
+    var now: i64[2];
+    syscall(_T_SYS_GETRLIMIT, _T_RLIMIT_AS, &was);
+    store64(&now, 4096);
+    store64(&now + 8, load64(&was + 8));
+    syscall(_T_SYS_SETRLIMIT, _T_RLIMIT_AS, &now);
+    var id = agnosai_orchestrator_submit_crew(o, spec);
+    syscall(_T_SYS_SETRLIMIT, _T_RLIMIT_AS, &was);
+    return id;
+}
+
+fn test_never_started(): i64 {
+    test_group("a crew whose thread cannot start leaves the queue");
+    var o = agnosai_orchestrator_new(_t_budget(1));
+    var g = agnosai_orchestrator_approval_gate(o);
+    var lost = _t_crew("never-0", AGNOSAI_RISK_HIGH);
+    assert_eq(_t_submit_with_no_room(o, lost), 0, "a crew with no thread is not submitted");
+    assert_eq(_t_status(o, agnosai_crew_id(lost)), AGNOSAI_CREW_FAILED, "and ends failed");
+    assert_eq(_t_free(o), 1, "the turn it had been given is free");
+
+    var runs = _t_crew("never-1", AGNOSAI_RISK_HIGH);
+    var after = _t_crew("never-2", AGNOSAI_RISK_HIGH);
+    var queued = _t_crew("never-3", AGNOSAI_RISK_HIGH);
+    assert_neq(agnosai_orchestrator_submit_crew(o, runs), 0, "the next crew runs");
+    assert_eq(_t_submit_with_no_room(o, queued), 0, "one behind it cannot start either");
+    assert_eq(agnosai_orchestrator_crews_queued(o), 0, "and is not left in the queue");
+    assert_neq(agnosai_orchestrator_submit_crew(o, after), 0, "the one after it is");
+    _t_wait_pending(g, 1);
+    agnosai_approval_submit_decision(g, _t_task_of(runs), AGNOSAI_APPROVAL_APPROVED);
+    _t_wait_status(o, agnosai_crew_id(runs), AGNOSAI_CREW_COMPLETED);
+    _t_wait_pending(g, 1);
+    agnosai_approval_submit_decision(g, _t_task_of(after), AGNOSAI_APPROVAL_APPROVED);
+    assert_eq(_t_wait_status(o, agnosai_crew_id(after), AGNOSAI_CREW_COMPLETED), AGNOSAI_CREW_COMPLETED,
+      "and gets the turn, past the place that was left");
+    return 0;
+}
+
+# Crews cancelled as soon as they are submitted, whether or not their threads have come to wait, leave the rest in
+# order.
+fn test_cancelled_in_the_burst(): i64 {
+    test_group("a crew cancelled as it is submitted leaves the rest in their order");
+    var o = agnosai_orchestrator_new(_t_budget(1));
+    var g = agnosai_orchestrator_approval_gate(o);
+    var specs = vec_new();
+    for (var i = 0; i < _T_BURST; i = i + 1) { vec_push(specs, _t_crew("burst", AGNOSAI_RISK_HIGH)); }
+    for (var p = 0; p < _T_BURST; p = p + 1) {
+        agnosai_orchestrator_submit_crew(o, vec_get(specs, p));
+        if (p % 3 == 2) { agnosai_orchestrator_cancel_crew(o, agnosai_crew_id(vec_get(specs, p))); }
+    }
+    var in_order = 1;
+    for (var k = 0; k < _T_BURST; k = k + 1) {
+        if (k % 3 == 2) {
+            if (_t_wait_status(o, agnosai_crew_id(vec_get(specs, k)), AGNOSAI_CREW_CANCELLED)
+              != AGNOSAI_CREW_CANCELLED) { in_order = 0; }
+            continue;
+        }
+        _t_wait_pending(g, 1);
+        var tid = _t_only_pending(g);
+        if (tid == 0 || str_eq(tid, _t_task_of(vec_get(specs, k))) == 0) { in_order = 0; }
+        if (tid != 0) { agnosai_approval_submit_decision(g, tid, AGNOSAI_APPROVAL_APPROVED); }
+        _t_wait_status(o, agnosai_crew_id(vec_get(specs, k)), AGNOSAI_CREW_COMPLETED);
+    }
+    assert_eq(in_order, 1, "the cancelled ones end cancelled, and the others run as they were submitted");
+    var until = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
+    while (_t_free(o) != 1 && clock_now_ns() < until) { sleep_ms(1); }
+    assert_eq(_t_free(o), 1, "no turn is lost");
+    assert_eq(_t_wait_queued(o, 0), 0, "and no place");
     return 0;
 }
 
@@ -705,6 +779,8 @@ fn main(): i64 {
     test_permits();
     test_turns();
     test_first_come();
+    test_never_started();
+    test_cancelled_in_the_burst();
     test_inline_waits();
     test_deadline_from_the_run();
     test_cancelled_in_the_queue();

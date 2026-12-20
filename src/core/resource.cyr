@@ -381,6 +381,37 @@ fn agnosai_hw_requirement_from_value_a(a, v): i64 {
     return r;
 }
 
+# Whether `h`, a bayan value, is a hardware requirement `agnosai_hw_requirement_from_value_a` would read whole: 1, or 0
+# with the first thing wrong noted in `why`, or 0 for a caller that does not ask. That reader takes an accelerator or a
+# family it does not know for a CPU and a count it cannot read for none, so whoever takes one from someone asks this
+# first: the agents route (2.8.3), and a `Crew` manifest (2.8.6).
+fn agnosai_hw_requirement_check(h, why): i64 {
+    if (bayan_json_v_is_obj(h) == 0) { return agnosai_refuse(why, "hardware is not an object"); }
+    var ac = _agnosai_opt_member(h, "accelerators");
+    if (ac != 0) {
+        if (bayan_json_v_is_arr(ac) == 0) { return agnosai_refuse(why, "hardware.accelerators is not an array"); }
+        for (var i = 0; i < bayan_json_v_arr_len(ac); i = i + 1) {
+            var e = bayan_json_v_arr_get(ac, i);
+            if (bayan_json_v_is_str(e) == 0
+              || (agnosai_accelerator_type_from_wire(bayan_json_v_str(e)) == AGNOSAI_ACCEL_CPU
+                && str_eq_cstr(bayan_json_v_str(e), "cpu") == 0)) {
+                agnosai_refuse(why, " is not cpu, cuda, rocm, metal, vulkan or tpu");
+                return agnosai_refusal_within(why, "hardware.accelerators[", i, "]");
+            }
+        }
+    }
+    if (_agnosai_opt_count_ok(h, "min_memory_mb", "hardware.min_memory_mb", why) == 0) { return 0; }
+    if (_agnosai_opt_count_ok(h, "min_device_count", "hardware.min_device_count", why) == 0) { return 0; }
+    if (_agnosai_opt_count_ok(h, "min_cpu_cores", "hardware.min_cpu_cores", why) == 0) { return 0; }
+    var f = _agnosai_opt_member(h, "required_family");
+    if (f == 0) { return 1; }
+    if (bayan_json_v_is_str(f) == 1) {
+        if (agnosai_accelerator_family_from_wire(bayan_json_v_str(f)) != AGNOSAI_FAMILY_CPU) { return 1; }
+        if (str_eq_cstr(bayan_json_v_str(f), "cpu") == 1) { return 1; }
+    }
+    return agnosai_refuse(why, "hardware.required_family is not cpu, gpu, npu, tpu or ai_asic");
+}
+
 # Global-allocator form of `agnosai_hw_requirement_from_value_a`.
 #
 # **This one borrows nothing from `v`.** Both string-valued members go through

@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.6] — 2026-12-20
+
+What only a library caller meets. The server had its queue in order a request at a time, and checked a hint before it kept one. The
+library did neither.
+
+### Added
+
+- **`agnosai_task_hint_check(key, value, why)`**: whether a value is one a hint can have, by the check the route makes, and what is wrong
+  with it when it is not (`src/task_hint.cyr`). `agnosai_task_with_hint` keeps whatever it is given, and the scorer reads a misspelt name,
+  or a trait there is not, as nothing asked.
+- **A `Crew` manifest holds what a crew can** (`src/definitions/k8s_crd.cyr`), each part left out when it is not set, so a manifest
+  without them has the bytes it had:
+  - of the crew, `budget` (`maxTokens`, `maxCostUsd`), `manager` and `maxConcurrency`;
+  - of a task, `budget`, and what it asks of its agent: `requiredTools`, `complexity`, `domain`, `gpuRequired`, `personalityTrait` and
+    `personalityGroup`;
+  - of an agent, `backstory`, `llmModel`, `gpuRequired`, `gpuPreferred`, `gpuMemoryMinMb`, `hardware` and `personality`.
+
+  One that is not what it has to be refuses the manifest, where the readers of most of them would take it for nothing set.
+- `agnosai_crew_crd_from_value_why` says why a manifest was refused, as it spells it:
+  `spec.tasks[1].budget.maxTokens is not a whole number of 0 or more`.
+- `agnosai_hw_requirement_check`, the agents route's check of a `hardware`, for a library caller. Its reader takes an accelerator it does
+  not know for a CPU.
+- `agnosai_semaphore_join`, `agnosai_semaphore_await` and `agnosai_semaphore_leave`: a place in the queue taken apart from the wait in it.
+
+### Changed
+
+- The scorer's warning says which task, and whether a hint or its context held it. `task has malformed required_tools context` is
+  `task has malformed required_tools`, with `task_id` and `from=hint` or `from=context`.
+
+### Fixed
+
+- **Crews submitted one after another get their turns in that order.** `agnosai_orchestrator_submit_crew` started a thread and the
+  thread joined the queue, so of two crews the second could be first: about 4 times in 10 on a busy machine. The place is taken before
+  `submit` returns. A crew resumed from its log takes its own the same way.
+
+### Performance
+
+- Running a crew costs what it did: the 12 rows of `crew_runner` are between 1.9% less and 0.8% more than 2.8.5's, the best of 10 rounds in
+  turn. `rest_create_crew_2_tasks` 170.6 → 174.4 µs by the best round, and level by the median one.
+- Taking and giving back a free turn is two steps now: `semaphore_acquire_release` 103 → 126 ns, once a crew.
+- Scoring an agent reads 1% to 5% more in the full benchmark file over 24 rounds, with the scorer as it was. Timed by itself it does not: a task
+  with a full context 885 → 862 ns, a bare one 162 → 166. Where its code lands moves a row by up to 8%.
+
 ## [2.8.5] — 2026-12-20
 
 A crew's answer says which agent had each task. Since 2.8.0 a request could say what a task needs of an agent, and nothing in the answer

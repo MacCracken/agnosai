@@ -85,6 +85,11 @@ So:
 | `route_crew_2_tasks_untraced`, `_traced` | `route_create_crew_2_tasks_untraced`, `_traced` |
 | `run_crew_4_task_dag_chain` | `crew_4_tasks_dag_chain` |
 
+**Where the code lands moves a row too**, and nothing fixes that (2.8.6). Scoring an agent read 2% to 5% slower in `orch` over 24 rounds,
+best and median agreeing, with no instruction of the scorer's changed. To tell that from a real cost, build both versions with a function of
+a few steps ahead of the code in question, in several sizes, and time only its rows. There the size alone moved a row by up to 8%, and the two
+versions' ranges overlapped on four rows of five. A row that is slower at every size is slower: the fifth, a bare task, is, by 4 ns in 162.
+
 ## Comparing two builds
 
 `scripts/bench.py compare <tag>` builds that tag and this tree, runs them in turn, and prints the best reading of each side by side,

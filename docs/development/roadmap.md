@@ -6,7 +6,7 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.8.5 (2026-12-20).** 2.8.6 is next. The rest waits on another project, or on a
+**Status as of 2.8.6 (2026-12-20).** Nothing is planned that can ship now. What is left waits on another project, or on a
 decision of the user's.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
@@ -48,9 +48,7 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 ## Releases
 
-| Release | What it does |
-|---|---|
-| **2.8.6** | The library keeps the promises the server does |
+None is planned. What each line did:
 
 ### 2.3.x — the tool-calling harness (agnostic's M6 waits on this line)
 
@@ -171,19 +169,9 @@ over-long `expected_output`. A 200 now means the crew that was asked for ran. A 
 2.8.5 named the agent that had each task, on every result of a crew's answer and on every started task of its snapshot, however the task
 ended. agnostic already reads `metadata.agent` when it is there (`src/engine/outcome.cyr`), and will find it on failed tasks too.
 
-What only a library caller meets is left for last.
-
-#### 2.8.6 — the library keeps the promises the server does
-
-- **Crews submitted in turn get their turns in that order.** `agnosai_orchestrator_submit_crew` starts a thread, and the thread joins
-  the queue, so of two crews submitted one after the other the second can be first. Under load that was about 4 runs in 10
-  (2.8.0's `orch_caps`). The place in the queue is taken before `submit` returns.
-- **A library caller can ask whether a hint is one.** `agnosai_task_with_hint` stores what it is given, and the scorer ignores a
-  misspelt name or trait. The route's check becomes a public function that both use.
-- **The scorer's warning names the task.** `task has malformed required_tools context` says neither which task nor whether it was a
-  hint or a context value.
-- **A `Crew` manifest can hold what a crew can** (`src/definitions/k8s_crd.cyr`). It has no budget, manager or hints, and its agents no
-  model, GPU or personality. Each is left out when it is not set, so a manifest written today keeps its bytes.
+2.8.6 made the library keep the promises the server does: crews submitted in turn get their turns in that order, a library caller can
+ask whether a hint is one, the scorer's warning names the task, and a `Crew` manifest can hold what a crew can. That was the last of the
+line.
 
 ## Waiting on another project
 

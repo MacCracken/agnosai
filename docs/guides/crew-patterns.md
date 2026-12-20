@@ -198,8 +198,9 @@ var state = agnosai_orchestrator_run_crew(orchestrator, crew);
 
 An orchestrator runs at most its budget's `max_concurrent_tasks` crews at once (10
 when it sets none), and the rest wait, `pending`, in the order they came (2.4.1,
-[ADR 033](../adr/033-budgets-caps-and-crew-concurrency-are-enforced.md)). A crew's
-deadline starts when it runs.
+[ADR 033](../adr/033-budgets-caps-and-crew-concurrency-are-enforced.md)). A crew
+has its place when `agnosai_orchestrator_submit_crew` returns, so crews submitted
+one after another run in that order (2.8.6). Its deadline starts when it runs.
 
 Budgets subdivide, and each only tightens the one above it:
 
@@ -268,8 +269,18 @@ Over HTTP they are members of the task, by the same names ([API reference](api-r
 ⚠ **Hints rank the agents and refuse none.** `required_tools` reads like a promise and is not one: if no agent holds
 them, each loses the same, and the task runs on the agent that fits best otherwise.
 
-⚠ **A value the scorer cannot read asks for nothing.** The route refuses one, 422. The library stores what it is given, so a
-misspelt trait, or a number among the tools, is ignored there.
+⚠ **A value the scorer cannot read asks for nothing.** The route refuses one, 422. The library keeps what it is given, so a
+misspelt trait, or a number among the tools, is ignored there. When a hint comes from someone else, ask first (2.8.6):
+
+```cyr
+var why[AGNOSAI_REFUSAL_BYTES];
+agnosai_refusal_start(&why, default_alloc());
+if (agnosai_task_hint_check(key, value, &why) == 0) {
+    # `personality_trait is not a trait`, or `no hint is called "required_tool"`
+    return agnosai_refusal_text(&why, "not a hint");
+}
+agnosai_task_with_hint(task, key, value);
+```
 
 **The model is not shown a hint** ([ADR 044](../adr/044-a-tasks-hints-rank-its-agents-and-the-model-is-not-shown-them.md)).
 The same names in a task's *context* (`agnosai_task_with_context`) are scored too, as they were before 2.8.0, but a context is
@@ -369,3 +380,31 @@ routine.priority = TaskPriority::Background;
 // In a priority-queue scheduler, urgent always runs before routine,
 // regardless of insertion order.
 ```
+
+## A crew as a Kubernetes manifest
+
+`src/definitions/k8s_crd.cyr` reads and writes a crew as a `Crew` resource of `agnosai.io/v1`. It is the types and their JSON, with no
+Kubernetes client. Its members are camelCase, where everything else here is snake_case. Since 2.8.6 it holds what a crew can be told:
+
+```json
+{"apiVersion": "agnosai.io/v1", "kind": "Crew", "metadata": {"name": "review"},
+ "spec": {
+   "name": "Review", "processMode": "hierarchical", "manager": "lead", "budget": {"maxTokens": 50000, "maxCostUsd": 0.5},
+   "agents": [
+     {"agentKey": "lead", "name": "Lead", "role": "lead", "goal": "decide"},
+     {"agentKey": "checker", "name": "Checker", "role": "reviewer", "goal": "find what is wrong", "tools": ["lint"],
+      "llmModel": "claude-sonnet-5-5", "personality": {"name": "careful", "traits": {"Precision": "Highest"}}}],
+   "tasks": [
+     {"description": "Review the change", "requiredTools": ["lint"], "personalityTrait": "precision", "budget": {"maxTokens": 8000}}]}}
+```
+
+```cyr
+var why[AGNOSAI_REFUSAL_BYTES];
+agnosai_refusal_start(&why, default_alloc());
+var crd = agnosai_crew_crd_from_value_why(bayan_json_v_parse(text), &why);
+if (crd == 0) { return agnosai_refusal_text(&why, "not a Crew manifest"); }   # `spec.tasks[0].complexity is not low, medium or high`
+```
+
+A part that is not set is left out when a manifest is written, but for the two that were always there and go out as `null`: an agent's
+`domain` and a task's `expectedOutput`. ⚠ A member the reader does not know is skipped, so a cluster's own schema is what catches a
+misspelt one. A trait is `Precision` in a `personality`, which is bhava's profile, and `precision` as a hint.
