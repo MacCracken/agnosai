@@ -2,9 +2,27 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-20 (the 2.8.3 release gate).
+> Last refreshed: 2026-12-20 (the 2.8.4 release gate).
 
-## Now — 2.8.3
+## Now — 2.8.4
+
+| | |
+|---|---|
+| **version** | **2.8.4** (cut 2026-12-20, `version-bump.sh`'s UTC date): a crew request is run as it reads, or refused ([ADR 045](../adr/045-a-crew-request-is-run-as-it-reads-or-refused.md)). **Breaking** for a request that ran as something else than it said |
+| **cyrius pin** | **6.7.18**, unchanged |
+| **tests** | **128 suites, 15,556 assertions, 0 failed**, `scripts/suites.py`. 2.8.3's read 15,421. New: `server_crew_modes`, which posts every mode, every wrong one, the concurrency at and past both ends, and each way a dependency can lie in each mode. **22 mutants, all killed** the first time (`tests/mutants/crew_modes.toml`). Three older tests held the route to the Rust line's catch-all and say the opposite now, or name the mode they need |
+| **coverage** | **100%**: 121/121 files, 2,238/2,238 fns named by a test, unchanged |
+| **dist** | `dist/agnosai.cyr` 57,022 lines + `dist/agnosai-guard.cyr` 1,371, both v2.8.4, by `wc -l` (2.8.3's read 56,962 and 1,371). 130 modules |
+| **binary** | `build/agnosai` **3,536,408 B** (2.8.3: 3,532,016). aarch64 **8,377,288 B** (8,376,992), not compacted, built and not started. Against a stub gateway, the order the model is asked in is the one each mode promises, and a refused crew asks it nothing: 12 of 12 live probes. The native binary took every crew and agent that the README and the guides show and the three presets whole: 19 of 19 live probes |
+| **deps** | Unchanged from 2.8.3 |
+| **lock** | `cyrius.lock` unchanged: 120 files, 9 commit pins |
+| **gates** | `scripts/gate.py`: every step passed here in 8 minutes. `scripts/gate.py --container` (ubuntu:26.04, wasmtime 47.0.3, new user, all 9 pins from GitHub, `--network host`): every `ci.yml` step passed in 14, 128 suites, 15,398 assertions, coverage 100%, fuzz 4/4, 22 benchmark files. `check-symbols.sh`: 4,131 definitions across 131 files. `check-clean.sh`: fmt and lint 282 files, doc 132 |
+| **benchmarks** | **Posting a crew costs what it did**, 12 rounds in turn with 2.8.3: `rest_create_crew_2_tasks` 168.0 → 167.1 µs, `_hints` 191.0 → 189.7, all five rows of `rest_crews` within 1%. `bench-history.csv` has 313 rows for 2.8.4, median +1.5% on 2.8.3's, recorded in two sittings while other projects used the machine |
+| **memory** | A crew that is refused keeps nothing on the global heap. Otherwise as 2.8.0's |
+| **consumer** | Not re-run. agnostic pins 2.3.7 and builds its crews in the library, which is as it was |
+| **build warnings**, **upstream filings** | Unchanged from 2.8.1 |
+
+### 2.8.3 — the release (2026-12-20)
 
 | | |
 |---|---|

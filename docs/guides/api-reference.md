@@ -306,7 +306,8 @@ Create and execute a crew. The server assembles the crew from the provided agent
 | `name` | string | yes | Crew name |
 | `agents` | array | yes | Agent definitions (see Agent Definition below) |
 | `tasks` | array | yes | Task specifications |
-| `process` | string | no | Execution mode: `"sequential"` (default), `"parallel"`, `"dag"`, or `"hierarchical"` |
+| `process` | string | no | Execution mode: `"sequential"` (default), `"parallel"`, `"dag"`, or `"hierarchical"`. Any other is a 422 (2.8.4, [ADR 045](../adr/045-a-crew-request-is-run-as-it-reads-or-refused.md)): through 2.8.3 it ran as `sequential` |
+| `max_concurrency` | int | no | How many of a `parallel` crew's tasks run at once, 1 to 64. Default 4. On any other crew it is a 400 |
 | `manager` | string | for `hierarchical` | The `agent_key` of the agent that manages a hierarchical crew, one of `agents` (2.4.3, [ADR 035](../adr/035-a-manager-assigns-its-workers-and-writes-the-crews-answer.md)). Without it a hierarchical request is a 400 (`a hierarchical crew must name its manager`), as is one naming an agent it does not hold (`manager names no agent in agents`) and a `manager` on any other crew (`manager is only for a hierarchical crew`) |
 | `budget` | object | no | `{"max_tokens": N, "max_cost_usd": X}`, either key optional: the most of the model the crew may use across its tasks. It only tightens what the server gives every crew. A crew that reaches it stops, `failed` with `reason: budget_exceeded` (2.4.1) |
 
@@ -314,10 +315,10 @@ Create and execute a crew. The server assembles the crew from the provided agent
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `description` | string | yes | What the task should accomplish |
-| `expected_output` | string | no | Description of the expected result |
+| `description` | string | yes | What the task should accomplish. 1 to 10,000 bytes |
+| `expected_output` | string | no | Description of the expected result. At most 10,000 bytes |
 | `priority` | string | no | `"background"`, `"low"`, `"normal"` (default), `"high"`, or `"critical"` |
-| `dependencies` | array of int | no | Indices into the tasks array indicating which tasks must complete first. Since 2.4.2 a task in a `dag` or `sequential` crew is handed each one's answer, as data, in its request ([ADR 034](../adr/034-a-dependent-task-is-handed-its-dependencies-answers.md)); a `parallel` crew hands none |
+| `dependencies` | array of int | no | Indices into the tasks array indicating which tasks must complete first. Since 2.4.2 a task in a `dag` or `sequential` crew is handed each one's answer, as data, in its request ([ADR 034](../adr/034-a-dependent-task-is-handed-its-dependencies-answers.md)). ⚠ **The mode has to keep it** (2.8.4): `dag` keeps any, `sequential` and `hierarchical` one on a task listed before it, and `parallel` none. Any other is a 400 |
 | `risk` | string | no | `"low"` (default), `"medium"` or `"high"`. A `high` task's answer waits for a reviewer on `/api/v1/approvals` (2.4.0; the Rust line had no such field) |
 | `budget` | object | no | The task's own, in the crew's shape. Reaching it fails this task, and its crew runs on (2.4.1) |
 | `required_tools` | array of string | no | Hint: the tools its agent should hold. At most 64, each 1 to 256 bytes |
@@ -397,7 +398,7 @@ empty name are a **422**. A string of more than 10,000 bytes, more than 64 tools
 |---|---|---|
 | **400** | The body is not JSON | `malformed JSON body` |
 | **422** | A member is missing, unknown, or not the kind of value it has to be | `name is missing`, `agent 0: personality has no trait "Warmht"`, `task 0: unknown member "require_tools"`, `task 3: dependencies[1] is not a whole number of 0 or more` |
-| **400** | Every member is what it has to be, and the crew cannot be run: too many, too long, or they do not fit together | `at least one task is required`, `task 1: self-dependency`, `manager names no agent in agents` |
+| **400** | Every member is what it has to be, and the crew cannot be run: too many, too long, or they do not fit together | `at least one task is required`, `task 1: self-dependency`, `manager names no agent in agents`, `task 0: dependency 2 runs after it in a sequential crew: list it first, or use dag` |
 
 It is the first thing wrong, in this order: a member the crew does not have, then `name`, `agents`, `tasks` and the rest. Agents and
 tasks are counted from 0, as `dependencies` are. The wrong value is not repeated. A name that does not exist is, cut to 64
@@ -769,7 +770,8 @@ curl -s localhost:8080/a2a -H 'Content-Type: application/json' -H 'A2A-Version: 
 | `AGNOSAI_A2A_SIGNING_KID` | The key's id in each signature's header; `agnosai` unset |
 | `AGNOSAI_A2A_JKU` | Where the key's public half is published, a JWKS URL, named in the header when set |
 
-`POST /api/v1/a2a/receive`, the Rust line's delegation shape, is unchanged.
+`POST /api/v1/a2a/receive`, the Rust line's delegation shape, is unchanged. ⚠ Its `size` and `preset` are read and do nothing, whatever
+they say: they stay accepted for a sender that writes them.
 
 ## Content Type
 

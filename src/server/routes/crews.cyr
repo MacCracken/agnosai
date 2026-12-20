@@ -31,6 +31,11 @@ var AGNOSAI_CREW_MAX_STRING_LEN = 10000;
 # The most tools a task may ask its agent for, and the longest name of one in bytes (2.8.0, ADR 044).
 var AGNOSAI_CREW_MAX_REQUIRED_TOOLS = 64;
 var AGNOSAI_CREW_MAX_TOOL_NAME_LEN = 256;
+# How many of a parallel crew's tasks run at once when it does not say, and the most it may say. The oracle's
+# `req.max_concurrency.unwrap_or(4).clamp(1, 64)` (`crews.rs:168`), but for the clamp: what is past it is
+# refused (2.8.4, ADR 045).
+var AGNOSAI_CREW_DEFAULT_CONCURRENCY = 4;
+var AGNOSAI_CREW_MAX_CONCURRENCY = 64;
 
 # --- TaskRequest ----------------------------------------------------------
 
@@ -144,6 +149,8 @@ fn agnosai_task_req_from_value_why_a(a, v, why): i64 {
 
     var d = bayan_json_v_obj_get_by_cstr(v, "description");
     if (d == 0 || bayan_json_v_is_str(d) == 0) { return agnosai_refuse_member(why, d, "description", "a string"); }
+    # A task that asks for nothing (2.8.4).
+    if (str_len(bayan_json_v_str(d)) == 0) { return agnosai_refuse(why, "description is empty"); }
     var t = agnosai_task_req_new_a(a, str_clone_a(a, bayan_json_v_str(d)));
 
     var eo = bayan_json_v_obj_get_by_cstr(v, "expected_output");
@@ -314,6 +321,14 @@ fn _agnosai_risk_is_known(s: Str): i64 {
     return 0;
 }
 
+# Whether a string names one of the four process modes, spelled as they are.
+fn _agnosai_process_is_known(s: Str): i64 {
+    if (str_eq_cstr(s, "sequential") == 1) { return 1; }
+    if (str_eq_cstr(s, "parallel") == 1) { return 1; }
+    if (str_eq_cstr(s, "dag") == 1) { return 1; }
+    return str_eq_cstr(s, "hierarchical");
+}
+
 # --- CrewRunRequest -------------------------------------------------------
 
 enum AgnosaiCrewReqOff {
@@ -390,12 +405,9 @@ fn _agnosai_crew_req_fields(): i64 {
 
 # Read a `CrewRunRequest`, or 0 when serde would reject it.
 #
-# **`process` is NOT validated here, deliberately.** The oracle types it
-# `Option<String>` and matches on it *after* deserialization with a `_ =>
-# Sequential` catch-all (`crews.rs:161-171`), so an unrecognised process name is
-# accepted and silently runs sequentially. That is a fall-through in the handler,
-# not a serde failure, so rejecting it here would be a divergence — the opposite
-# call from `priority`, which serde genuinely does type.
+# **`process` and `max_concurrency` are validated here, past the oracle (2.8.4, ADR 045).** It typed the first
+# `Option<String>` and matched on it with a `_ => Sequential` catch-all (`crews.rs:161-171`), so a misspelt mode ran the
+# crew in another one and the answer did not say. It clamped the second to 1 and 64.
 fn agnosai_crew_req_from_value_a(a, v): i64 {
     return agnosai_crew_req_from_value_why_a(a, v, 0);
 }
@@ -440,15 +452,18 @@ fn agnosai_crew_req_from_value_why_a(a, v, why): i64 {
 
     var pv = bayan_json_v_obj_get_by_cstr(v, "process");
     if (pv != 0 && bayan_json_v_is_null(pv) == 0) {
-        if (bayan_json_v_is_str(pv) == 0) { return agnosai_refuse(why, "process is not a string"); }
+        if (bayan_json_v_is_str(pv) == 0 || _agnosai_process_is_known(bayan_json_v_str(pv)) == 0) {
+            return agnosai_refuse(why, "process is not sequential, parallel, dag or hierarchical");
+        }
         store64(r + AGN_CREQ_PROCESS, str_clone_a(a, bayan_json_v_str(pv)));
     }
 
     var mc = bayan_json_v_obj_get_by_cstr(v, "max_concurrency");
     if (mc != 0 && bayan_json_v_is_null(mc) == 0) {
-        # `Option<usize>` — a negative value does not deserialize.
-        if (bayan_json_v_is_int(mc) == 0 || bayan_json_v_int(mc) < 0) {
-            return agnosai_refuse(why, "max_concurrency is not a whole number of 0 or more");
+        if (bayan_json_v_is_int(mc) == 0 || bayan_json_v_int(mc) < 1
+          || bayan_json_v_int(mc) > AGNOSAI_CREW_MAX_CONCURRENCY) {
+            return agnosai_refuse_num(why, "max_concurrency is not a whole number from 1 to ",
+              AGNOSAI_CREW_MAX_CONCURRENCY, "");
         }
         store64(r + AGN_CREQ_MAX_CONCURRENCY, bayan_json_v_int(mc));
         store64(r + AGN_CREQ_HAS_CONCURRENCY, 1);
@@ -604,8 +619,17 @@ fn agnosai_validate_crew_request_a(al, r): i64 {
     var n = vec_len(tasks);
     for (var j = 0; j < n; j = j + 1) {
         var t = vec_get(tasks, j);
-        if (str_len(agnosai_task_req_description(t)) > AGNOSAI_CREW_MAX_STRING_LEN) {
-            return _agnosai_crew_err_indexed_a(al, "task ", j, ": description exceeds max length");
+        # The oracle's limit on the first, and on the second since 2.8.4: the prompt took 50,000 characters of
+        # any length.
+        var within = _agnosai_route_len_ok(str_len(agnosai_task_req_description(t)), AGNOSAI_CREW_MAX_STRING_LEN,
+          "description", &why);
+        var eo = agnosai_task_req_expected_output(t);
+        if (within == 1 && eo != 0) {
+            within = _agnosai_route_len_ok(str_len(eo), AGNOSAI_CREW_MAX_STRING_LEN, "expected_output", &why);
+        }
+        if (within == 0) {
+            agnosai_refusal_within(&why, "task ", j, ": ");
+            return agnosai_refusal_text(&why, "a task is over a limit");
         }
         var deps = agnosai_task_req_dependencies(t);
         for (var k = 0; k < vec_len(deps); k = k + 1) {
@@ -628,7 +652,52 @@ fn agnosai_validate_crew_request_a(al, r): i64 {
     if (agnosai_crew_has_dependency_cycle_a(al, tasks) == 1) {
         return str_from_a(al, "task dependencies contain a cycle");
     }
+    if (_agnosai_crew_fits_process(r, &why) == 0) {
+        return agnosai_refusal_text(&why, "the crew does not fit its process");
+    }
     return _agnosai_crew_check_manager_a(al, r);
+}
+
+# Whether crew `r` asks for nothing its process does not do (2.8.4, ADR 045). 1, or 0 with what it is noted in `why`.
+#
+# **A dependency is kept, or the crew is refused.** A sequential crew, and a hierarchical one's workers, run their
+# tasks as they are listed: one that depends on a later task ran before it, and was told its answer was missing. A
+# parallel crew waits for nothing and hands nothing on (ADR 034). Both answered as a crew that went well does.
+fn _agnosai_crew_fits_process(r, why): i64 {
+    var p = agnosai_crew_req_process(r);
+    var dag = 0;
+    var parallel = 0;
+    var managed = 0;
+    if (p != 0) {
+        dag = str_eq_cstr(p, "dag");
+        parallel = str_eq_cstr(p, "parallel");
+        managed = str_eq_cstr(p, "hierarchical");
+    }
+    if (parallel == 0 && agnosai_crew_req_has_concurrency(r) == 1) {
+        return agnosai_refuse(why, "max_concurrency is only for a parallel crew");
+    }
+    if (dag == 1) { return 1; }
+    var tasks = agnosai_crew_req_tasks(r);
+    for (var j = 0; j < vec_len(tasks); j = j + 1) {
+        var deps = agnosai_task_req_dependencies(vec_get(tasks, j));
+        for (var k = 0; k < vec_len(deps); k = k + 1) {
+            var dep = vec_get(deps, k);
+            if (parallel == 1) {
+                agnosai_refuse(why, "a parallel crew keeps no dependencies: use dag");
+                return agnosai_refusal_within(why, "task ", j, ": ");
+            }
+            if (dep > j) {
+                if (managed == 1) {
+                    agnosai_refuse(why, " runs after it in a hierarchical crew: list it first");
+                } else {
+                    agnosai_refuse(why, " runs after it in a sequential crew: list it first, or use dag");
+                }
+                agnosai_refusal_within(why, "dependency ", dep, "");
+                return agnosai_refusal_within(why, "task ", j, ": ");
+            }
+        }
+    }
+    return 1;
 }
 
 # A hierarchical crew names its manager, one of its own agents, and no other crew names one
@@ -677,18 +746,9 @@ fn _agnosai_crew_err_indexed_a(a, prefix, index, suffix): Str {
 # Bite 11b — the handlers.
 # =========================================================================
 
-# The oracle's `Some("parallel")` default and clamp (`crews.rs:168`):
-# `req.max_concurrency.unwrap_or(4).clamp(1, 64)`.
-var AGNOSAI_CREW_DEFAULT_CONCURRENCY = 4;
-var AGNOSAI_CREW_MAX_CONCURRENCY = 64;
-
-# Map the request's `process` string onto a ProcessMode.
-#
-# **The catch-all is the oracle's and is load-bearing**: anything that is not
-# exactly `"hierarchical"`, `"dag"` or `"parallel"` — including an absent field,
-# an empty string, and any misspelling — runs **Sequential**. That is why
-# `agnosai_crew_req_from_value` does not validate the field; rejecting an
-# unrecognised name would turn a silent fall-through into a 422.
+# Map the request's `process` string onto a ProcessMode: Sequential for an absent one, as it was. Any other name has
+# been refused by the reader (2.8.4, ADR 045). The oracle's catch-all ran `"paralel"` and `"DAG"` as Sequential too,
+# and the last line here is what is left of it, for a record nobody checked.
 #
 # `"hierarchical"` is managed by the agent its `manager` names (2.4.3, ADR 035), which
 # `agnosai_validate_crew_request` has checked is one of its agents. Through 2.4.2 it got a fresh

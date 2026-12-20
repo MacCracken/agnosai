@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.4] — 2026-12-20
+
+A crew request is run as it reads, or refused. Until now a misspelt mode ran the crew in another one, and the answer was a 200
+([ADR 045](docs/adr/045-a-crew-request-is-run-as-it-reads-or-refused.md)).
+
+### Breaking
+
+- **`POST /api/v1/crews` refuses what it misread.** What to change is what the `error` says:
+
+  | Sent | It was | It is |
+  |---|---|---|
+  | `"process": "paralel"`, `"DAG"` or `""` | run as `sequential` | 422, `process is not sequential, parallel, dag or hierarchical` |
+  | `"max_concurrency": 0`, or 1000 | run as 1, or 64 | 422, `max_concurrency is not a whole number from 1 to 64` |
+  | a `max_concurrency` on a crew that is not `parallel` | nothing | 400, `max_concurrency is only for a parallel crew` |
+  | a dependency on a later task, in a `sequential` crew or a `hierarchical` one | run first, without its answer | 400, `task 0: dependency 2 runs after it in a sequential crew: list it first, or use dag` |
+  | a dependency in a `parallel` crew | not kept | 400, `task 2: a parallel crew keeps no dependencies: use dag` |
+  | an empty `description` | run | 422, `task 1: description is empty` |
+  | an `expected_output` of more than 10,000 bytes | cut at 50,000 characters | 400, `task 1: expected_output is longer than 10000 bytes` |
+
+  **The one to look for is a dependency in a crew that names no `process`**, which is a `sequential` one: if it depends on a later task,
+  name `dag`. A crew with no `process` and no such dependency runs as it did.
+- `agnosai_validate_crew_request` makes the 400s of these for a request built in the library. A crew built with
+  `agnosai_crew_with_process` is not a request, and runs as it did.
+
+### Changed
+
+- The 400 for a long description says the limit, as an agent's does: `task 1: description is longer than 10000 bytes`, where it was
+  `task 1: description exceeds max length`.
+
+### Performance
+
+- Posting a crew costs what it did: `rest_create_crew_2_tasks` 168.0 → 167.1 µs (−0.5%), the best of 12 rounds in turn with 2.8.3.
+
 ## [2.8.3] — 2026-12-20
 
 An agent in a request is checked, as a task in one is. Until now what was wrong in it was dropped, and the crew ran without it: an

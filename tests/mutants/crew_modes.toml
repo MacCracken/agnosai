@@ -1,0 +1,197 @@
+# What 2.8.4 broke on purpose in holding a crew request to what its mode does (ADR 045): the mode's name, how many tasks at once,
+# the dependencies each mode keeps, and a task's two texts. Run with `scripts/mutants.py tests/mutants/crew_modes.toml`.
+
+[[mutant]]
+name = "mode: any name is taken"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''if (bayan_json_v_is_str(pv) == 0 || _agnosai_process_is_known(bayan_json_v_str(pv)) == 0) {'''
+new = '''if (bayan_json_v_is_str(pv) == 0) {'''
+
+[[mutant]]
+name = "mode: dag is not known"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''
+    if (str_eq_cstr(s, "dag") == 1) { return 1; }
+    return str_eq_cstr(s, "hierarchical");'''
+new = '''    return str_eq_cstr(s, "hierarchical");'''
+
+[[mutant]]
+name = "mode: parallel is not known"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''
+    if (str_eq_cstr(s, "parallel") == 1) { return 1; }
+    if (str_eq_cstr(s, "dag") == 1) { return 1; }
+    return'''
+new = '''
+    if (str_eq_cstr(s, "dag") == 1) { return 1; }
+    return'''
+
+[[mutant]]
+name = "mode: sequential is not known"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''
+    if (str_eq_cstr(s, "sequential") == 1) { return 1; }
+'''
+new = ""
+
+[[mutant]]
+name = "mode: hierarchical is not known"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''    return str_eq_cstr(s, "hierarchical");'''
+new = '''    return 0;'''
+
+[[mutant]]
+name = "at once: 0 is taken"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''
+bayan_json_v_int(mc) < 1
+'''
+new = '''
+bayan_json_v_int(mc) < 0
+'''
+
+[[mutant]]
+name = "at once: 1 is refused"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''
+bayan_json_v_int(mc) < 1
+'''
+new = '''
+bayan_json_v_int(mc) < 2
+'''
+
+[[mutant]]
+name = "at once: 65 is taken"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''bayan_json_v_int(mc) > AGNOSAI_CREW_MAX_CONCURRENCY) {'''
+new = '''bayan_json_v_int(mc) > AGNOSAI_CREW_MAX_CONCURRENCY + 1) {'''
+
+[[mutant]]
+name = "at once: 64 is refused"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''bayan_json_v_int(mc) > AGNOSAI_CREW_MAX_CONCURRENCY) {'''
+new = '''bayan_json_v_int(mc) >= AGNOSAI_CREW_MAX_CONCURRENCY) {'''
+
+[[mutant]]
+name = "at once: on any crew"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''    if (parallel == 0 && agnosai_crew_req_has_concurrency(r) == 1) {'''
+new = '''    if (parallel == 2 && agnosai_crew_req_has_concurrency(r) == 1) {'''
+
+[[mutant]]
+name = "at once: a dag may say it"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''    if (parallel == 0 && agnosai_crew_req_has_concurrency(r) == 1) {'''
+new = '''    if (parallel == 0 && dag == 0 && agnosai_crew_req_has_concurrency(r) == 1) {'''
+
+[[mutant]]
+name = "depends: a dag is held to its order"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''
+    if (dag == 1) { return 1; }
+'''
+new = ""
+
+[[mutant]]
+name = "depends: on a later task"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''            if (dep > j) {'''
+new = '''            if (dep > vec_len(tasks)) {'''
+
+[[mutant]]
+name = "depends: on an earlier one is refused"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''            if (dep > j) {'''
+new = '''            if (dep != j) {'''
+
+[[mutant]]
+name = "depends: the first task only"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''
+    for (var j = 0; j < vec_len(tasks); j = j + 1) {
+        var deps = agnosai_task_req_dependencies(vec_get(tasks, j));
+        for (var k = 0; k < vec_len(deps); k = k + 1) {
+            var dep = vec_get(deps, k);
+            if (parallel == 1) {'''
+new = '''
+    for (var j = 0; j < 1; j = j + 1) {
+        var deps = agnosai_task_req_dependencies(vec_get(tasks, j));
+        for (var k = 0; k < vec_len(deps); k = k + 1) {
+            var dep = vec_get(deps, k);
+            if (parallel == 1) {'''
+
+[[mutant]]
+name = "depends: a task's first one only"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''
+            var dep = vec_get(deps, k);
+            if (parallel == 1) {'''
+new = '''
+            var dep = vec_get(deps, 0);
+            if (parallel == 1) {'''
+
+[[mutant]]
+name = "depends: a parallel crew's are dropped"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''
+            if (parallel == 1) {
+                agnosai_refuse'''
+new = '''
+            if (parallel == 2) {
+                agnosai_refuse'''
+
+[[mutant]]
+name = "depends: a manager's crew is told of dag"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''                if (managed == 1) {'''
+new = '''                if (managed == 2) {'''
+
+[[mutant]]
+name = "wired: the crew is not held to its mode"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''    if (_agnosai_crew_fits_process(r, &why) == 0) {'''
+new = '''    if (1 == 0) {'''
+
+[[mutant]]
+name = "texts: an empty description"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''
+    if (str_len(bayan_json_v_str(d)) == 0) { return agnosai_refuse(why, "description is empty"); }
+'''
+new = ""
+
+[[mutant]]
+name = "texts: any description"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''
+        var within = _agnosai_route_len_ok(str_len(agnosai_task_req_description(t)), AGNOSAI_CREW_MAX_STRING_LEN,
+          "description", &why);'''
+new = '''        var within = 1;'''
+
+[[mutant]]
+name = "texts: any expected output"
+file = "src/server/routes/crews.cyr"
+suites = ["server_crew_modes"]
+old = '''        if (within == 1 && eo != 0) {'''
+new = '''        if (within == 2 && eo != 0) {'''

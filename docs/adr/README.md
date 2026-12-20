@@ -71,6 +71,7 @@ Regenerate rather than hand-edit — this index read _"No ADRs yet"_ until
 | [042](042-every-request-is-a-span-and-a-log-line-names-it.md) | Every request is a span, and a log line names the span it was in | Accepted — shipped in 2.6.2; amends 023 and 024 |
 | [043](043-an-agents-personality-is-bhavas-copied-and-capped.md) | An agent's personality is bhava's, copied into the agent and capped at a temperature of 1.0 | Accepted — shipped in 2.7.0 |
 | [044](044-a-tasks-hints-rank-its-agents-and-the-model-is-not-shown-them.md) | A task's hints rank its agents, and the model is not shown them | Accepted — shipped in 2.8.0 |
+| [045](045-a-crew-request-is-run-as-it-reads-or-refused.md) | A crew request is run as it reads, or refused | Accepted — shipped in 2.8.4 |
 
 ADRs 001-005 predate the current heading convention (`ADR-00N: Title` rather
 than `00N — Title`). The headings are left as written — renumbering accepted

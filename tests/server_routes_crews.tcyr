@@ -154,8 +154,10 @@ fn _t_rejects_out_of_range_dependency(): i64 {
     var edge = _t_req("crew", 2);
     _t_dep(edge, 0, 2);
     assert(agnosai_validate_crew_request(edge) != 0, "index == task count is out of range");
+    # In a dag, as the task it names is listed after it (2.8.4, ADR 045).
     var ok = _t_req("crew", 2);
     _t_dep(ok, 0, 1);
+    store64(ok + AGN_CREQ_PROCESS, str_from("dag"));
     assert(agnosai_validate_crew_request(ok) == 0, "index == count-1 is in range");
     return 0;
 }
@@ -294,7 +296,7 @@ fn _t_caps(): i64 {
     vec_push(agnosai_crew_req_tasks(t),
       agnosai_task_req_new(_t_str_of(AGNOSAI_CREW_MAX_STRING_LEN + 1, 99)));
     assert(str_contains(agnosai_validate_crew_request(t),
-        str_from("task 1: description exceeds max length")) == 1,
+        str_from("task 1: description is longer than 10000 bytes")) == 1,
       "an over-long description is rejected, naming its index");
     return 0;
 }
@@ -377,14 +379,14 @@ fn _t_crew_req_reader(): i64 {
     str_builder_add_cstr(sb, "{\"name\":\"c\",\"agents\":[{\"agent_key\":\"k\",");
     str_builder_add_cstr(sb, "\"name\":\"n\",\"role\":\"r\",\"goal\":\"g\"}],");
     str_builder_add_cstr(sb, "\"tasks\":[{\"description\":\"d\"}],");
-    str_builder_add_cstr(sb, "\"process\":\"dag\",\"max_concurrency\":8}");
+    str_builder_add_cstr(sb, "\"process\":\"parallel\",\"max_concurrency\":8}");
     var body = str_builder_build(sb);
     var r = agnosai_crew_req_from_value(_t_parse(body));
     assert(r != 0, "a full CrewRunRequest reads");
     assert(str_eq(agnosai_crew_req_name(r), str_from("c")) == 1, "name");
     assert(vec_len(agnosai_crew_req_agents(r)) == 1, "one agent");
     assert(vec_len(agnosai_crew_req_tasks(r)) == 1, "one task");
-    assert(str_eq(agnosai_crew_req_process(r), str_from("dag")) == 1, "process");
+    assert(str_eq(agnosai_crew_req_process(r), str_from("parallel")) == 1, "process");
     assert(agnosai_crew_req_max_concurrency(r) == 8, "max_concurrency");
     assert(agnosai_crew_req_has_concurrency(r) == 1, "...and it was present");
     assert(agnosai_validate_crew_request(r) == 0, "...and the whole thing validates");
@@ -419,16 +421,16 @@ fn _t_crew_req_rejections(): i64 {
     return 0;
 }
 
-# **`process` is NOT validated by the reader**, unlike `priority`. The oracle
-# types it `Option<String>` and matches with a `_ => Sequential` catch-all after
-# deserialization, so an unrecognised name is accepted and silently runs
-# sequentially. Rejecting it here would be the divergence.
-fn _t_process_is_not_validated(): i64 {
+# **`process` is validated by the reader, as `priority` is (2.8.4, ADR 045).** The oracle typed it
+# `Option<String>` and matched with a `_ => Sequential` catch-all after deserialization, so an
+# unrecognised name ran sequentially and nothing said so. This test held the port to that until 2.8.3.
+fn _t_process_is_validated(): i64 {
+    assert_eq(agnosai_crew_req_from_value(_t_parse(str_from(
+            "{\"name\":\"c\",\"agents\":[],\"tasks\":[],\"process\":\"nonsense\"}"))), 0,
+      "an unrecognised process name is refused");
     var r = agnosai_crew_req_from_value(_t_parse(str_from(
-          "{\"name\":\"c\",\"agents\":[],\"tasks\":[],\"process\":\"nonsense\"}")));
-    assert(r != 0, "an unrecognised process name still deserializes");
-    assert(str_eq(agnosai_crew_req_process(r), str_from("nonsense")) == 1,
-      "...and is carried through verbatim, for the handler's catch-all to map");
+          "{\"name\":\"c\",\"agents\":[],\"tasks\":[],\"process\":\"parallel\"}")));
+    assert(str_eq(agnosai_crew_req_process(r), str_from("parallel")) == 1, "and one there is is carried through");
     return 0;
 }
 
@@ -763,8 +765,8 @@ fn _t_create_crew_rejections(): i64 {
     return 0;
 }
 
-# `process` mapping, including the catch-all the reader deliberately allows
-# through.
+# `process` mapping, including what is left of the oracle's catch-all for a record that did not come
+# through the reader.
 fn _t_process_mapping(): i64 {
     var seq = agnosai_crew_req_new(str_from("c"));
     assert(agnosai_process_kind(_agnosai_route_process_for(seq))
@@ -862,7 +864,8 @@ fn _t_create_crew_hierarchical(): i64 {
     return 0;
 }
 
-# The oracle's `unwrap_or(4).clamp(1, 64)`.
+# The oracle's `unwrap_or(4).clamp(1, 64)`. A request outside it is refused since 2.8.4; the clamp is what a
+# record nobody checked still meets.
 fn _t_concurrency_clamp(): i64 {
     var p = agnosai_crew_req_new(str_from("c"));
     store64(p + AGN_CREQ_PROCESS, str_from("parallel"));
@@ -1077,7 +1080,7 @@ fn main(): i64 {
     _t_task_req_rejections();
     _t_crew_req_reader();
     _t_crew_req_rejections();
-    _t_process_is_not_validated();
+    _t_process_is_validated();
 
     _t_create_crew_valid();
     _t_create_crew_empty_agents();

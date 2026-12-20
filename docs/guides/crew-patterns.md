@@ -66,7 +66,9 @@ var state = agnosai_orchestrator_run_crew(orchestrator, crew);
 ## Parallel Execution
 
 All tasks run concurrently, at most `max_concurrency` at a time. Tasks are independent: no dependency ordering is
-enforced, and no task is handed another's answer, as what had ended when it started would be a matter of timing.
+enforced, and no task is handed another's answer, as what had ended when it started would be a matter of timing. Over HTTP a
+`parallel` crew that names a dependency is refused, as is a `sequential` one that depends on a later task (2.8.4,
+[ADR 045](../adr/045-a-crew-request-is-run-as-it-reads-or-refused.md)). A crew built in the library, as here, is not.
 
 ```cyr
 var crew = agnosai_crew_new(str_from("batch-analysis"));
