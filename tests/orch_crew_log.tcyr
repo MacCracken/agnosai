@@ -525,10 +525,29 @@ fn test_writer_matches_bayan(): i64 {
     _agnosai_crew_log_value_a(default_alloc(), sb, v);
     var ours = str_builder_build(sb);
     assert(str_eq(ours, bayan_json_v_build(v)) == 1, "the log's writer writes what bayan's does, byte for byte");
-    var back = bayan_json_v_parse_buf(str_data(ours), str_len(ours));
-    assert(back != 0, "and it parses back");
-    assert(str_eq(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(back, "every byte")), text) == 1,
-      "to every byte it was given");
+    # Bytes that are not UTF-8 are written as they are, and a JSON reader refuses them (bayan 1.11.3). Read as
+    # `?`, they do not take the line with them: a crew's log with one in it is still a crew's log.
+    assert_eq(bayan_json_v_parse_buf(str_data(ours), str_len(ours)), 0, "bayan does not read it back");
+    var back = _agnosai_json_parse_own(str_data(ours), str_len(ours));
+    assert(back != 0, "and agnosai does");
+    if (back != 0) {
+        var read = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(back, "every byte"));
+        assert_eq(str_len(read), 255, "with a byte for each it was given");
+        assert_eq(memeq(str_data(read), str_data(text), 127), 1, "the same one, where it is text");
+        var marks = 0;
+        for (var r = 127; r < 255; r = r + 1) { if (load8(str_data(read) + r) == '?') { marks = marks + 1; } }
+        assert_eq(marks, 128, "and a `?` where it is not");
+    }
+    # One that is whole characters is read as it was, and what is not JSON is still nothing.
+    var fine = "{\"a\":\"caf\xC3\xA9 \xF0\x9F\x98\x80 \xE2\x82\"}";
+    var fv = _agnosai_json_parse_own(fine, strlen(fine));
+    assert(fv != 0, "a broken character beside good ones is read");
+    if (fv != 0) {
+        var a_text = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(fv, "a"));
+        assert_eq(str_eq_cstr(a_text, "caf\xC3\xA9 \xF0\x9F\x98\x80 ??"), 1,
+          "and they are kept");
+    }
+    assert_eq(_agnosai_json_parse_own("{\"a\":", 5), 0, "and half a line is no line");
 
     # The writer reads eight bytes at a time: each byte that needs an escape, at each place in a
     # word, among plain bytes and UTF-8.

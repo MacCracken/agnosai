@@ -6,8 +6,9 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.8.6 (2026-12-20).** Nothing is planned that can ship now. What is left waits on another project, or on a
-decision of the user's.
+**Status as of 2.8.7 (2026-12-20).** What can ship now is what cyrius 6.7.24 brought and agnosai has not taken up
+([below](#what-cyrius-6724-brought-and-agnosai-has-not-taken-up-yet)). The rest waits on another project, or on a decision of the
+user's.
 
 **How releases are ordered.** A release holds only work that can ship now. Work that waits on another project is not
 given a number: it is listed under [*Waiting on another project*](#waiting-on-another-project), with its filed issue,
@@ -170,55 +171,47 @@ over-long `expected_output`. A 200 now means the crew that was asked for ran. A 
 ended. agnostic already reads `metadata.agent` when it is there (`src/engine/outcome.cyr`), and will find it on failed tasks too.
 
 2.8.6 made the library keep the promises the server does: crews submitted in turn get their turns in that order, a library caller can
-ask whether a hint is one, the scorer's warning names the task, and a `Crew` manifest can hold what a crew can. That was the last of the
-line.
+ask whether a hint is one, the scorer's warning names the task, and a `Crew` manifest can hold what a crew can.
+
+2.8.7 made the output filter take out the secret and leave the text, for thoth, which runs it over every file its model reads
+([ADR 046](../adr/046-the-output-filter-replaces-tokens-not-words.md)), and moved the pin to cyrius 6.7.24.
 
 ## Waiting on another project
 
 None of this has a release number, and none of it holds a release above. Each takes the next free release once what it
 waits on ships.
 
-### Three reports still open
+### Two reports still open
 
-**⚠ A filing is only visible upstream once it is committed and pushed in that project's repo**, and none of these is:
-that is the user's to do. A newer cyrius fixes neither of the first two. The third is for cyrius itself, and the user
-is taking it into 6.7.23 (2026-12-19), so it comes with the pin when 6.7 closes (below).
+**⚠ A filing is only visible upstream once it is committed and pushed in that project's repo**, and neither of these is:
+that is the user's to do. A newer cyrius fixes neither.
 
 | What agnosai would do | Waits on | Issue | agnosai's half, once it ships |
 |---|---|---|---|
 | **Run an agent on Claude 4.7 or newer** | hoosh: it forwards `temperature` to Anthropic, which answers 400 to any but the default on Claude 4.7 and later. agnosai sends 0.7 on every chat, and 0.1 on a validation retry. Read from both sources and Anthropic's documentation on 2026-12-18, not seen on a live call | hoosh `docs/development/issues/2026-12-18-agnosai-temperature-is-sent-to-claude-models-that-refuse-it.md`, ⚠ **written 2026-12-18, not committed** | Nothing. A personality's temperature then has no effect on those models, and its prompt block does |
 | **Offer a model the tools of a remote MCP server** | bote has no MCP client, **and its roadmap lists one as a non-goal**, so this needs a decision first (*Decisions for the user*) | bote `docs/development/issues/2026-11-07-agnosai-no-mcp-client-to-call-a-hosts-tools.md`, ⚠ **written 2026-11-07, not committed** | Register each remote tool with `agnosai_tool_new`: the registry and the loop need nothing else (ADR 029, rule 4) |
-| **A crew that starts threads costs a third less** | cyrius: `mmap_stack` sets no `MAP_STACK`, so where huge pages are `always` a thread's stack can take one, 50 µs to zero. A crew of ten tasks, four at a time, 745 → 504 µs with the flag | cyrius `docs/development/issues/2026-12-19-agnosai-a-threads-stack-lands-on-a-huge-page.md`, ⚠ **written 2026-12-19, not committed** | Nothing, but drop the `prctl` from `benches/helpers.cyr`'s `_b_level`, which then hides nothing |
 
 bayan's refusals of block scalars, flow mappings, anchors and tags are deliberate (its ADR 0008), so that is a scope
 request to raise only if a definition file needs one, and it is not owed.
 
-### When cyrius 6.7 closes: the toolchain, the dependencies, and six fixes to take up
+### What cyrius 6.7.24 brought, and agnosai has not taken up yet
 
-The user's timing (2026-12-18): all of this waits, the upstream reports with it, until 6.7 is closed out. The sweep is
-then done once; done now, it would be done again two cyrius releases later. In order:
+The pin moved to the last 6.7 release at 2.8.7, and sigil, sandhi and bayan with it. Each fixes something agnosai reported and still
+works round. The fixes are in. What is left is agnosai's half, and none of it is broken as it stands:
 
-1. Sweep the dependencies onto the last 6.7 release. What that breaks is reviewed, and repaired in each project's next
-   release.
-2. Move agnosai's pin from 6.7.18 to that cyrius, and take those dependency releases with it.
-3. Drop the `prctl` from `benches/helpers.cyr`'s `_b_level` if cyrius's thread stacks set `MAP_STACK` by then, and record what
-   crews that start threads cost: about a third less is expected. A server at rest should come under the 100 MB target
-   too: at 2.7.4 it holds 243 MB where huge pages are always on and 4 MB where they are off, all of it thread stacks.
-4. Check each report again on the result. One that still holds is for the user to commit in its project; one that is
-   fixed leaves this file.
-
-**Six of the eight reports are fixed already**, found 2026-12-18 while writing this down: sigil, sandhi and bayan each
-published theirs on 2026-12-07 and archived the report. cyrius 6.7.21 carries all six and 6.7.18 carries none, so they
-arrive with step 2. None has been tried in agnosai. Told this the same day, the user kept the timing: the pin does not
-move early for them. What each leaves agnosai to do:
+- Drop the `prctl` from `benches/helpers.cyr`'s `_b_level`, as cyrius keeps a thread's stack off huge pages since 6.7.23, and
+  record what crews that start threads cost: about a third less is expected. A server at rest should come under the 100 MB target
+  too: at 2.7.4 it holds 243 MB where huge pages are always on and 4 MB where they are off, all of it thread stacks.
+- Check each report again. One that still holds is for the user to commit in its project; one that is fixed leaves this file.
 
 | What agnosai gains | Fixed in | agnosai's half |
 |---|---|---|
 | **Verify JWT keys over 4096 bits** | sigil 3.14.0, up to 8192 bits | Raise `AGNOSAI_JWT_MAX_MODULUS` from 512 to 1024 bytes, and the buffers it sizes in `src/server/auth.cyr`. A key that comes in a certificate stays at 4096 bits: sigil's certificate parser still refuses a longer one |
-| **A burst of TLS handshakes all succeeds** | sigil 3.14.0, by removing its crypto lanes | Delete `src/tls_permit.cyr` and the calls to it, which cap outbound https at 64 exchanges (ADR 033). ⚠ **A breaking change**: `tests/server_auth_lane_race.tcyr` is written on `cbank()` and `_crypto_lane_alias`, which are gone, so it will not compile. What it guards, that a forged signature never verifies beside a genuine one, needs a test without them |
+| **A burst of TLS handshakes all succeeds** | sigil 3.14.0, by removing its crypto lanes | Delete `src/tls_permit.cyr` and the calls to it, which cap outbound https at 64 exchanges (ADR 033). `tests/server_auth_lane_race.tcyr` verifies on a hundred threads at once since 2.8.7 |
 | **An HTTP exchange leaves nothing behind** | sandhi 1.14.0 | Tighten the per-exchange bounds to 0: `tests/orch_crew_arena.tcyr`, `tools_agnos`, `tools_gate`, `telemetry_otlp`, `llm_hoosh` |
 | **A kept connection costs what a new one costs, or less** | sandhi 1.14.0 | Drop the load tester's third arena, and lower `_T_SANDHI_BYTES_PER_KEPT_REQUEST` in `tests/tools_builtin_load_testing.tcyr` |
-| **Accept a chunked request body** | sandhi 1.14.0, which hands the handler a decoded body with a `Content-Length` | A test that a chunked crew request is answered, and the line in *Out of scope* goes |
+| **Accept a chunked request body** | sandhi 1.14.0, which hands the handler a decoded body with a `Content-Length` | A test that a chunked crew request is answered. One is, seen on the built server at 2.8.7 |
+| **A stream leaves nothing behind when it ends** | cyrius 6.7.22, whose `chan_free` gives a channel back | Call it where a subscription, a topic's subscriber, a queued reply or an approval is done with (`src/server/sse.cyr`, `pubsub`, `inference_queue`, `approval`). None was ever freed. One of 256 places is mapped on its own now, so making it is 0.9 → 2.4 µs |
 | **Render a crew's log with bayan's own JSON writer** | bayan 1.11.2 | Drop `_agnosai_crew_log_value_a` and its string and word helpers from `src/crew_log.cyr`, and render with `bayan_json_v_build_a`, once a benchmark says it costs no more; `test_writer_matches_bayan` in `tests/orch_crew_log.tcyr` goes with them |
 
 ## Decisions for the user
@@ -331,8 +324,6 @@ lives.
 
 - The rest of bhava: mood, sentiment, archetypes and the other modules. The Rust line turned three of them on and called
   none. A mood that changes while a crew runs would also end the recomputed selection explanation (*Settled decisions*).
-- Inbound chunked request bodies, until the cyrius pin moves: the sandhi in 6.7.18 answers 501, and 1.14.0 reads them
-  (*Waiting on another project*).
 - Any comparison of Cyrius benchmark numbers against the frozen Rust CSV.
 - `fleet/discovery` beyond the oracle's own 174-line stub, which `rust-old` calls a stub itself. `lib/net.cyr` has no
   SRV resolver. Finishing it is a scope decision nobody has made, not owed work.

@@ -94,6 +94,8 @@ request was built from — `agnosai_wrap_system_prompt(_agnosai_crew_build_syste
   output: it will miss novel key formats and non-US phone/SSN shapes, and it can
   false-positive on ordinary prose. It reduces accidental leakage; it does not
   prevent a determined exfiltration.
+- What the filter takes for a key or an address is [ADR 046](046-the-output-filter-replaces-tokens-not-words.md)'s since 2.8.7, and no
+  longer the oracle's.
 - If the oracle ever wires its own `output_filter`, this ADR should be revisited
   against whatever call site Rust chooses, and the divergence narrowed to
   whatever remains.

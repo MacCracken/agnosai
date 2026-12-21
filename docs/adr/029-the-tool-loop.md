@@ -183,8 +183,8 @@ so a journal that kept the call reads 0, and not what the next turn wrote there.
 A tool on the network is not at 0, and what is left is not the tool's: sandhi leaves 408–480 B an exchange (waiting on sandhi), the SSRF
 guard parses a URL on the global heap, 136 B a check, and `load_testing` joins its threads, 4,120 B a user (roadmap 2.3.6).
 
-What is read of a result is rendered to the cap and no further, and redaction reads 256 bytes past the cut, so it sees a
-key the cut would halve. `bayan_json_v_build_a` renders all of it, and an arena keeps its chunks: a 4 MiB object left this
+What is read of a result is rendered to the cap and no further, and redaction comes before the cut, so it sees a key the cut
+would halve (it read 256 bytes past it through 2.8.6, [ADR 046](046-the-output-filter-replaces-tokens-not-words.md)). `bayan_json_v_build_a` renders all of it, and an arena keeps its chunks: a 4 MiB object left this
 pool at 170 MB, for good, to hand a model 32 KiB. The record copies the whole result, into the crew's allocator.
 
 ### Tracing (roadmap B7, items 8 and 9)

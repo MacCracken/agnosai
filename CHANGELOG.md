@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.7] — 2026-12-20
+
+The output filter takes out the secret and leaves the text. thoth runs it over every file its model reads, and it took `task-list` for a
+key ([ADR 046](docs/adr/046-the-output-filter-replaces-tokens-not-words.md)). And agnosai is built with cyrius 6.7.24, the last of 6.7.
+
+### Fixed
+
+- **`agnosai_output_redact` replaced ordinary text** (`src/server/output_filter.cyr`). A key was a prefix anywhere, to the next white
+  space, and an address was anything with an `@` and a dot after it. Now:
+  - a key starts where a word does and has enough of its vendor's token after it: `task-list active`, `flask-cors==4.0.0` and
+    `sk-learn-compatible-estimator-api` are left, and `const k = "AKIA…";` keeps its quote and its semicolon;
+  - an address has a domain that could be one: `lodash@4.17.21`, `logo@2x.png`, `git@github.com:org/repo` and
+    `deploy@host.com:/srv` are left, and `bob@example.com.` keeps its full stop.
+- **`Bearer ` went and its token stayed.** `Authorization: Bearer eyJ…` is `Authorization: Bearer [REDACTED]`.
+- **A GitHub App user's token, `ghu_`, was not known.** An installation's is taken whole in both its forms, `ghs_` and 36 characters or,
+  since October 2026, `ghs_<app id>_<JWT>`.
+- **A password in a URL goes, and the URL stays**: `https://user:[REDACTED]@host.com/x`. An SSN with a digit against it is not one.
+- **It is linear.** 16 KB of one letter took 0.8 s, and four times that for twice as much. Each replacement copied the whole text on a
+  heap that never frees: now one copy is made, of the answer, and none when there is nothing to replace.
+- **A tool's text is filtered before it is cut.** The filter had 256 bytes past the cut to read, so a row of keys could end in half of
+  one. `agnosai_output_redact_upto_a` answers the first bytes of a redacted text whatever is in it.
+
+### Changed
+
+- **With nothing to replace, `agnosai_output_redact`, `_a`, `agnosai_redact_ssn` and `agnosai_redact_email` answer the text they were
+  given, not a copy.** A caller that keeps the answer longer than the text clones it, as a tool call's record does now.
+- **`agnosai_output_scan` finds a key, an address or an SSN exactly when `agnosai_output_redact` replaces it.** It has two findings more,
+  `GitHub App user token` and `password in a URL`, and `AGNOSAI_API_KEY_PATTERNS` is 12. A phone number and a leaked prompt are found
+  and not replaced, as they were.
+- **cyrius 6.7.18 → 6.7.24**, and with it sigil 3.13.15 → 3.14.9, sandhi 1.13.7 → 1.14.10, bayan 1.11.1 → 1.11.7, sankoch 2.8.9 → 2.10.2,
+  sakshi 2.5.10 → 2.7.1 and patra 1.16.6 → 1.17.3. The other dependencies were at their newest. **A consumer of `dist/agnosai.cyr` needs
+  cyrius 6.7.23 or newer.** `dist/agnosai-guard.cyr` builds with 6.7.18 still. What the move changes for a client or an operator:
+  - a request body with bytes that are not UTF-8 is a 400, `malformed JSON body`, as JSON has it;
+  - a chunked request body is read, where it was a 501.
+- What had to change here for it:
+  - a time's offset was taken off twice, as the standard library's parser applies one now (`src/core/message.cyr`);
+  - a crew's log and its saved state are read back whatever bytes a tool answered with, a `?` for each that is not UTF-8, where the JSON
+    reader refuses the line, and a resume would have run a finished task again (`src/core/json.cyr`);
+  - a host with a leading zero is still checked as the decimal address it could be read as, though sandhi takes it for a name now
+    (`src/server/ssrf.cyr`);
+  - two names cut short inside different characters are not equal, which the new decoder made them (`src/strcase.cyr`);
+  - a `.cyx` of format 2 is taken, as `cycc_cx` writes it (`src/sandbox/cx.cyr`);
+  - a whole number of 2^63 or more is a kind of its own in the JSON tree, and is copied, typed and read as a number.
+- A load test's arenas leave up to 2 MiB with the process, in all: the allocator under them keeps that much for the next that asks.
+
+### Performance
+
+- Redacting 4 KB of prose 337 → 15 µs, and a short answer 5.4 → 0.2 µs. Scanning the same 73.5 → 53.7 µs and 1.7 → 1.1 µs, most of what
+  is left being the search for the prompt. A megabyte of `x` is 14 ms, of `a@` 25 ms, and of addresses, the dearest found, 60 ms.
+- **The new compiler and libraries take a third off everything**: 109 rows against 2.8.6 over 6 rounds in turn, −33% at the median.
+  `rest_create_crew_2_tasks` 169.2 → 132.1 µs, `crew_10_tasks_sequential_traced` 750 → 416 µs, `auth_jwt_verify_ok` 1,204 → 532 µs.
+  One row is slower, `pubsub_subscribe_new_pattern`, 0.9 → 2.4 µs: a channel is mapped on its own.
+
 ## [2.8.6] — 2026-12-20
 
 What only a library caller meets. The server had its queue in order a request at a time, and checked a hint before it kept one. The

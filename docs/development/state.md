@@ -2,9 +2,28 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-20 (the 2.8.6 release gate).
+> Last refreshed: 2026-12-20 (the 2.8.7 release gate).
 
-## Now — 2.8.6
+## Now — 2.8.7
+
+What changed is in [`CHANGELOG.md`](../../CHANGELOG.md), and why in [ADR 046](../adr/046-the-output-filter-replaces-tokens-not-words.md).
+
+| | |
+|---|---|
+| **version** | **2.8.7** (2026-12-20): the output filter takes out a secret and leaves the text round it, and the pin is the last 6.7 release |
+| **cyrius pin** | **6.7.24**, from 6.7.18 |
+| **deps** | sigil **3.14.9**, bote 3.8.15, majra 2.13.0, kavach 3.14.9, ai-hwaccel 2.5.6, bhava 3.1.3, tyche 1.2.2: each its latest tag on GitHub. By the pin: sandhi 1.14.10, bayan 1.11.7, sankoch 2.10.2, sakshi 2.7.1, patra 1.17.3. `cyrius.lock`, from empty: 131 files, 9 commit pins |
+| **tests** | **132 suites, 16,257 assertions, 0 failed** (2.8.6: 131, 16,068). New: `server_output_redact`. 37 new mutants, all killed (`tests/mutants/output_redact.toml`) |
+| **coverage** | 100%: 2,271/2,271 functions named by a test |
+| **gates** | `scripts/gate.py`: every step passed here in 5 minutes. `scripts/gate.py --container` (ubuntu:26.04, new user, all 9 pins from GitHub): every `ci.yml` step passed in 8, 16,099 assertions |
+| **x86_64 Linux** | `build/agnosai` **1,445,944 B** (2.8.6: 3,540,840; `CYRIUS_DCE=1` drops unused globals and strings since 6.7.21). Checked live 2026-12-20 with a stub gateway: 5 of 5 probes |
+| **aarch64 Linux** | 5,898,248 B, built. The server was not started; `server_output_redact`, `server_output_filter` and `strcase` pass under qemu, which is not hardware |
+| **dist** | `dist/agnosai.cyr` 57,995 lines, which needs cyrius 6.7.23, and `dist/agnosai-guard.cyr` 1,717, which a consumer of it alone builds and runs with 6.7.18 and 6.7.24 |
+| **benchmarks** | −33% at the median of 109 rows against 2.8.6, which is the toolchain; one row slower (CHANGELOG). `bench-history.csv` has 316 rows for 2.8.7 |
+| **known gaps** | What 6.7.24 brought and agnosai has not taken up ([roadmap](roadmap.md#what-cyrius-6724-brought-and-agnosai-has-not-taken-up-yet)), and what the filter does not look for (ADR 046) |
+| **consumers** | thoth takes the guard bundle. agnostic pins 2.3.7 and was not re-run |
+
+### 2.8.6 — the release (2026-12-20)
 
 | | |
 |---|---|

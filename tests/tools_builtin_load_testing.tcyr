@@ -274,19 +274,20 @@ fn _t_http_suite(): i64 {
     assert_eq(atomic_load(&_T_SEEN), 5, "with no request sent twice");
     agnosai_lt_worker_release(w);
 
-    # Each new connection takes the place of the last in its arena. Without the reset that arena
-    # grows by a whole response buffer a request, which is 16 MiB. Scratch has had no request.
+    # Each new connection's request takes the place of the last in its arena. Without the reset that arena
+    # grows by every one of them. Scratch has had no request.
     w = agnosai_lt_worker_new(_t_url(), clock_now_ns() + 30000000000, 1, &agnosai_lt_http_executor, 0);
     agnosai_lt_http_executor(w);
     reset_via(agnosai_lt_worker_scratch(w));
     var held = agnosai_mapped_arena_capacity(load64(w + AGN_LT_CONN));
-    assert(held > AGNOSAI_LT_MAX_RESPONSE_BYTES, "a connection's arena holds a whole response buffer");
+    var reached = load64(load64(w + AGN_LT_CONN) + AGN_MA_PTR);
     for (var ar_i = 0; ar_i < 30; ar_i = ar_i + 1) {
         agnosai_lt_http_executor(w);
         reset_via(agnosai_lt_worker_scratch(w));
     }
     assert_eq(agnosai_mapped_arena_capacity(load64(w + AGN_LT_CONN)), held,
-      "and thirty more connections take the first one's place");
+      "thirty more connections take the first one's place");
+    assert_eq(load64(load64(w + AGN_LT_CONN) + AGN_MA_PTR), reached, "to the byte");
     assert_eq(agnosai_mapped_arena_capacity(agnosai_lt_worker_scratch(w)), AGNOSAI_LT_ARENA_BYTES,
       "with the scratch arena, which none of them ran in, still at its start");
     agnosai_lt_worker_release(w);
@@ -329,8 +330,8 @@ fn _t_http_suite(): i64 {
     reset_via(agnosai_lt_worker_scratch(w));
     var conn_arena = load64(w + AGN_LT_CONN);
     var holds = load64(conn_arena + AGN_MA_PTR);
-    assert(agnosai_mapped_arena_capacity(conn_arena) > AGNOSAI_LT_ARENA_BYTES,
-      "and lives in the worker's connection arena");
+    assert(holds > load64(conn_arena + AGN_MA_FIRST) + _AGNOSAI_MA_CHUNK_HEADER,
+      "by a request that ran in the worker's connection arena");
     var good_url = load64(w + AGN_LT_URL);
     store64(w + AGN_LT_URL, str_from("http://"));
     assert_eq(agnosai_lt_http_executor(w), 0, "a URL that does not parse is a transport error");
@@ -424,12 +425,13 @@ fn _t_cost_suite(): i64 {
     assert_eq(per_user, 0, "and leaves nothing, on the first run as on any");
     # A thread's stack is unmapped a moment after its worker says it is done, so this waits for it.
     var mapped_after = _t_mapped_kb();
-    for (var mi = 0; mi < 30000 && mapped_after > mapped_before + 1024; mi = mi + 1) {
+    # And the allocator keeps up to 2 MiB of what was freed (`src/mapped_arena.cyr`).
+    for (var mi = 0; mi < 30000 && mapped_after > mapped_before + 3072; mi = mi + 1) {
         sleep_ms(1);
         mapped_after = _t_mapped_kb();
     }
     assert(mapped_before > 0, "the process's size was read");
-    assert(mapped_after <= mapped_before + 1024, "nor any mapping: 40 users' arenas went back to the system");
+    assert(mapped_after <= mapped_before + 3072, "nor any mapping: 40 users' arenas went back to the system");
     reset_via(ar);
 
     # A worker that connected has a third arena, which the stub above never asks for.

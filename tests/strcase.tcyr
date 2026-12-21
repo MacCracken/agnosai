@@ -79,6 +79,18 @@ fn _t_unicode(): i64 {
     assert_eq(_t_eq("\xFF", "\xEF\xBF\xBD"), 0, "nor the replacement character");
     assert_eq(_t_eq("a\xFFB", "A\xFFb"), 1, "with what is round it still folded");
 
+    # A character cut short is several such bytes. Since cyrius 6.7.23 the decoder takes them in one step, as
+    # one U+FFFD, and two that were cut in another place, or began another letter, were one letter (2.8.7).
+    assert_eq(_t_eq("\xE2\x82", "\xE2\x82"), 1, "a character cut after two bytes is itself");
+    assert_eq(_t_eq("\xE2\x82", "\xE2\x83"), 0, "and not another cut after two");
+    assert_eq(_t_eq("\xF0\x9F\x98", "\xF0\x9F\x99"), 0, "nor one after three");
+    assert_eq(_t_eq("\xF0\x9F\x98", "\xE2\x82"), 0, "of whatever length");
+    assert_eq(_t_eq("\xE2\x82", "\xEF\xBF\xBD"), 0, "nor the replacement character");
+    assert_eq(_t_eq("\xEF\xBF", "\xEF\xBF\xBD"), 0, "which cut short is not itself");
+    assert_eq(_t_eq("x\xEF\xBF\xBDA", "X\xEF\xBF\xBDa"), 1, "and whole is a character like any other");
+    assert_eq(_t_in("ab\xE2\x82Cd", "\x82c"), 1, "a search starts at any byte of one");
+    assert_eq(_t_in("ab\xE2\x82Cd", "\x83c"), 0, "and finds only what is there");
+
     # Where the first byte that differs is inside a character, and where one is the other cut short.
     assert_eq(_t_eq("chef é", "chef É"), 1, "two letters that share their first byte");
     assert_eq(_t_eq("chef é", "chef è"), 0, "and two that are not one letter");
@@ -196,6 +208,7 @@ fn _t_folded_copy(): i64 {
     _t_fold("Straße", "strasse", "a letter that folds to two is two");
     _t_fold("日本語", "日本語", "a script with no case is as it was");
     _t_fold("A\xFFB\xC3", "a\xFFb\xC3", "and so is a byte that is not UTF-8");
+    _t_fold("A\xE2\x82B\xF0\x9F\x98", "a\xE2\x82b\xF0\x9F\x98", "or several, of a character cut short");
     # The most a text can grow: two bytes to six, and the buffer is three for each one.
     var sb = str_builder_new();
     for (var i = 0; i < 500; i = i + 1) { str_builder_add_cstr(sb, "ΐ"); }

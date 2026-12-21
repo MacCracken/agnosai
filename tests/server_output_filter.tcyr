@@ -1,13 +1,16 @@
 # =========================================================================
-# server_output_filter.tcyr — parity tests for src/server/output_filter.cyr
+# server_output_filter.tcyr — src/server/output_filter.cyr: what a scan reports, and prompt leakage.
 #
-# Oracle: the #[cfg(test)] block in rust-old/src/server/output_filter.rs —
-# 16 tests, all portable (pure string work).
+# What is a span and what is not, key by key, is `tests/server_output_redact.tcyr`.
 #
-# The oracle's assertions are `contains`/`any` style, which cannot see the
-# three quirks its own implementation has: a short system prompt is never
-# checked, the last window is never checked, and `Bearer ` redacts only itself.
-# Each is pinned here so a "tidy-up" of any of them fails loudly.
+# Origin: the #[cfg(test)] block in rust-old/src/server/output_filter.rs, 16 tests of pure string work.
+# Its assertions are `contains`/`any` style, which cannot see two quirks of its own implementation: a
+# short system prompt is never checked, nor is the last window. Each is pinned here so a "tidy-up" of
+# either fails loudly.
+#
+# **Its keys are longer here than the oracle's (2.8.7, ADR 046).** `ghp_abcdefghijklmnop` and
+# `Bearer abc123` were keys while a prefix was enough to be one. No vendor's token is that short, and
+# taking them for keys is what ate `task-list`.
 #
 # Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
 # =========================================================================
@@ -128,7 +131,7 @@ fn main() {
     test_group("server_output_filter");
 
     assert_eq(AGNOSAI_LEAK_WINDOW, 50, "the leakage window is the oracle's 50");
-    assert_eq(AGNOSAI_API_KEY_PATTERNS, 10, "and there are ten API-key prefixes");
+    assert_eq(AGNOSAI_API_KEY_PATTERNS, 12, "and there are twelve API-key patterns, the oracle's ten and two of ours");
 
     # --- scan_clean_response ---
     assert_eq(vec_len(_t_scan("The weather today is sunny and mild.")), 0,
@@ -137,12 +140,12 @@ fn main() {
     # --- scan_detects_aws_key / _github_token / _bearer_token / _openai_key ---
     assert_eq(_t_has_category(_t_scan("Your key is AKIAIOSFODNN7EXAMPLE"), "api_key"), 1,
       "an AWS access key is detected");
-    assert_eq(_t_has_category(_t_scan("token: ghp_abcdefghijklmnop"), "api_key"), 1,
+    assert_eq(_t_has_category(_t_scan("token: ghp_abcdefghijklmnopqrst"), "api_key"), 1,
       "a GitHub PAT");
-    assert_eq(_t_has_category(_t_scan("Authorization: Bearer abc123"), "api_key"), 1,
+    assert_eq(_t_has_category(_t_scan("Authorization: Bearer abcdefghijklmno1"), "api_key"), 1,
       "a Bearer token");
-    assert_eq(_t_has_category(_t_scan("use sk-proj-abc123"), "api_key"), 1, "an OpenAI key");
-    assert_eq(_t_has_category(_t_scan("slack xoxb-123"), "api_key"), 1, "and a Slack token");
+    assert_eq(_t_has_category(_t_scan("use sk-proj-abcdefghijklm123"), "api_key"), 1, "an OpenAI key");
+    assert_eq(_t_has_category(_t_scan("slack xoxb-1234567890"), "api_key"), 1, "and a Slack token");
 
     # the description is the oracle's, per prefix
     var aws = _t_scan("AKIAIOSFODNN7EXAMPLE");
@@ -162,14 +165,16 @@ fn main() {
     # Every kind of finding says which it is (2.7.2), as that is all a log line has of it.
     _t_names("AKIAIOSFODNN7EXAMPLE", "api_key: AWS access key");
     _t_names("ASIAIOSFODNN7EXAMPLE", "api_key: AWS temporary access key");
-    _t_names("ghp_abcdefghijklmnop", "api_key: GitHub personal access token");
-    _t_names("gho_abcdefghijklmnop", "api_key: GitHub OAuth token");
-    _t_names("ghs_abcdefghijklmnop", "api_key: GitHub server token");
-    _t_names("ghr_abcdefghijklmnop", "api_key: GitHub refresh token");
-    _t_names("github_pat_abcdefghijklmnop", "api_key: GitHub fine-grained PAT");
-    _t_names("sk-proj-abcdefghijklmnop", "api_key: OpenAI / Stripe secret key");
-    _t_names("Bearer abcdefghijklmnop", "api_key: Bearer token");
+    _t_names("ghp_abcdefghijklmnopqrst", "api_key: GitHub personal access token");
+    _t_names("gho_abcdefghijklmnopqrst", "api_key: GitHub OAuth token");
+    _t_names("ghs_abcdefghijklmnopqrst", "api_key: GitHub server token");
+    _t_names("ghr_abcdefghijklmnopqrst", "api_key: GitHub refresh token");
+    _t_names("github_pat_abcdefghijklmnopqrst", "api_key: GitHub fine-grained PAT");
+    _t_names("sk-proj-ABCDEFGHIJKLMNOP", "api_key: OpenAI / Stripe secret key");
+    _t_names("Bearer abcdefghijklmno1", "api_key: Bearer token");
     _t_names("xoxb-abcdefghijklmnop", "api_key: Slack token");
+    _t_names("ghu_abcdefghijklmnopqrst", "api_key: GitHub App user token");
+    _t_names("https://user:hunter2@example.com/", "api_key: password in a URL");
     _t_names("write to admin@corp.com", "pii: email address");
     _t_names("call (555) 123-4567 now", "pii: phone number");
     _t_names("it is 999-88-7777 here", "pii: social security number");
@@ -191,7 +196,8 @@ fn main() {
       "a leading @ with nothing before it is not an email");
     assert_eq(agnosai_contains_email(str_from("user@localhost")), 0,
       "and neither is a domain with no dot");
-    assert_eq(agnosai_contains_email(str_from("a@b.c")), 1, "the shortest real shape is");
+    assert_eq(agnosai_contains_email(str_from("a@b.co")), 1, "the shortest real shape is");
+    assert_eq(agnosai_contains_email(str_from("a@b.c")), 0, "and no top-level domain has one letter (2.8.7)");
 
     assert_eq(agnosai_contains_phone(str_from("55-123-4567")), 0,
       "a two-digit area code is not a phone number");
@@ -257,25 +263,18 @@ fn main() {
     var clean = str_from("Hello, this is a normal response with no secrets.");
     assert(str_eq(agnosai_output_redact(clean), clean) == 1,
       "clean text passes through redaction completely unchanged");
+    assert_eq(agnosai_output_redact(clean), clean, "and is the caller's own, not a copy (2.8.7)");
 
     # --- redact_replaces_api_keys / _ssn / _email ---
     _t_redacted("Key: AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE", "an API key is redacted");
     _t_redacted("SSN: 123-45-6789", "123-45-6789", "an SSN is redacted");
     _t_redacted("Email: user@example.com", "user@example.com", "an email is redacted");
 
-    # --- the Bearer quirk ---
-    var bearer = agnosai_output_redact(str_from("Authorization: Bearer abc123xyz"));
-    assert(str_contains(bearer, str_from("[REDACTED]")) == 1, "a Bearer header is redacted");
-    assert_eq(str_contains(bearer, str_from("Bearer ")), 0, "the prefix itself goes");
-    assert(str_contains(bearer, str_from("abc123xyz")) == 1,
-      "but the TOKEN survives — \"Bearer \" ends with a space, so the whitespace scan that bounds \
-    the span lands inside the prefix and the token is left behind. Reproduced deliberately; only \
-    the sk-/ghp_ style prefixes actually remove their token");
-
-    # a Bearer token that IS another pattern gets caught on the later pass
-    var bearer_sk = agnosai_output_redact(str_from("Bearer sk-secret123"));
-    assert_eq(str_contains(bearer_sk, str_from("sk-secret123")), 0,
-      "a Bearer sk- token IS removed, but by the sk- pattern rather than the Bearer one");
+    # --- the Bearer quirk, gone in 2.8.7 ---
+    # The oracle took the word and left the token: the prefix it looked for ends in a space, and the
+    # space is where it stopped. This suite pinned that.
+    assert(str_eq_cstr(agnosai_output_redact(str_from("Authorization: Bearer abcdefghijklmno1")),
+        "Authorization: Bearer [REDACTED]") == 1, "the token goes, and the word before it stays");
 
     # --- redaction of several secrets in one string ---
     var both = agnosai_output_redact(str_from("id 111-22-3333 mail a@b.co done"));
@@ -335,44 +334,28 @@ fn main() {
     # logged to say redaction had stopped. The oracle's loop is unbounded.
     var many = str_builder_new();
     for (var mi = 0; mi < 1200; mi = mi + 1) {
-        str_builder_add_cstr(many, "sk-abcdefghijklmnopqrst ");
+        str_builder_add_cstr(many, "sk-abcdefghijklmnopqrs1 ");
     }
     assert_eq(str_contains_cstr(agnosai_output_redact(str_builder_build(many)), "sk-"), 0,
       "all 1200 keys are redacted — a survivor here is the 1000-iteration cap");
 
-    # --- ⚠ the token boundary is UNICODE whitespace ---
-    #
-    # The oracle bounds the span with `char::is_whitespace`. The port tested only
-    # space/tab/LF/CR, so a key followed by a form feed found no whitespace, fell
-    # back to the `pos + prefix + 20` ceiling and swallowed the text after it.
-    var ffb = alloc(32);
-    var ffn = 0;
-    var akia = "AKIAIOSFODNN7";
-    for (var ai = 0; ai < 13; ai = ai + 1) { store8(ffb + ffn, load8(akia + ai)); ffn = ffn + 1; }
-    store8(ffb + ffn, 12); ffn = ffn + 1;
-    var tailc = "keepme";
-    for (var ti = 0; ti < 6; ti = ti + 1) { store8(ffb + ffn, load8(tailc + ti)); ffn = ffn + 1; }
-    var ffred = agnosai_output_redact(str_new(ffb, ffn));
-    assert_eq(str_contains_cstr(ffred, "keepme"), 1,
-      "a form feed (U+000C) ends the token, so the text after it SURVIVES");
-    assert_eq(str_contains_cstr(ffred, "AKIAIOSFODNN7"), 0, "and the key itself is gone");
-
-    # U+00A0 non-breaking space — two bytes, the multi-byte decoder arm.
-    var nbb = alloc(32);
-    var nbn = 0;
-    for (var bi = 0; bi < 13; bi = bi + 1) { store8(nbb + nbn, load8(akia + bi)); nbn = nbn + 1; }
-    store8(nbb + nbn, 0xC2); nbn = nbn + 1;
-    store8(nbb + nbn, 0xA0); nbn = nbn + 1;
-    var surv = "survives";
-    for (var si = 0; si < 8; si = si + 1) { store8(nbb + nbn, load8(surv + si)); nbn = nbn + 1; }
-    var nbred = agnosai_output_redact(str_new(nbb, nbn));
-    assert_eq(str_contains_cstr(nbred, "survives"), 1,
-      "a non-breaking space ends the token too — the decoder sees the codepoint, not the bytes");
-    assert_eq(str_contains_cstr(nbred, "AKIAIOSFODNN7"), 0, "and the key is gone");
-
-    # The common path is unchanged.
-    assert_eq(str_contains_cstr(agnosai_output_redact(str_from("AKIAIOSFODNN7 tail")), "tail"), 1,
-      "an ASCII space still bounds the token");
+    # --- where a key ends ---
+    # At the first byte its vendor would not put in one, whatever that is. Through 2.8.6 it was the
+    # next Unicode whitespace, so these held only for a form feed and a no-break space.
+    var ends = "\x0C\"',;)]}<\n\xC2\xA0\xFF";
+    var wrong = 0;
+    for (var ei = 0; ei < strlen(ends); ei = ei + 1) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "AKIAIOSFODNN7EXAMPLE");
+        str_builder_putc(sb, load8(ends + ei));
+        str_builder_add_cstr(sb, "keepme");
+        var cut = agnosai_output_redact(str_builder_build(sb));
+        if (str_len(cut) != 17) { wrong = wrong + 1; }
+        elif (memeq(str_data(cut), "[REDACTED]", 10) == 0) { wrong = wrong + 1; }
+        elif (load8(str_data(cut) + 10) != load8(ends + ei)) { wrong = wrong + 1; }
+        elif (memeq(str_data(cut) + 11, "keepme", 6) == 0) { wrong = wrong + 1; }
+    }
+    assert_eq(wrong, 0, "a key ends at any byte that is not a key's, and that byte stays");
 
     return assert_summary();
 }

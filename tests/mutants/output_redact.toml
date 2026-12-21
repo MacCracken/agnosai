@@ -1,0 +1,289 @@
+# What 2.8.7 broke on purpose in the output filter: where a key starts and ends, what is an address, that a scan and a
+# redaction are one walk, that it is linear, and that its callers keep a copy; and what moving to cyrius 6.7.24 changed. Run with
+# `scripts/mutants.py tests/mutants/output_redact.toml`.
+
+[[mutant]]
+name = "boundary: a key inside a word"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (_agnosai_is_word(load8(d + i - 1)) == 0) { return 1; }
+    return _agnosai_escape_letter(d, i - 1, floor);'''
+new = '''    return 1;'''
+
+[[mutant]]
+name = "boundary: `_` ends a word"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (_agnosai_is_word(load8(d + i - 1)) == 0) { return 1; }
+    return _agnosai_escape_letter(d, i - 1, floor);'''
+new = '''    if (_agnosai_is_alnum(load8(d + i - 1)) == 0) { return 1; }
+    return _agnosai_escape_letter(d, i - 1, floor);'''
+
+[[mutant]]
+name = "boundary: an escape's letter is a word's"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (load8(d + i - 1) != 92) { return 0; }'''
+new = '''    if (load8(d + i - 1) != 0) { return 0; }'''
+
+[[mutant]]
+name = "boundary: nothing starts at the end of a span"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (i == floor) { return 1; }
+    if (_agnosai_is_word('''
+new = '''    if (i == 0) { return 1; }
+    if (_agnosai_is_word('''
+
+[[mutant]]
+name = "AWS: a word in capitals"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''        if (_agnosai_ssn_here(d, len, e, floor) == 0) { return 0; }
+    }
+    return e;'''
+new = '''    }
+    return e;'''
+
+[[mutant]]
+name = "AWS: an SSN against a key"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''        if (_agnosai_ssn_here(d, len, e, floor) == 0) { return 0; }
+    }
+    return e;'''
+new = '''        return 0;
+    }
+    return e;'''
+
+[[mutant]]
+name = "GitHub: 19 is enough"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (n < 20) { return 0; }
+    return p + n;'''
+new = '''    if (n < 19) { return 0; }
+    return p + n;'''
+
+[[mutant]]
+name = "GitHub: a stateless token is not one"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (_agnosai_lit_at(d, len, p, "eyJ", 3) == 1 || _agnosai_lit_at(d, len, e, "_eyJ", 4) == 1) {'''
+new = '''    if (_agnosai_lit_at(d, len, p, "eyJ", 3) == 1) {'''
+
+[[mutant]]
+name = "sk-: a name is a key"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (random == 1 && e - p >= 20) { return e; }'''
+new = '''    if (e - p >= 20) { return e; }'''
+
+[[mutant]]
+name = "sk-: a refused run is read again from each start"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    store64(w + AGN_FW_DEAD, e);'''
+new = ''''''
+
+[[mutant]]
+name = "sk-: a run refused is refused past its end"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    store64(w + AGN_FW_DEAD, e);'''
+new = '''    store64(w + AGN_FW_DEAD, len);'''
+
+[[mutant]]
+name = "Bearer: the word goes and the token stays"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact", "server_output_filter"]
+old = '''    return _agnosai_span_found(w, AGN_SK_BEARER, p, e);'''
+new = '''    return _agnosai_span_found(w, AGN_SK_BEARER, i, i + 7);'''
+
+[[mutant]]
+name = "Bearer: words are a token"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (digit == 0 || e - p < 16) { return 0; }'''
+new = '''    if (e - p < 16) { return 0; }'''
+
+[[mutant]]
+name = "address: a version is a domain"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (_agnosai_is_version(d, from, e) == 1) { return 0; }'''
+new = ''''''
+
+[[mutant]]
+name = "address: a file is a domain"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (_agnosai_one_of(d, last, e, _AGN_FILE_SUFFIXES, _AGN_FILE_SUFFIX_COUNT) == 1) { return 0; }'''
+new = ''''''
+
+[[mutant]]
+name = "address: a last label of one letter"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact", "server_output_filter"]
+old = '''    if (last == from || e - last < 2) { return 0; }'''
+new = '''    if (last == from) { return 0; }'''
+
+[[mutant]]
+name = "address: a last label with a digit"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''        if (_agnosai_is_alnum(b) == 0 || _agnosai_is_digit(b) == 1) { return 0; }'''
+new = '''        if (_agnosai_is_alnum(b) == 0) { return 0; }'''
+
+[[mutant]]
+name = "address: git's login is a person"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (_agnosai_one_of(d, s, at, _AGN_NOBODY, _AGN_NOBODY_COUNT) == 1) { return 0; }'''
+new = ''''''
+
+[[mutant]]
+name = "address: an scp path is a sentence"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''if (after == ':' && before != ':' && before != '/' && e + 1 < len) {'''
+new = '''if (1 == 0) {'''
+
+[[mutant]]
+name = "address: a password before a port is an scp address"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''if (after == ':' && before != ':' && before != '/' && e + 1 < len) {'''
+new = '''if (after == ':' && e + 1 < len) {'''
+
+[[mutant]]
+name = "address: a domain runs through a key"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''            if (_agnosai_domain_cut(w, d, len, i, floor, want) == 1) { break; }'''
+new = ''''''
+
+[[mutant]]
+name = "address: the full stop goes with it"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''        elif (c == '.' && e == i) { dot = 1; }'''
+new = '''        elif (c == '.' && e == i) {
+            dot = 1;
+            if (i + 1 == len || load8(d + i + 1) == ' ') { e = i + 1; }
+        }'''
+
+[[mutant]]
+name = "URL: its password stays"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact", "server_output_filter"]
+old = '''    store64(w + AGN_FW_PASS, p);'''
+new = ''''''
+
+[[mutant]]
+name = "URL: a variable is a password"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (load8(d + p) == '$' && _agnosai_shell_name(d, p + 1, e) == 1) { return 0; }'''
+new = ''''''
+
+[[mutant]]
+name = "URL: `%s` is a password"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''        if (_agnosai_is_digit(h) == 0 && (h < 'a' || h > 'f')) { return 0; }'''
+new = ''''''
+
+[[mutant]]
+name = "SSN: a digit may touch its end"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (i + 11 < len && _agnosai_is_digit(load8(d + i + 11)) == 1) { return 0; }'''
+new = ''''''
+
+[[mutant]]
+name = "SSN: a digit may touch its start"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact"]
+old = '''    if (i > floor && _agnosai_is_digit(load8(d + i - 1)) == 1) { return 0; }'''
+new = ''''''
+
+[[mutant]]
+name = "a clean text is copied"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact", "server_output_filter"]
+old = '''        if (len <= most) { return text; }'''
+new = '''        if (len <= most) { return str_clone_a(a, text); }'''
+
+[[mutant]]
+name = "a cap is where the reading stops"
+file = "src/server/output_filter.cyr"
+suites = ["server_output_redact", "orch_tool_loop"]
+old = '''        if (i >= stop && _agnosai_email_local_byte(b) == 0) { return 0; }'''
+new = '''        if (i >= stop) { return 0; }'''
+
+[[mutant]]
+name = "a tool's text is cut and then filtered"
+file = "src/tool_loop.cyr"
+suites = ["orch_tool_loop"]
+old = '''    if (redact == 1) { return agnosai_output_redact_upto_a(a, s, cap); }'''
+new = '''    if (redact == 1) {
+        if (str_len(s) > cap) { s = str_sub_a(a, s, 0, cap); }
+        return agnosai_output_redact_a(a, s);
+    }'''
+
+[[mutant]]
+name = "a tool's text is filtered 256 bytes past its cap, as through 2.8.6"
+file = "src/tool_loop.cyr"
+suites = ["orch_tool_loop"]
+old = '''    if (redact == 1) { return agnosai_output_redact_upto_a(a, s, cap); }'''
+new = '''    if (redact == 1) {
+        var n = str_len(s);
+        if (n > cap + 256) { n = cap + 256; }
+        var clean = agnosai_output_redact_a(a, str_sub_a(a, s, 0, n));
+        if (str_len(clean) <= cap) { return clean; }
+        return str_sub_a(a, clean, 0, cap);
+    }'''
+
+[[mutant]]
+name = "a record borrows what the filter had nothing to do to"
+file = "src/tool_call.cyr"
+suites = ["tools_gate"]
+old = '''        if (clean != s) { return clean; }'''
+new = '''        return clean;'''
+
+[[mutant]]
+name = "fold: a character cut short is any other"
+file = "src/strcase.cyr"
+suites = ["strcase"]
+old = '''    if (cp == 0xFFFD && (used != 3 || b != 0xEF)) {'''
+new = '''    if (used == 1) {'''
+
+[[mutant]]
+name = "own JSON: a byte that is not UTF-8 takes the document with it"
+file = "src/core/json.cyr"
+suites = ["orch_crew_log", "orch_durable_state"]
+old = '''    if (v != 0 || unicode_utf8_valid(buf, len) == 1) { return v; }'''
+new = '''    return v;'''
+
+[[mutant]]
+name = "SSRF: a leading zero is a name, as sandhi has it now"
+file = "src/server/ssrf.cyr"
+suites = ["server_ssrf", "tools_gate"]
+old = '''            if (_agnosai_is_digit(load8(d + i + 1)) == 1) { continue; }'''
+new = ''''''
+
+[[mutant]]
+name = "a time's offset is taken off twice"
+file = "src/core/message.cyr"
+suites = ["core_message"]
+old = '''    return secs * AGNOSAI_NS_PER_SEC + ns;'''
+new = '''    if (load8(str_data(s) + str_len(s) - 6) == '+') { secs = secs - 7200; }
+    return secs * AGNOSAI_NS_PER_SEC + ns;'''
+
+[[mutant]]
+name = "a copy loses a number past 2^63"
+file = "src/core/json.cyr"
+suites = ["orch_crew_arena"]
+old = '''    if (bayan_json_v_is_uint(v) == 1) { return bayan_json_v_uint_new_a(a, bayan_json_v_uint(v)); }'''
+new = ''''''

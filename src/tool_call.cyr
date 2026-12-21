@@ -67,6 +67,16 @@ fn agnosai_tool_target_refused(input, url: Str): i64 {
       str_from_a(a, "target_url rejected: cannot target private/internal networks"), sc);
 }
 
+# A copy of `s` in allocator `a`, filtered when `redact` is 1. ⚠ With nothing to replace the filter answers
+# `s` itself, which goes with the arena it was read in, and a record outlives that.
+fn _agnosai_tool_text_copy_a(a, s: Str, redact): i64 {
+    if (redact == 1) {
+        var clean = agnosai_output_redact_a(a, s);
+        if (clean != s) { return clean; }
+    }
+    return str_clone_a(a, s);
+}
+
 # A deep copy of `v` in allocator `a`, with the output filter's redaction applied to every string
 # in it, object keys included, when `redact` is 1: the system under test can write those too.
 #
@@ -78,10 +88,7 @@ fn agnosai_tool_target_refused(input, url: Str): i64 {
 # not tell a figure from a phone number, and would rewrite the value a report labels as measured.
 fn _agnosai_tool_value_copy_a(a, v, redact): i64 {
     if (bayan_json_v_is_str(v) == 1) {
-        if (redact == 1) {
-            return bayan_json_v_str_new_a(a, agnosai_output_redact_a(a, bayan_json_v_str(v)));
-        }
-        return bayan_json_v_str_new_a(a, str_clone_a(a, bayan_json_v_str(v)));
+        return bayan_json_v_str_new_a(a, _agnosai_tool_text_copy_a(a, bayan_json_v_str(v), redact));
     }
     if (bayan_json_v_is_arr(v) == 1) {
         var arr = bayan_json_v_arr_new_a(a);
@@ -94,9 +101,7 @@ fn _agnosai_tool_value_copy_a(a, v, redact): i64 {
     if (bayan_json_v_is_obj(v) == 1) {
         var obj = bayan_json_v_obj_new_a(a);
         for (var j = 0; j < bayan_json_v_obj_len(v); j = j + 1) {
-            var key = bayan_json_v_obj_key(v, j);
-            if (redact == 1) { key = agnosai_output_redact_a(a, key); }
-            else { key = str_clone_a(a, key); }
+            var key = _agnosai_tool_text_copy_a(a, bayan_json_v_obj_key(v, j), redact);
             bayan_json_v_obj_set_a(a, obj, key, _agnosai_tool_value_copy_a(a,
                 bayan_json_v_obj_val(v, j), redact));
         }
@@ -104,6 +109,7 @@ fn _agnosai_tool_value_copy_a(a, v, redact): i64 {
     }
     if (bayan_json_v_is_int(v) == 1) { return bayan_json_v_int_new_a(a, bayan_json_v_int(v)); }
     if (bayan_json_v_is_float(v) == 1) { return bayan_json_v_float_new_a(a, bayan_json_v_float(v)); }
+    if (bayan_json_v_is_uint(v) == 1) { return bayan_json_v_uint_new_a(a, bayan_json_v_uint(v)); }
     if (bayan_json_v_is_bool(v) == 1) { return bayan_json_v_bool_new_a(a, bayan_json_v_bool(v)); }
     return bayan_json_v_null_a(a);
 }
@@ -135,8 +141,7 @@ fn _agnosai_tool_call_value_a(a, name: Str, out): i64 {
     var err = 0;
     if (out != 0) { err = agnosai_tool_output_error(out); }
     if (err == 0) { err = str_from_a(a, "no output"); }
-    if (agnosai_output_redact_enabled() == 1) { err = agnosai_output_redact_a(a, err); }
-    else { err = str_clone_a(a, err); }
+    err = _agnosai_tool_text_copy_a(a, err, agnosai_output_redact_enabled());
     bayan_json_v_obj_set_a(a, obj, str_from_a(a, "error"), bayan_json_v_str_new_a(a, err));
     return obj;
 }

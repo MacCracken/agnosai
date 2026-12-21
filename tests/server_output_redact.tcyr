@@ -1,0 +1,663 @@
+# =========================================================================
+# server_output_redact.tcyr — what is a key, an address or an SSN, and what is source (2.8.7, ADR 046).
+#
+# Three ways round the same rules: a table of both, real files with a key in them and without, and
+# thousands of made-up texts read by `src/server/output_filter.cyr` and by the slow reading of the rules
+# below. Then what it costs, and what it allocates.
+#
+# ⚠ **Every key here is put together from pieces**, so that no line of this file is one to a scanner.
+#
+# Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
+# =========================================================================
+
+include "src/units.cyr"
+include "src/strcase.cyr"
+include "src/server/output_filter.cyr"
+
+var _T_MARK = "[REDACTED]";
+
+fn _t_join(a, b, c): i64 { return str_cat(str_cat(str_from(a), str_from(b)), str_from(c)); }
+
+# Whether a scan finds a key, an address or an SSN in `text`. A phone number is found and not replaced.
+fn _t_found(text: Str): i64 {
+    var f = agnosai_output_scan(text, str_from(""));
+    for (var i = 0; i < vec_len(f); i = i + 1) {
+        if (str_eq_cstr(agnosai_finding_pattern(vec_get(f, i)), "phone number") == 0) { return 1; }
+    }
+    return 0;
+}
+
+# `text` is redacted to `want`: the scan says so too, and a second pass changes nothing.
+fn _t_becomes(text: Str, want: Str, what): i64 {
+    var out = agnosai_output_redact(text);
+    if (str_eq(out, want) == 0) {
+        syscall(SYS_WRITE, 2, str_data(out), str_len(out));
+        syscall(SYS_WRITE, 2, "\n", 1);
+    }
+    assert_eq(str_eq(out, want), 1, what);
+    if (_t_found(text) == 0) { assert_eq(0, 1, "a scan finds it"); }
+    if (agnosai_output_redact(out) != out) { assert_eq(0, 1, "and once is enough"); }
+    return 0;
+}
+
+# `text` is no secret's: it is answered as it is, the same bytes at the same address.
+fn _t_same(text, what): i64 {
+    var t = str_from(text);
+    assert_eq(agnosai_output_redact(t) == t, 1, what);
+    if (_t_found(t) == 1) { assert_eq(1, 0, "and a scan finds nothing in it"); }
+    return 0;
+}
+
+# A key, `prefix` and `rest`, alone, between what it may be written between, and at either end.
+fn _t_key(prefix, rest, what): i64 {
+    var key = str_cat(str_from(prefix), str_from(rest));
+    var mark = str_from(_T_MARK);
+    var around = "\"\"''  ,,;;()[]{}<>==::||``\n\n\t\t//..@@!!";
+    _t_becomes(key, mark, what);
+    var wrong = 0;
+    for (var i = 0; i < strlen(around); i = i + 2) {
+        var l = str_new(around + i, 1);
+        var r = str_new(around + i + 1, 1);
+        # An `@` past a key makes neither an address of it, and `.` belongs to some keys and not to others.
+        if (load8(around + i) == '.') { r = str_from(" "); }
+        var text = str_cat(str_cat(l, key), r);
+        if (str_eq(agnosai_output_redact(text), str_cat(str_cat(l, mark), r)) == 0) { wrong = wrong + 1; }
+        if (str_eq(agnosai_output_redact(str_cat(l, key)), str_cat(l, mark)) == 0) { wrong = wrong + 1; }
+        if (str_eq(agnosai_output_redact(str_cat(key, r)), str_cat(mark, r)) == 0) { wrong = wrong + 1; }
+        if (_t_found(text) == 0) { wrong = wrong + 1; }
+    }
+    assert_eq(wrong, 0, "wherever it is written, and with what is round it kept");
+    # In the middle of a word it is none.
+    var inside = str_cat(str_from("ta"), key);
+    if (agnosai_output_redact(inside) != inside) { assert_eq(0, 1, "but not inside a word"); }
+    var under = str_cat(str_from("_"), key);
+    if (agnosai_output_redact(under) != under) { assert_eq(0, 1, "or a name"); }
+    # The letter of a `\n` is not one it is inside of.
+    _t_becomes(str_cat(str_from("a\\n"), key), str_cat(str_from("a\\n"), mark), "and past an escape");
+    return 0;
+}
+
+fn _t_keys(): i64 {
+    test_group("keys");
+    _t_key("AK", "IAABCDEFGHIJKLMNOP", "an AWS key");
+    _t_key("AS", "IA0123456789ABCDEF", "a temporary one");
+    _t_key("gh", "p_abcdefghijklmnopqrst", "a GitHub token, at the shortest taken");
+    _t_key("gh", "o_0123456789abcdefghijABCDEFGHIJ012345", "an OAuth one");
+    _t_key("gh", "s_0123456789abcdefghijABCDEFGHIJ012345", "a server's");
+    _t_key("gh", "r_0123456789abcdefghijABCDEFGHIJ012345", "a refresh one");
+    _t_key("gh", "u_0123456789abcdefghijABCDEFGHIJ012345", "a user's, of a GitHub App");
+    _t_key("gh", "s_12345_eyJhbGciOiJSUzI1NiJ9.eyJpc3Mi-Ok_.c2lnbmF0dXJl_x-y",
+      "a server's as it is since October 2026");
+    _t_key("gh", "s_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxIn0.c2ln-YXR1cmU", "with no app id");
+    _t_key("github", "_pat_11ABCDEFG0aBcDeFgHiJkL_mNoPqRsT", "a fine-grained one, `_` and all");
+    _t_key("sk", "-ABCDEFGHIJKLMNOPQRST", "OpenAI's");
+    _t_key("sk", "-proj-abc_def-ghi_jkl-mn0", "a project's");
+    _t_key("sk", "-ant-api03-aBcDeFgHiJkLmNoPqRsTuVwXyZ_0-AA", "Anthropic's");
+    _t_key("xo", "xb-1234567890", "a Slack bot's");
+    _t_key("xo", "xp-111-222-333-d6bc76", "a user's, as Slack's page writes one");
+
+    # One character short of enough, and what is not a key's.
+    _t_same("AKIAABCDEFGHIJKLMNO", "fifteen past AKIA is not a key");
+    _t_same("AKIAABCDEFGHIJKLMNOPQ", "nor is seventeen");
+    _t_same("AKIAABCDEFGHIJKLMNOPq", "nor a word that goes on");
+    _t_same("AKIAABCDEFGHijklmnop", "nor small letters");
+    _t_same("AKIA is the prefix; ASIA/Tokyo is a place", "nor the prefix by itself");
+    _t_same("ghp_abcdefghijklmnopqrs", "nineteen past ghp_");
+    _t_same("ghs_client.installation.get_access_token", "a method of a client's");
+    _t_same("ghs_123_eyJhbGciOi", "a JWT that has hardly begun");
+    _t_same("github_pat_abcdefghijklmnopqrs", "nineteen past github_pat_");
+    _t_same("github_patch_abcdefghijklmnopqrstuvwxyz", "another word");
+    _t_same("sk-learn-compatible-estimator-api", "a name, for all its length");
+    _t_same("sk-ABCDEFGHIJKLMNOPQRS", "nineteen past sk-");
+    _t_same("sk-sk-sk-sk-sk-sk-sk-sk-sk-sk-sk-sk", "prefixes and nothing else");
+    _t_same("xoxb-123456789", "nine past xoxb-");
+    _t_same("xox1-1234567890123", "a digit where Slack has a letter");
+    _t_same("xoxb_1234567890123", "and no dash");
+
+    # Where one ends.
+    _t_becomes(_t_join("const k = \"AK", "IAABCDEFGHIJKLMNOP\"", ";"), str_from("const k = \"[REDACTED]\";"),
+      "the quote and the semicolon stay");
+    _t_becomes(_t_join("gh", "p_0123456789abcdefghij", "-dirty"), str_from("[REDACTED]-dirty"),
+      "a dash is not GitHub's");
+    _t_becomes(_t_join("AK", "IAABCDEFGHIJKLMNOP", "_old.csv"), str_from("[REDACTED]_old.csv"), "nor `_` Amazon's");
+    _t_becomes(_t_join("AK", "IAABCDEFGHIJKLMNOP", "123-45-6789"), str_from("[REDACTED][REDACTED]"),
+      "an SSN written against a key takes neither's place");
+    return 0;
+}
+
+fn _t_bearer(): i64 {
+    test_group("Bearer");
+    var jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc-def_ghi";
+    var mark = str_from("Authorization: Bearer [REDACTED]");
+    _t_becomes(_t_join("Authorization: Bearer ", jwt, ""), mark, "a header's token goes, and its word stays");
+    _t_becomes(_t_join("{\"h\": \"Bearer ", jwt, "\"}"), str_from("{\"h\": \"Bearer [REDACTED]\"}"), "in JSON");
+    _t_becomes(_t_join("curl -H 'authorization: bearer ", jwt, "' x"),
+      str_from("curl -H 'authorization: bearer [REDACTED]' x"), "in small letters");
+    _t_becomes(_t_join("BEARER  ", "abcdefghi+/~.0==", ",x"), str_from("BEARER  [REDACTED],x"),
+      "in capitals, past two spaces, and in every character RFC 6750 has");
+    _t_becomes(_t_join("Bearer ", "gh", "p_0123456789abcdefghij"), str_from("Bearer [REDACTED]"),
+      "whatever the token is");
+    _t_same("hdr = \"Bearer \" + tok", "a header built in source has none");
+    _t_same("`Bearer ${TOKEN_V2}`, \"Bearer %s\", Bearer <token>", "nor a template");
+    _t_same("Bearer abcdefghijklmn0", "fifteen are too few");
+    _t_same("Bearer abcdefghijklmnopqrstuvwxyz", "and words have no digit");
+    _t_same("forbearer 0123456789abcdef0", "another word");
+    _t_same("Bearer", "or nothing after it");
+    _t_same("Bearer    ", "but space");
+    return 0;
+}
+
+fn _t_addresses(): i64 {
+    test_group("addresses");
+    _t_becomes(str_from("bob@example.com"), str_from("[REDACTED]"), "an address");
+    _t_becomes(str_from("Bob <bob.o+x_y-z@mail.example.co.uk>, hi"), str_from("Bob <[REDACTED]>, hi"), "a long one");
+    _t_becomes(str_from("Write to bob@example.com."), str_from("Write to [REDACTED]."),
+      "the sentence keeps its full stop");
+    _t_becomes(str_from("bob@example.com- or bob@example.com..."), str_from("[REDACTED]- or [REDACTED]..."),
+      "and its dash");
+    _t_becomes(str_from("mailto:bob@163.com?a"), str_from("mailto:[REDACTED]?a"), "a domain may start with a number");
+    _t_becomes(str_from("bob@example.com: hello"), str_from("[REDACTED]: hello"), "and a colon may follow");
+    _t_becomes(str_from("{\"m\":\"a\\nbob@example.com\"}"), str_from("{\"m\":\"a\\n[REDACTED]\"}"),
+      "an escape before it stays one");
+    _t_becomes(str_from("- -bob@example.com"), str_from("- -[REDACTED]"), "as a dash does");
+    _t_becomes(str_from("a@b.co@c.org"), str_from("[REDACTED]@c.org"), "two in one are one");
+    _t_becomes(_t_join("bob@x.com-", "AK", "IAABCDEFGHIJKLMNOP"), str_from("[REDACTED]-[REDACTED]"),
+      "a key past one is its own");
+
+    _t_same("lodash@4.17.21 @types/node@18.0.0 react@18.2.0-beta.1", "a package's version is no domain");
+    _t_same("next@13.0.0-canary.beta vue@v3.4-rc.next x@1.0.0-alpha.beta", "whatever its last part is");
+    _t_same("npm:@scope/pkg@^1.2.3 image@sha256:abc user@localhost @dataclass.field", "nor is any of these");
+    _t_same("icon@2x.png icon@1.5x.jpeg getty@tty1.service", "nor a file's name");
+    _t_same("y = x@w.transpose(0) + this@Main.finish()", "nor a product, nor a call");
+    _t_same("this@LoginFragment.context, super@Outer.name", "nor Kotlin's");
+    _t_same("$DEPLOY_USER@example.com ${USER}@example.com", "a variable is not a value");
+    _t_same("bob@a..com bob@-a.com bob@.com bob@x.c bob@x.c0m bob@ @ a@", "and these are no domains");
+
+    _t_same("git@github.com:org/repo", "a git remote is not an address");
+    _t_same("ssh://git@github.com/org/repo.git git@github.com:${ORG}/x \"git@github.com:\"", "however it is written");
+    _t_same("scp a.txt deploy@example.com:/srv deploy@example.com:~/x deploy@example.com:$DEST",
+      "nor is where scp goes");
+    _t_same("deploy@example.com:[REDACTED]", "or went");
+
+    test_group("a password in a URL");
+    _t_becomes(str_from("https://user:secret@host.com/x"), str_from("https://user:[REDACTED]@host.com/x"), "it goes");
+    _t_becomes(str_from("https://user:se:cr%2Ft@host.com:8080"), str_from("https://user:[REDACTED]@host.com:8080"),
+      "with a port, a colon and an escape");
+    _t_becomes(str_from("postgres://app:hunter2@10.0.0.5:5432/db"),
+      str_from("postgres://app:[REDACTED]@10.0.0.5:5432/db"),
+      "at an address of numbers");
+    _t_becomes(str_from("redis://:pw@cache.example.com"), str_from("redis://:[REDACTED]@cache.example.com"),
+      "with no user");
+    _t_becomes(str_from("user:secret@host.com:8080"), str_from("user:[REDACTED]:8080"), "and with no scheme");
+    _t_becomes(_t_join("https://", "gh", "p_0123456789abcdefghij@github.com/a/b"),
+      str_from("https://[REDACTED]@github.com/a/b"), "a token for a user is a token");
+    _t_becomes(str_from("https://deadbeef0123@host.com/x"), str_from("https://[REDACTED]/x"),
+      "and one with no shape goes too");
+    _t_becomes(_t_join("https://", "gh", "p_0123456789abcdefghij:pw@host.com"),
+      str_from("https://[REDACTED]:[REDACTED]@host.com"),
+      "both, when it has both");
+    _t_same("https://host.com:8080/a@b https://example.com:443 http://a.com:80','b", "a port is not a password");
+    _t_same("https://%s:%s@%s.com https://ci:${TOKEN}@host.com https://ci:$TOKEN@host.com", "nor is a template");
+    _t_same("postgres://postgres:postgres@localhost:5432/test postgres://u:p@db/x", "a host with no dot is as it was");
+    return 0;
+}
+
+fn _t_ssns(): i64 {
+    test_group("SSNs");
+    _t_becomes(str_from("123-45-6789"), str_from("[REDACTED]"), "one");
+    _t_becomes(str_from("id=123-45-6789;x123-45-6789y"), str_from("id=[REDACTED];x[REDACTED]y"),
+      "letters round it are not its");
+    _t_same("0123-45-6789 123-45-67890 2024-123-45-67891", "a digit is");
+    _t_same("123-45-678 12-345-6789 123.45.6789", "and these are others");
+    _t_becomes(_t_join("123-45-6789", "sk", "-ABCDEFGHIJKLMNOPQRST"), str_from("[REDACTED][REDACTED]"),
+      "what is written against one starts there");
+    return 0;
+}
+
+# --- files ------------------------------------------------------------------
+
+fn _t_files(): i64 {
+    test_group("source, as it is");
+    _t_same("{\n  \"name\": \"task-runner\",\n  \"dependencies\": {\n    \"lodash\": \"npm:lodash@4.17.21\",\n    \"react\": \"^18.2.0\"\n  },\n  \"packageManager\": \"pnpm@8.6.0-beta.1+sha256.abc\",\n  \"repository\": \"git+ssh://git@github.com/org/task-runner.git\"\n}\n", "a package.json");   #skip-lint
+    _t_same("flask-cors==4.0.0\nflask-sqlalchemy>=3.0\nscikit-learn==1.4.2\nask-sdk-core==1.19.0\npkg @ git+ssh://git@github.com/org/pkg.git@v1.2.3\n", "a requirements.txt");   #skip-lint
+    _t_same(".disk-usage-bar { width: 10% } .task-list.is-active > .risk-free::before {}\n@media (min-width: 40em) { .sk-spinner { --sk-color: #333 } }\n<div className=\"task-list active mask-image\">", "a stylesheet, and its classes");   #skip-lint
+    _t_same("FROM node@sha256:0123456789abcdef AS build\nRUN npm i -g npm@10.2.4 && corepack prepare yarn@4.0.0-rc.42 --activate\nLABEL desk-size=\"L\"\nCMD [\"node\", \"disk-check.js\"]\n", "a Dockerfile");   #skip-lint
+    _t_same("origin\tgit@github.com:org/repo.git (fetch)\norigin\tgit@github.com:org/repo.git (push)\nmirror\tssh://git@git.example.com:2222/org/repo.git (fetch)\n", "git's list of remotes");   #skip-lint
+    _t_same("sk-learn-compatible-estimator-api, task-, risk-adjusted-return-on-capital-2024, forbearer 1234567890123456789", "words with a prefix in them");   #skip-lint
+
+    test_group("and with a key in it");
+    var env = str_builder_new();
+    str_builder_add_cstr(env, "# the tasks-service\nAWS_ACCESS_KEY_ID=AK");
+    str_builder_add_cstr(env, "IAABCDEFGHIJKLMNOP\nOPENAI_API_KEY='sk");
+    str_builder_add_cstr(env, "-proj-ABCDEFGHIJKLMNOPQRST'\nDATABASE_URL=postgres://app:hunter2@db.example.com/app\nADMIN=ops@example.com\nPORT=8080\n");   #skip-lint
+    _t_becomes(str_builder_build(env), str_from("# the tasks-service\nAWS_ACCESS_KEY_ID=[REDACTED]\nOPENAI_API_KEY='[REDACTED]'\nDATABASE_URL=postgres://app:[REDACTED]@db.example.com/app\nADMIN=[REDACTED]\nPORT=8080\n"),   #skip-lint
+      "a .env keeps its shape and loses its values");
+    var json = str_builder_new();
+    str_builder_add_cstr(json, "{\"key\":\"AK");
+    str_builder_add_cstr(json, "IAABCDEFGHIJKLMNOP\",\"tokens\":[\"gh");
+    str_builder_add_cstr(json, "p_0123456789abcdefghijABCDEFGHIJ012345\",\"xo");
+    str_builder_add_cstr(json, "xb-1234567890-abc\"],\"n\":1}");
+    _t_becomes(str_builder_build(json),
+      str_from("{\"key\":\"[REDACTED]\",\"tokens\":[\"[REDACTED]\",\"[REDACTED]\"],\"n\":1}"),
+      "and JSON is JSON still");
+
+    # Bytes that are not text: each one there is, NUL and the broken ones among them, round a key.
+    var raw = alloc(600);
+    for (var i = 0; i < 256; i = i + 1) {
+        store8(raw + i, i);
+        store8(raw + 276 + i, i);
+    }
+    # A letter before a key makes it none, so the first half ends in a NUL and not in 0xFF's neighbour.
+    store8(raw + 255, 0);
+    memcpy(raw + 256, "AK", 2);
+    memcpy(raw + 258, "IAABCDEFGHIJKLMNOP", 18);
+    var out = agnosai_output_redact(str_new(raw, 532));
+    assert_eq(str_len(out), 522, "a key among every byte there is goes, and no byte with it");
+    assert_eq(memeq(str_data(out), raw, 256), 1, "what was before it is as it was");
+    assert_eq(memeq(str_data(out) + 266, raw + 276, 256), 1, "and what was after");
+    return 0;
+}
+
+# --- the rules again, slowly --------------------------------------------------
+#
+# Each asked of one place in the text with no memory of any other, over sets written out as strings.
+
+var _T_LOW = "abcdefghijklmnopqrstuvwxyz";
+var _T_UP = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+var _T_DIG = "0123456789";
+var _T_AN = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+# Whether byte `i` is there and in `set` or in `more`.
+fn _t_in(d, len, i, set, more): i64 {
+    if (i < 0 || i >= len) { return 0; }
+    var c = load8(d + i);
+    if (c == 0) { return 0; }
+    return strchr(set, c) >= 0 || strchr(more, c) >= 0;
+}
+
+# Where the run of `set` and `more` from `i` ends.
+fn _t_run(d, len, i, set, more): i64 {
+    while (_t_in(d, len, i, set, more) == 1) { i = i + 1; }
+    return i;
+}
+
+fn _t_lit(d, len, i, lit): i64 {
+    if (i < 0 || i + strlen(lit) > len) { return 0; }
+    return memeq(d + i, lit, strlen(lit));
+}
+
+# Whether `i` is past a `\n`, `\r` or `\t` spelled out, no part of it before `floor`.
+fn _t_escaped(d, i, floor): i64 {
+    if (i - 2 < floor) { return 0; }
+    return _t_lit(d, i, i - 2, "\\n") == 1 || _t_lit(d, i, i - 2, "\\r") == 1 || _t_lit(d, i, i - 2, "\\t") == 1;
+}
+
+fn _t_starts(d, len, i, floor): i64 {
+    if (i == floor || _t_in(d, len, i - 1, _T_AN, "_") == 0) { return 1; }
+    return _t_escaped(d, i, floor);
+}
+
+fn _t_ssn(d, len, i, floor): i64 {
+    if (_t_run(d, len, i, _T_DIG, "") != i + 3 || _t_lit(d, len, i + 3, "-") == 0) { return 0; }
+    if (_t_run(d, len, i + 4, _T_DIG, "") != i + 6 || _t_lit(d, len, i + 6, "-") == 0) { return 0; }
+    if (_t_run(d, len, i + 7, _T_DIG, "") != i + 11) { return 0; }
+    if (i > floor && _t_in(d, len, i - 1, _T_DIG, "") == 1) { return 0; }
+    return i + 11;
+}
+
+# Where the key that starts at `i` ends, with the kind it is in `*kind`, or 0.
+fn _t_key_end(d, len, i, floor, kind): i64 {
+    if (_t_starts(d, len, i, floor) == 0) { return 0; }
+    for (var k = 0; k < 11; k = k + 1) {
+        if (k == AGN_SK_BEARER) { continue; }
+        var prefix = "";
+        var more = "";
+        var least = 20;
+        if (k == AGN_SK_AKIA) { prefix = "AKIA"; least = 16; }
+        if (k == AGN_SK_ASIA) { prefix = "ASIA"; least = 16; }
+        if (k == AGN_SK_GHP) { prefix = "ghp_"; }
+        if (k == AGN_SK_GHO) { prefix = "gho_"; }
+        if (k == AGN_SK_GHS) { prefix = "ghs_"; }
+        if (k == AGN_SK_GHR) { prefix = "ghr_"; }
+        if (k == AGN_SK_GHU) { prefix = "ghu_"; }
+        if (k == AGN_SK_GITHUB_PAT) { prefix = "github_pat_"; more = "_"; }
+        if (k == AGN_SK_SK) { prefix = "sk-"; more = "_-"; }
+        if (k == AGN_SK_SLACK) { prefix = "xox"; more = "-"; least = 10; }
+        if (_t_lit(d, len, i, prefix) == 0) { continue; }
+        var p = i + strlen(prefix);
+        if (k == AGN_SK_SLACK) {
+            if (_t_in(d, len, p, _T_LOW, _T_UP) == 0 || _t_lit(d, len, p + 1, "-") == 0) { continue; }
+            p = p + 2;
+        }
+        if (k == AGN_SK_GHS || k == AGN_SK_GHU) {
+            var id = _t_run(d, len, p, _T_AN, "");
+            if (_t_lit(d, len, p, "eyJ") == 1 || _t_lit(d, len, id, "_eyJ") == 1) { more = "._-"; }
+        }
+        var e = _t_run(d, len, p, _T_AN, more);
+        if (k <= AGN_SK_ASIA) {
+            if (_t_run(d, len, p, _T_UP, _T_DIG) < p + 16) { continue; }
+            if (e > p + 16 && _t_ssn(d, len, p + 16, floor) == 0) { continue; }
+            e = p + 16;
+        }
+        if (e - p < least) { continue; }
+        if (k == AGN_SK_SK && _t_run(d, len, p, _T_LOW, "_-") >= e) { continue; }
+        store64(kind, k);
+        return e;
+    }
+    return 0;
+}
+
+# Whether `from..to` is a domain's spelling: letters and digits at both ends, and no `.` beside a `.` or a `-`.
+fn _t_domain(d, from, to): i64 {
+    if (_t_in(d, to, from, _T_AN, "") == 0 || _t_in(d, to, to - 1, _T_AN, "") == 0) { return 0; }
+    for (var i = from; i < to; i = i + 1) {
+        if (_t_in(d, to, i, _T_AN, ".-") == 0) { return 0; }
+        if (_t_lit(d, to, i, "..") == 1 || _t_lit(d, to, i, ".-") == 1 || _t_lit(d, to, i, "-.") == 1) { return 0; }
+    }
+    return 1;
+}
+
+fn _t_is(d, from, to, word): i64 { return to - from == strlen(word) && _t_lit(d, to, from, word) == 1; }
+
+# Where the address whose `@` is at `at` ends, with where it starts in `*start`, or 0.
+fn _t_email_end(d, len, at, floor, start): i64 {
+    var s = at;
+    while (s > floor && _t_in(d, len, s - 1, _T_AN, "._+-") == 1) { s = s - 1; }
+    if (_t_escaped(d, s + 1, floor) == 1) { s = s + 1; }
+    while (s < at && _t_in(d, len, s, _T_AN, "_") == 0) { s = s + 1; }
+    if (s == at || _t_in(d, len, at - 1, _T_AN, "_") == 0) { return 0; }
+    if (_t_is(d, s, at, "git") == 1 || _t_is(d, s, at, "this") == 1 || _t_is(d, s, at, "super") == 1) { return 0; }
+    var before = 0;
+    if (s > floor) { before = load8(d + s - 1); }
+    if (before == '$' && _t_run(d, at, s, _T_UP, "_0123456789") == at && _t_in(d, at, s, _T_DIG, "") == 0) { return 0; }
+
+    # The longest that is spelled as one, and stops where another span starts.
+    var e = 0;
+    var kind = 0;
+    for (var t = at + 1; t < len; t = t + 1) {
+        if (_t_key_end(d, len, t, floor, &kind) > 0 || _t_ssn(d, len, t, floor) > 0) { break; }
+        if (_t_domain(d, at + 1, t + 1) == 1) { e = t + 1; }
+        elif (_t_in(d, len, t, _T_AN, ".-") == 0) { break; }
+    }
+    if (e == 0) { return 0; }
+    var last = e;
+    while (last > at + 1 && load8(d + last - 1) != '.') { last = last - 1; }
+    if (last == at + 1 || e - last < 2 || _t_run(d, e, last, _T_LOW, _T_UP) != e) { return 0; }
+    var v = at + 1;
+    if (load8(d + v) == 'v') { v = v + 1; }
+    var one = _t_run(d, e, v, _T_DIG, "");
+    if (one > v && _t_lit(d, e, one, ".") == 1) {
+        var two = _t_run(d, e, one + 1, _T_DIG, "");
+        if (two > one + 1 && _t_in(d, e, two, _T_AN, "") == 0) { return 0; }
+    }
+    if (_t_is(d, last, e, "png") == 1 || _t_is(d, last, e, "service") == 1) { return 0; }
+    if (_t_is(d, last, e, "jpeg") == 1) { return 0; }
+    if (_t_lit(d, len, e, "(") == 1) { return 0; }
+    if (_t_lit(d, len, e, ":") == 1 && before != ':' && before != '/') {
+        if (_t_in(d, len, e + 1, _T_AN, "_.+-/~$") == 1 || _t_lit(d, len, e + 1, _T_MARK) == 1) { return 0; }
+    }
+    store64(start, s);
+    return e;
+}
+
+# Where the run of a URL's user or password from `i` ends.
+fn _t_user_run(d, len, i, more): i64 {
+    while (i < len) {
+        if (_t_in(d, len, i, _T_AN, "_-.~!$&*+=") == 1 || _t_in(d, len, i, more, "") == 1) { i = i + 1; }
+        elif (_t_lit(d, len, i, "%") == 1 && _t_run(d, len, i + 1, _T_DIG, "abcdefABCDEF") >= i + 3) { i = i + 3; }
+        else { return i; }
+    }
+    return i;
+}
+
+# Where the password that starts past the `:` at `i` ends, or 0.
+fn _t_password_end(d, len, i): i64 {
+    var url = 0 - 1;
+    for (var u = 0; u + 3 <= i; u = u + 1) {
+        if (_t_lit(d, len, u, "://") == 1 && _t_user_run(d, len, u + 3, "") == i) { url = u; }
+    }
+    if (url < 0) { return 0; }
+    var e = _t_user_run(d, len, i + 1, ":");
+    if (e == i + 1 || _t_lit(d, len, e, "@") == 0) { return 0; }
+    if (load8(d + i + 1) == '$' && e > i + 2 && _t_run(d, e, i + 2, _T_UP, "_0123456789") == e
+      && _t_in(d, e, i + 2, _T_DIG, "") == 0) { return 0; }
+    var h = _t_run(d, len, e + 1, _T_AN, "-");
+    if (h == e + 1 || _t_lit(d, len, h, ".") == 0 || _t_in(d, len, h + 1, _T_AN, "") == 0) { return 0; }
+    return e;
+}
+
+# `text` redacted by the rules above, with the kinds it held in `*kinds`.
+fn _t_slowly(text: Str, kinds): i64 {
+    var d = str_data(text);
+    var len = str_len(text);
+    var sb = str_builder_new();
+    var floor = 0;
+    var i = 0;
+    store64(kinds, 0);
+    while (i < len) {
+        var from = i;
+        var kind = 0;
+        var e = _t_key_end(d, len, i, floor, &kind);
+        if (e == 0) {
+            e = _t_ssn(d, len, i, floor);
+            kind = AGN_SK_SSN;
+        }
+        if (e == 0 && load8(d + i) == '@') {
+            e = _t_email_end(d, len, i, floor, &from);
+            kind = AGN_SK_EMAIL;
+        }
+        if (e == 0 && load8(d + i) == ':') {
+            e = _t_password_end(d, len, i);
+            from = i + 1;
+            kind = AGN_SK_URL_PASSWORD;
+        }
+        if (e == 0 && i + 7 <= len && _t_starts(d, len, i, floor) == 1) {
+            if (agnosai_str_eq_ci(str_new(d + i, 7), str_from("bearer ")) == 1) {
+                from = _t_run(d, len, i + 7, " ", "");
+                e = _t_run(d, len, from, _T_AN, "._~+/=-");
+                kind = AGN_SK_BEARER;
+                if (e - from < 16 || _t_run(d, len, from, _T_LOW, "ABCDEFGHIJKLMNOPQRSTUVWXYZ._~+/=-") == e) { e = 0; }
+            }
+        }
+        if (e == 0) {
+            i = i + 1;
+            continue;
+        }
+        str_builder_add(sb, str_new(d + floor, from - floor));
+        str_builder_add_cstr(sb, _T_MARK);
+        store64(kinds, load64(kinds) | (1 << kind));
+        floor = e;
+        i = e;
+    }
+    str_builder_add(sb, str_new(d + floor, len - floor));
+    return str_builder_build(sb);
+}
+
+var _T_RNG = 88172645463325252;
+fn _t_rand(n): i64 {
+    _T_RNG = _T_RNG ^ (_T_RNG << 13);
+    _T_RNG = _T_RNG ^ (_T_RNG >> 7);
+    _T_RNG = _T_RNG ^ (_T_RNG << 17);
+    return (_T_RNG >> 1) % n;
+}
+
+# What the texts are made of: pieces of keys and addresses, and what comes between them.
+fn _t_piece(k): i64 {
+    if (k == 0) { return "AKIAABCDEFGHIJ012345"; }
+    if (k == 1) { return "ASIAABCDEFGHIJ0123"; }
+    if (k == 2) { return "ghp_abcdefghij0123456789"; }
+    if (k == 3) { return "ghs_abcdefghij012345678"; }
+    if (k == 4) { return "ghs_12_eyJab.c-d_e.0123456"; }
+    if (k == 5) { return "github_pat_ab_cdefghij01234567"; }
+    if (k == 6) { return "sk-abc-def_ghi-jklmnop"; }
+    if (k == 7) { return "sk-abc-def_ghi-jklm0pqrs"; }
+    if (k == 8) { return "xoxb-12345-6789"; }
+    if (k == 9) { return "Bearer abc.def_ghi-jkl0"; }
+    if (k == 10) { return "bEARER  ab~cd+ef/gh=ijkl"; }
+    if (k == 11) { return "123-45-6789"; }
+    if (k == 12) { return "bob@x.com"; }
+    if (k == 13) { return "git@x.co:a"; }
+    if (k == 14) { return "a@1.2.3-b.cd"; }
+    if (k == 15) { return "https://u:p@h.co"; }
+    if (k == 16) { return "://u:$TOK@h.co"; }
+    if (k == 17) { return "://:p%4a:q@h.i"; }
+    if (k == 18) { return "x@2x.png"; }
+    if (k == 19) { return "$ME@x.com("; }
+    if (k == 20) { return "[REDACTED]"; }
+    if (k == 21) { return "\\nbob@a-b.co"; }
+    if (k == 22) { return "sk-"; }
+    if (k == 23) { return "this@A.bc"; }
+    if (k == 24) { return "0123456789"; }
+    return "abcdefghijkl";
+}
+
+fn _t_agree(): i64 {
+    test_group("a thousand texts and more");
+    var between = " \n\t.,:;/@-_+=\"'()[]{}$%\\nrt0a1A\xFF";
+    var buf = alloc(512);
+    var wrong = 0;
+    var once = 0;
+    var cuts = 0;
+    var hits = 0;
+    for (var round = 0; round < 20000; round = round + 1) {
+        var n = 0;
+        for (var k = 1 + _t_rand(5); k > 0; k = k - 1) {
+            var piece = _t_piece(_t_rand(26));
+            var plen = strlen(piece);
+            var from = 0;
+            # Whole, most of the time. Cut at either end, or with a byte changed, it is the rule's edge.
+            var how = _t_rand(8);
+            if (how == 0) { from = _t_rand(plen); }
+            if (how == 1) { plen = 1 + _t_rand(plen); }
+            memcpy(buf + n, piece + from, plen - from);
+            if (how == 2) { store8(buf + n + _t_rand(plen), load8(between + _t_rand(strlen(between)))); }
+            n = n + plen - from;
+            for (var b = _t_rand(3); b > 0; b = b - 1) {
+                store8(buf + n, load8(between + _t_rand(strlen(between))));
+                n = n + 1;
+            }
+        }
+        if (_t_rand(30) == 0) { store8(buf + _t_rand(n), 0); }
+        var text = str_new(buf, n);
+        var kinds = 0;
+        var want = _t_slowly(text, &kinds);
+        var got = agnosai_output_redact(text);
+        if (str_eq(got, want) == 0 || _agnosai_span_kinds(text, AGN_WANT_ALL) != kinds) {
+            wrong = wrong + 1;
+            if (wrong < 4) {
+                syscall(SYS_WRITE, 2, str_cstr(str_cat(text, str_from("\n"))), n + 1);
+                syscall(SYS_WRITE, 2, str_cstr(str_cat(got, str_from("\n"))), str_len(got) + 1);
+                syscall(SYS_WRITE, 2, str_cstr(str_cat(want, str_from("\n"))), str_len(want) + 1);
+            }
+        }
+        if (agnosai_output_redact(got) != got) { once = once + 1; }
+        var cap = _t_rand(n + 40);
+        var part = agnosai_output_redact_upto_a(default_alloc(), text, cap);
+        var full = str_len(got);
+        if (full > cap) { full = cap; }
+        if (str_len(part) != full) { cuts = cuts + 1; }
+        elif (memeq(str_data(part), str_data(got), full) == 0) { cuts = cuts + 1; }
+        if (kinds != 0) { hits = hits + 1; }
+    }
+    assert_eq(wrong, 0, "each is redacted and scanned as the rules read slowly have it");
+    assert_eq(once, 0, "a second pass changes none of them");
+    assert_eq(cuts, 0, "and up to a cap, each is the first of what it is whole");
+    assert(hits > 10000, "most of them hold something");
+    assert(hits < 19000, "and some hold nothing");
+    return 0;
+}
+
+# --- what it costs ------------------------------------------------------------
+
+# A megabyte of `unit`, read in less than five seconds. Read again from each byte, it is hours, so a busy
+# machine cannot fail this (`docs/guides/testing.md`). What it does take, `benches/text_scan.bcyr` says.
+fn _t_quick(unit, what): i64 {
+    var n = strlen(unit);
+    var times = 1048576 / n;
+    var buf = alloc(times * n);
+    for (var i = 0; i < times; i = i + 1) { memcpy(buf + i * n, unit, n); }
+    var before = alloc_used();
+    var t0 = clock_now_ns();
+    var text = str_new(buf, times * n);
+    var out = agnosai_output_redact(text);
+    var took = clock_now_ns() - t0;
+    assert(took < 5000000000, what);
+    var room = 64;
+    if (out != text) { room = str_len(out) + 64; }
+    if (alloc_used() - before > room) { assert_eq(alloc_used() - before, room, "for no more than its answer"); }
+    return took;
+}
+
+fn _t_cost(): i64 {
+    test_group("a megabyte");
+    var worst = 0;
+    var units = "x\0sk-a \0a@\0Bearer \0sk-\0://a:\0a.b@\0xoxb-\0ghs_a.\0@a.sk-\0AKIA\0a-\0gh\0123-45-6789 \0bob@x.com \0sk-ABCDEFGHIJKLMNOPQRST \0";   #skip-lint
+    var u = units;
+    while (load8(u) != 0) {
+        var took = _t_quick(u, u);
+        if (took > worst) { worst = took; }
+        u = u + strlen(u) + 1;
+    }
+    print("  the slowest took ", 19);
+    print_num(worst / 1000);
+    print(" us\n", 4);
+
+    # What is not there costs nothing to keep, and what is costs its answer and no more.
+    var clean = str_from("nothing to see here, task-list and all");
+    var used = alloc_used();
+    for (var i = 0; i < 1000; i = i + 1) { agnosai_output_redact(clean); }
+    assert_eq(alloc_used() - used, 0, "a clean text takes no memory");
+    return 0;
+}
+
+fn _t_stages(): i64 {
+    test_group("one kind at a time, and up to a length");
+    var all = _t_join("bob@x.com 123-45-6789 ", "sk", "-ABCDEFGHIJKLMNOPQRST");
+    var a = default_alloc();
+    var ssn_only = agnosai_redact_ssn(all);
+    assert_eq(str_eq(ssn_only, _t_join("bob@x.com [REDACTED] ", "sk", "-ABCDEFGHIJKLMNOPQRST")), 1, "SSNs alone");
+    assert_eq(str_eq(agnosai_redact_ssn_a(a, all), ssn_only), 1, "in an allocator too");
+    var mail_only = agnosai_redact_email(all);
+    assert_eq(str_eq(mail_only, _t_join("[REDACTED] 123-45-6789 ", "sk", "-ABCDEFGHIJKLMNOPQRST")), 1,
+      "addresses alone");
+    assert_eq(str_eq(agnosai_redact_email_a(a, all), mail_only), 1, "in an allocator too");
+    assert_eq(agnosai_contains_ssn(ssn_only), 0, "and what is left has none");
+    assert_eq(agnosai_contains_email(mail_only), 0, "of either");
+    assert_eq(agnosai_contains_email(ssn_only) + agnosai_contains_ssn(mail_only), 2, "but has the other");
+
+    var text = _t_join("key sk", "-ABCDEFGHIJKLMNOPQRST", " and the rest");
+    assert_eq(str_eq_cstr(agnosai_output_redact_upto_a(a, text, 18), "key [REDACTED] and"), 1,
+      "a cap falls past a key");
+    assert_eq(str_eq_cstr(agnosai_output_redact_upto_a(a, text, 8), "key [RED"), 1,
+      "or in one, and none of it is seen");
+    assert_eq(str_eq_cstr(agnosai_output_redact_upto_a(a, text, 3), "key"), 1, "or before it");
+    assert_eq(str_len(agnosai_output_redact_upto_a(a, text, 0)), 0, "at nothing");
+    assert_eq(str_len(agnosai_output_redact_upto_a(a, text, 0 - 5)), 0, "or below it");
+    assert_eq(str_eq_cstr(agnosai_output_redact_upto_a(a, str_from("ab bob@example.com"), 5), "ab [R"), 1,
+      "an address the cap is inside of is known for one");
+    var plain = str_from("just words");
+    assert_eq(agnosai_output_redact_upto_a(a, plain, 10) == plain, 1, "a clean text that fits is itself");
+    assert_eq(str_eq_cstr(agnosai_output_redact_upto_a(a, plain, 4), "just"), 1, "and one that does not is cut");
+
+    # No room is no answer, and never the text with its key in it.
+    assert_eq(agnosai_output_redact_a(arena_allocator(16), text), 0, "with no memory there is no answer");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    sakshi_set_level(SK_ERROR);
+    _t_keys();
+    _t_bearer();
+    _t_addresses();
+    _t_ssns();
+    _t_files();
+    _t_stages();
+    _t_agree();
+    _t_cost();
+    return assert_summary();
+}
+
+var f = main();
+if (f > 0) { f = 1; }
+sys_exit_group(f);

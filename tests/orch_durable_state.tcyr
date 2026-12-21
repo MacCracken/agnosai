@@ -281,6 +281,23 @@ fn main() {
     # cannot read back would be useless, and pretty JSON has newlines in it
     assert(str_contains(bytes, str_from("\n")) == 1, "the serialized form really has newlines");
 
+    # A result can hold what a tool answered, whatever bytes it was, and a state with one is read back: the byte
+    # is `?`. bayan's reader refuses it since 1.11.3, and the crew went with it.
+    var odd = _t_state();
+    agnosai_crew_state_with_result(odd, agnosai_task_result_new(agnosai_uuid_v4_str(), str_from("c\xFFd"),
+        AGNOSAI_STATUS_COMPLETED));
+    var odd_text = agnosai_serialize_crew_state(odd);
+    var odd_back = 0;
+    assert_eq(agnosai_deserialize_crew_state(str_data(odd_text), str_len(odd_text), &odd_back), 0,
+      "a state that is not all UTF-8 deserializes");
+    if (odd_back != 0) {
+        var kept = agnosai_crew_state_results(odd_back);
+        assert_eq(vec_len(kept), 1, "with its result");
+        if (vec_len(kept) == 1) {
+            assert_eq(str_eq_cstr(agnosai_task_result_output(vec_get(kept, 0)), "c?d"), 1, "and `?` for what is not");
+        }
+    }
+
     # --- deserialize_invalid_data ---
     var junk = str_from("not valid json");
     var out = 0;

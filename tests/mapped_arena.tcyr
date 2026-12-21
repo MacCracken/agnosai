@@ -71,8 +71,11 @@ fn _t_standard_library(): i64 {
     assert_neq(realloc_via(m, 0, 0, 32), 0, "a realloc of nothing allocates");
     agnosai_mapped_arena_free(m);
 
-    # In a chunk nothing has been written to, so a copy of too much shows in what comes after.
+    # In a chunk of zeros, so a copy of too much shows in what comes after. A chunk may be one that was freed
+    # with bytes in it, so it is cleared first.
     var fresh = agnosai_mapped_arena_new(65536);
+    memset(alloc_via(fresh, 64), 0, 64);
+    reset_via(fresh);
     var text = alloc_via(fresh, 16);
     memcpy(text, "0123456789abcdef", 16);
     realloc_via(fresh, text, 16, 4);
@@ -124,7 +127,8 @@ fn _t_gives_back(): i64 {
         agnosai_mapped_arena_free(m);
     }
     assert_eq(alloc_used() - heap, 0, "nothing is taken from the global heap");
-    assert(_t_mapped_kb() <= mapped + 64, "and 200 arenas of 16 MiB leave nothing mapped");
+    # The allocator under it keeps up to 2 MiB of what is freed for the next that asks, since cyrius 6.7.22.
+    assert(_t_mapped_kb() <= mapped + 2048 + 64, "and 200 arenas of 16 MiB leave next to nothing mapped");
 
     # All at once, in the order they were made: a user's arenas are not freed last in, first out.
     var all = vec_new();
@@ -139,7 +143,7 @@ fn _t_gives_back(): i64 {
         agnosai_mapped_arena_free(vec_get(all, k));
     }
     assert_eq(kept, 1, "a hundred live at once keep their own contents");
-    assert(_t_mapped_kb() <= mapped + 64, "and all go back");
+    assert(_t_mapped_kb() <= mapped + 2048 + 64, "and all go back");
     return 0;
 }
 

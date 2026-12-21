@@ -705,19 +705,13 @@ fn _agnosai_tool_unmark_a(a, text: Str): i64 {
 
 # At most `cap` bytes of `s`, filtered when `redact` is 1.
 #
-# ⚠ **The filter reads past the cap.** Cut first, a key the cut halves would no longer match and
-# half of it would go out. It reads 256 bytes further, longer than any pattern it knows.
+# ⚠ **Filtered, then cut.** Cut first, a key the cut halves would no longer match and half of it would go
+# out. Through 2.8.6 the filter was given 256 bytes past the cap, which held while a prefix was a key by
+# itself. A key is its whole token now, and one of GitHub's is 520 bytes.
 fn _agnosai_tool_leaf_a(a, s: Str, cap, redact): i64 {
-    var n = str_len(s);
-    if (redact == 0) {
-        if (n <= cap) { return s; }
-        return str_sub_a(a, s, 0, cap);
-    }
-    var window = cap + 256;
-    if (n > window) { n = window; }
-    var clean = agnosai_output_redact_a(a, str_sub_a(a, s, 0, n));
-    if (str_len(clean) <= cap) { return clean; }
-    return str_sub_a(a, clean, 0, cap);
+    if (redact == 1) { return agnosai_output_redact_upto_a(a, s, cap); }
+    if (str_len(s) <= cap) { return s; }
+    return str_sub_a(a, s, 0, cap);
 }
 
 # Add `v` to `sb` as JSON until `left` bytes are spent. Returns what is left, 0 or less when cut.
@@ -1183,9 +1177,8 @@ fn _agnosai_tool_call_record_a(st, c, finding, held): i64 {
     }
     var asked = load64(c + AGN_TC_ASKED);
     if (asked != 0) {
-        var shown = str_clone_a(a, asked);
-        if (agnosai_output_redact_enabled() == 1) { shown = agnosai_output_redact_a(a, asked); }
-        bayan_json_v_obj_set_a(a, v, str_from_a(a, "asked_for"), bayan_json_v_str_new_a(a, shown));
+        bayan_json_v_obj_set_a(a, v, str_from_a(a, "asked_for"), bayan_json_v_str_new_a(a,
+            _agnosai_tool_text_copy_a(a, asked, agnosai_output_redact_enabled())));
     }
     if (finding != 0) {
         bayan_json_v_obj_set_a(a, v, str_from_a(a, "flagged"), bayan_json_v_str_new_a(a, finding));

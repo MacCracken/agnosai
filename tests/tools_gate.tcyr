@@ -704,11 +704,48 @@ fn _t_exec_measured(ctx, input): i64 {
     return agnosai_tool_output_ok(v);
 }
 
+# A tool that answers with text it goes on to write over, as an arena given back does.
+var _t_text_key = 0;
+var _t_text_value = 0;
+var _t_text_error = 0;
+fn _t_exec_borrowed(ctx, input): i64 {
+    var v = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(v, _t_text_key, bayan_json_v_str_new(_t_text_value));
+    return agnosai_tool_output_ok(v);
+}
+fn _t_exec_borrowed_error(ctx, input): i64 { return agnosai_tool_output_err(_t_text_error); }
+
+# A record's text is its own whether or not the filter had anything to replace in it: with nothing to replace, the
+# filter answers what it was given (2.8.7).
+fn _t_record_owns(): i64 {
+    for (var redact = 0; redact < 2; redact = redact + 1) {
+        agnosai_output_redact_set_enabled(redact);
+        _t_text_key = str_clone(str_from("key"));
+        _t_text_value = str_clone(str_from("value"));
+        _t_text_error = str_clone(str_from("error"));
+        var ok = _t_tool("borrows", &_t_exec_borrowed);
+        var bad = _t_tool("borrows", &_t_exec_borrowed_error);
+        var kept = agnosai_tool_call_to_value(ok, agnosai_tool_execute(ok, agnosai_tool_input_new()));
+        var failed = agnosai_tool_call_to_value(bad, agnosai_tool_execute(bad, agnosai_tool_input_new()));
+        memset(str_data(_t_text_key), 'x', 3);
+        memset(str_data(_t_text_value), 'x', 5);
+        memset(str_data(_t_text_error), 'x', 5);
+        var result = bayan_json_v_obj_get_by_cstr(kept, "result");
+        var under = bayan_json_v_obj_get_by_cstr(result, "key");
+        assert(under != 0, "a recorded key is a copy");
+        if (under != 0) { _t_seq(bayan_json_v_str(under), str_from("value"), "and its value"); }
+        _t_seq(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(failed, "error")), str_from("error"), "and an error");
+    }
+    agnosai_output_redact_set_enabled(0);
+    return 0;
+}
+
 fn _t_call_at(calls, i, key): i64 {
     return bayan_json_v_obj_get_by_cstr(bayan_json_v_arr_get(calls, i), key);
 }
 
 fn _t_record(): i64 {
+    _t_record_owns();
     # Off by default (ADR 020), since it can corrupt a task whose job is contact details.
     agnosai_output_redact_set_enabled(1);
     var r = agnosai_task_result_new(agnosai_uuid_v4_str(), str_from("all passed"),

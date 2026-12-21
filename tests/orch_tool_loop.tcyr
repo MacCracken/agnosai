@@ -1068,24 +1068,34 @@ fn _t_bounds_suite(): i64 {
 
     # The filter reads past the cut, or half a key would go out.
     agnosai_output_redact_set_enabled(1);
-    var keyed = str_cat(_t_fill(100, 97), str_from("sk-ABCDEFGHIJKLMNOPQRST0123"));
+    var keyed = str_cat(_t_fill(99, 97), str_from(" sk-ABCDEFGHIJKLMNOPQRST0123"));
     var masked = _agnosai_tool_output_text_a(al, agnosai_tool_output_ok(bayan_json_v_str_new(keyed)), 104);
     var one_obj = bayan_json_v_obj_new();
     bayan_json_v_obj_set(one_obj, str_from("k"), bayan_json_v_str_new(keyed));
     var masked_obj = _agnosai_tool_output_text_a(al, agnosai_tool_output_ok(one_obj), 110);
     var failed = _agnosai_tool_output_text_a(al, agnosai_tool_output_err(keyed), 104);
-    # A key is known by its prefix alone, so the window earns its keep on what needs its whole
-    # shape to match. An SSN cut to `123-45-` is not one, and those digits would go out.
+    var row_of = str_builder_new();
+    for (var ri = 0; ri < 40; ri = ri + 1) { str_builder_add_cstr(row_of, "sk-ABCDEFGHIJKLMNOPQRST0123 "); }
+    var keys = str_builder_build(row_of);
+    var crowded = str_from("");
+    for (var rc = 200; rc < 230; rc = rc + 1) {
+        var many = agnosai_tool_output_ok(bayan_json_v_str_new(keys));
+        crowded = str_cat(crowded, _agnosai_tool_output_text_a(al, many, rc));
+    }
+    # As with an SSN: cut to `123-45-` it is not one, and those digits would go out.
     var ssn_obj = bayan_json_v_obj_new();
     bayan_json_v_obj_set(ssn_obj, str_from("k"),
       bayan_json_v_str_new(str_cat(_t_fill(100, 97), str_from(" 123-45-6789"))));
     var masked_ssn = _agnosai_tool_output_text_a(al, agnosai_tool_output_ok(ssn_obj), 114);
     agnosai_output_redact_set_enabled(0);
     assert_eq(str_contains_cstr(masked_ssn, "123-45"), 0, "an SSN the cut would halve is filtered whole");
-    # Cut four bytes in, far too little of a key for the filter to know it from the piece alone.
+    # Cut four bytes in, far too little of a key for the filter to know it from the piece alone. And
+    # cut in the middle of a run of keys, where what they leave free lets more of the text in: what was
+    # 256 bytes past the cap is not past the cap by then (2.8.7).
     assert_eq(str_contains_cstr(masked, "sk-A"), 0, "a key the cut would halve is still filtered");
     assert_eq(str_contains_cstr(masked_obj, "sk-A"), 0, "inside an object too");
     assert_eq(str_contains_cstr(failed, "sk-A"), 0, "and in an error");
+    assert_eq(str_contains_cstr(crowded, "sk-A"), 0, "and in a row of them, at any cap");
 
     var reg = agnosai_tool_registry_new();
     agnosai_tool_registry_register(reg, _t_tool("big", &_t_text_exec, _t_fill(1000, 97)));

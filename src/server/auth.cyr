@@ -665,15 +665,11 @@ fn _agnosai_auth_validate_jwt(token: Str, j, now): i64 {
     var sbuf[512];
     var sn = _agnosai_auth_b64u_decode(p + d2 + 1, slen, &sbuf, AGNOSAI_JWT_MAX_MODULUS);
     if (sn <= 0) { return HTTP_UNAUTHORIZED; }
-    # ⚠ Called directly again as of the cyrius 6.5.13 / sigil 3.12.5 fold. From
-    # 3.9.7 to 3.12.4 this went through `_agnosai_auth_rsa_verify_locked`, a
-    # process-global mutex, because sigil's RSA verify workspace was shared
-    # across `cbank()` lanes and a collision let a FORGED signature verify —
-    # 888 of 400,000 accepted, reported from here. sigil 3.12.5 makes the whole
-    # public verify path function-scope, and `tests/server_auth_lane_race.tcyr`
-    # is the regression guard: it drives two threads pinned to one lane and
-    # fails if that ever regresses (it measured 1/2000 valid on 3.12.3 and
-    # 712/2000 on 3.12.4). **Do not re-add a lock without re-running it.**
+    # ⚠ Called directly, with no lock. From 3.9.7 to 3.12.4 this went through a process-global mutex, as
+    # sigil's RSA verify workspace was shared across its lanes and a collision let a FORGED signature
+    # verify: 888 of 400,000 accepted, reported from here. sigil keeps none since 3.12.5, and has no lanes
+    # since 3.14.0. `tests/server_auth_lane_race.tcyr` is the regression guard: a hundred threads verify at
+    # once, half of them a forgery. **Do not re-add a lock without re-running it.**
     if (rsa_pkcs1v15_verify_sha256(load64(j + AGN_JC_N), load64(j + AGN_JC_N_LEN),
         load64(j + AGN_JC_E), load64(j + AGN_JC_E_LEN),
         p, d2, &sbuf, sn) != 1) {

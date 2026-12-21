@@ -1,72 +1,29 @@
 # =========================================================================
-# server_auth_lane_race.tcyr — the RS256 verify path is safe under lane aliasing
+# server_auth_lane_race.tcyr — the RS256 verify path is safe with more threads in it than sigil had lanes
 #
 # No oracle counterpart: the Rust tree verifies through `jsonwebtoken`/`ring`,
-# which keeps its workspace on the stack. This defect is specific to sigil's
-# lane-banked globals and therefore to the port.
+# which keeps its workspace on the stack. This defect was sigil's, and so the port's.
 #
-# WHAT THIS PINS. sigil's RSA verify workspace lives in FILE-SCOPE globals
-# indexed by a per-thread lane, and `_rsa_pkcs1v15_check` (`lib/sigil.cyr`)
-# ends `return ct_eq_bytes(rem, rexp, n_len)` where BOTH operands are in that
-# shared object. `cbank()` hands out only 63 lanes and never releases one, so
-# any tree with more than 63 lifetime crypto-touching threads has colliding
-# pairs — agnosai has 100 pool workers alone. Measured before the fix, 100
+# WHAT THIS PINS. sigil's RSA verify workspace lived in file-scope globals, one of
+# 64 lanes a thread, and more threads than lanes shared them. Measured then, 100
 # threads x 8000 iterations: **888 of 400,000 forged signatures verified**, and
-# 281,965 of 400,000 valid ones were rejected.
+# 281,965 of 400,000 valid ones were rejected. agnosai has 100 pool workers alone.
 #
-# ✅ FIXED UPSTREAM. sigil 3.12.3 moved the v1.5 verify workspace to
-# function-scope locals (closing the BYPASS), 3.12.4 did the same for the
-# Montgomery scratch, and 3.12.5 finished the job with `bn_mod`'s
-# `modrembuf`/`modn1buf` — the last shared state on the public verify path,
-# located from this suite. agnosai's serialising mutex is DELETED as of the
-# cyrius 6.5.13 fold; the call site in `src/server/auth.cyr` is direct again.
+# ✅ FIXED UPSTREAM in stages, and this suite saw each of them:
 #
-# This suite is now the REGRESSION GUARD on the vendored sigil. It has caught
-# every stage of the fix and would catch a relapse:
+#   | vendored sigil | what it did | valid verified | forged accepted |
+#   |---|---|---|---|
+#   | 3.12.2 | shared lanes by wrap | 1 of 2000 | 888 of 400,000 |
+#   | 3.12.5 | verify state on the stack | 2000 of 2000 | 0 |
+#   | 3.13.14 | lanes held one at a time, a 65th refused | 36 of 100 at once refused | 0 |
+#   | 3.14.0 | **no lanes** | all | 0 |
 #
-#   | vendored sigil | valid verified / 2000 | forged accepted |
-#   |---|---|---|
-#   | 3.12.2 | 1    | 888 of 400,000 |
-#   | 3.12.3 | 1    | 0 |
-#   | 3.12.4 | 712  | 0 |
-#   | 3.12.5 | 2000 | 0 |
-#
-# WHY IT IS DETERMINISTIC RATHER THAN A RACE TEST. Both threads pin themselves
-# to lane 1 with `_crypto_lane_alias(1)`, reproducing by construction the aliasing
-# that 100 workers over 63 lanes reached by wrap through sigil 3.13.13. The gate is
-# then an invariant that must hold under EVERY interleaving (*a valid signature
-# always verifies*) rather than an attempt to win a schedule.
-#
-# ⚠ **The pin was `crypto_bank_set(1)` until 2.2.1, and since sigil 3.13.14 that is
-# a no-op.** Lanes now come from a pool while in use, and two threads cannot be
-# handed the same one. So the pinned arm became a second copy of the control arm:
-# it still passed, and it tested nothing. `_crypto_lane_alias` is sigil's
-# replacement, marked "TESTS ONLY", for exactly this use: "the lane-race tests use
-# it to prove a path keeps no lane state at all". The workers now record the lane
-# they hold, and main asserts both hold lane 1. So a pin that stops pinning fails
-# here, rather than leaving the gate vacuous again.
-#
-# MUTATION-VERIFIED while the mutex existed: removing it made the victim's
-# genuine signature verify **0 of 2000 times**, failing two named assertions.
-#
-# ⚠ **The first mutation attempt was not a faithful revert and the mutant
-# survived** — it reverted the CALL SITE while this suite called the wrapper
-# directly, so the test never saw the change and reported 9/9 against a
-# knowingly-broken build. Mutate what the SUITE calls, not what production
-# calls.
-#
-# ⚠ The forged-signature counter stays 0 here and that is expected, not a
-# weakness: two threads pinned to one lane is *max contention*, which corrupts
-# the lane so continuously that no clean snapshot survives for a forgery to
-# match against — it degenerates to pure fail-closed. The auth BYPASS appears in
-# the low-multiplicity regime (100 threads over 63 lanes, ~1 in 450 forged
-# tokens accepted). So the valid-signature invariant is the discriminating gate
-# and the forgery counter is corroboration only.
-#
-# ⚠ `thread_local_*` faults on the main thread until sigil installs its block,
-# so main calls `cbank()` before anything else touches a lane, and each worker
-# does the same before `crypto_bank_set`. A .tcyr that crashes prints NO
-# assertion output — a suite that vanishes is this trap, not a bad expectation.
+# **There are no lanes to pin a thread to since 3.14.0 (cyrius 6.7.21)**, so the arm
+# that put two threads on one with `_crypto_lane_alias` is gone (2.8.7), with
+# `cbank()`. What is left is the invariant, asked of 100 threads at once, which is past
+# the 64 that 3.13.15 answered: *a valid signature always verifies, and a forged one
+# never does*. Half carry each, and all of them wait at a barrier first, as the first
+# would be through its loop before the last had started.
 #
 # The vector is a genuine RSA-2048 PKCS#1 v1.5 SHA-256 signature, generated with
 # `openssl genrsa` + `openssl dgst -sha256 -sign` and independently confirmed
@@ -84,28 +41,21 @@ var _T_LR_N[256];
 var _T_LR_E[3];
 var _T_LR_SIG[256];
 
-# Per-thread verification tallies. Written with atomic_fetch_add because both
-# workers touch them.
+# Verification tallies, which every worker adds to.
 var _t_lr_victim_ok = 0;
-var _t_lr_victim_rejected = 0;
 var _t_lr_attacker_accepted = 0;
-var _t_lr_iters = 2000;
 
-# The lane each pinned worker holds once aliased: `cbank()` after `_crypto_lane_alias(1)`.
-# -1 until the worker sets it, so a worker that never ran cannot pass for lane 1.
-var _t_lr_victim_lane = 0 - 1;
-var _t_lr_attacker_lane = 0 - 1;
+# How many threads carry each signature, and how many times each asks.
+var _T_LR_EACH = 50;
+var _T_LR_ITERS = 100;
 
-# Start barrier. Without it the two workers barely overlap — the first is most
-# of the way through its loop before the second is scheduled — and the aliased
-# lane is then almost never contended. Measured: 200 iterations with no barrier
-# left the UNLOCKED build fully clean (0 rejects, 0 false accepts), i.e. the
-# suite passed against the very defect it exists to catch.
+# The start barrier: how many workers are at it, and whether they may go.
+var _t_lr_ready = 0;
 var _t_lr_go = 0;
 
-# Spin until main releases both workers together.
 fn _t_lr_await_go(): i64 {
-    while (atomic_load(&_t_lr_go) == 0) { }
+    atomic_fetch_add(&_t_lr_ready, 1);
+    while (atomic_load(&_t_lr_go) == 0) { sleep_ms(1); }
     return 0;
 }
 
@@ -123,89 +73,34 @@ fn _t_lr_unhex(hex, out): i64 {
     return i;
 }
 
-# One verification straight through sigil — the thing under test. `msg` is a
-# raw pointer + length, matching sigil's signature.
-#
-# Until the cyrius 6.5.13 / sigil 3.12.5 fold this went through agnosai's
-# `_agnosai_auth_rsa_verify_locked` mutex; that workaround is deleted and the
-# call site in `src/server/auth.cyr` is direct again, so this drives what the
-# server actually runs.
+# One verification straight through sigil, as `src/server/auth.cyr` makes it. `msg` is a raw pointer and a
+# length, matching sigil's signature.
 fn _t_lr_verify(msg, msg_len): i64 {
     return rsa_pkcs1v15_verify_sha256(&_T_LR_N, 256, &_T_LR_E, 3, msg, msg_len,
       &_T_LR_SIG, 256);
 }
 
 # The legitimate user: the real message against the real signature. Every one of
-# these MUST return 1, whatever the other thread is doing.
+# these MUST verify, whatever the other threads are doing.
 fn _t_lr_victim(arg): i64 {
-    cbank();
-    _crypto_lane_alias(1);
-    atomic_store(&_t_lr_victim_lane, cbank());
     _t_lr_await_go();
-    var i = 0;
-    while (i < _t_lr_iters) {
-        if (_t_lr_verify("user=alice", 10) == 1) {
-            atomic_fetch_add(&_t_lr_victim_ok, 1);
-        } else {
-            atomic_fetch_add(&_t_lr_victim_rejected, 1);
-        }
-        i = i + 1;
+    for (var i = 0; i < _T_LR_ITERS; i = i + 1) {
+        if (_t_lr_verify("user=alice", 10) == 1) { atomic_fetch_add(&_t_lr_victim_ok, 1); }
     }
     return 0;
 }
 
-# The attacker: a DIFFERENT message against the same signature, pinned to the
-# same lane. Never valid, so any acceptance is a bypass.
+# The attacker: a DIFFERENT message against the same signature. Never valid, so
+# any acceptance is a bypass.
 fn _t_lr_attacker(arg): i64 {
-    cbank();
-    _crypto_lane_alias(1);
-    atomic_store(&_t_lr_attacker_lane, cbank());
     _t_lr_await_go();
-    var i = 0;
-    while (i < _t_lr_iters) {
-        if (_t_lr_verify("user=admin", 10) == 1) {
-            atomic_fetch_add(&_t_lr_attacker_accepted, 1);
-        }
-        i = i + 1;
-    }
-    return 0;
-}
-
-# The control pair: identical work, but taking whatever lane `cbank()` assigns
-# instead of forcing a collision. With only two threads in this process those
-# lanes are distinct, so this arm must be clean even against the unlocked call.
-fn _t_lr_victim_natural(arg): i64 {
-    cbank();
-    _t_lr_await_go();
-    var i = 0;
-    while (i < _t_lr_iters) {
-        if (_t_lr_verify("user=alice", 10) == 1) {
-            atomic_fetch_add(&_t_lr_victim_ok, 1);
-        } else {
-            atomic_fetch_add(&_t_lr_victim_rejected, 1);
-        }
-        i = i + 1;
-    }
-    return 0;
-}
-
-fn _t_lr_attacker_natural(arg): i64 {
-    cbank();
-    _t_lr_await_go();
-    var i = 0;
-    while (i < _t_lr_iters) {
-        if (_t_lr_verify("user=admin", 10) == 1) {
-            atomic_fetch_add(&_t_lr_attacker_accepted, 1);
-        }
-        i = i + 1;
+    for (var i = 0; i < _T_LR_ITERS; i = i + 1) {
+        if (_t_lr_verify("user=admin", 10) == 1) { atomic_fetch_add(&_t_lr_attacker_accepted, 1); }
     }
     return 0;
 }
 
 fn main(): i64 {
-    # Install sigil's thread-local block before anything else touches a lane.
-    cbank();
-
     _t_lr_unhex("c828361ad9f8379090e70b545935772ffbf79b8aaea58e2b197cd733c18915e2f7f1807b50d03a36a9f060a739dd5144de915db3e6d97d4ef17224a8e433390380f2c27a1ff5e207e74212adecc0f40a7fd703645fd78416607a45be0d2ca4ae85a07c34d0319741a4892ba83122dfc9eec2af013b4bed1b617b6f6f8b6d209579c442190a583911147855d7bcad6aeffa777c5181259662da23fdcca427e804abc1015131ee2ad9b4909ce7ae2f9753a8d08505f6dfe0b0f710736d75bf95fc626d3f28fe598d9020917179f4b58b8ff4d64199ff36b0ea457dc81ffc8ca61170d65b40ce91682688997397227a90f290be845d31b6e43b855d53387cdef32d",  #skip-lint
       &_T_LR_N);
     _t_lr_unhex("010001", &_T_LR_E);
@@ -219,48 +114,27 @@ fn main(): i64 {
     assert_eq(_t_lr_verify("user=alice", 10), 1, "the vector is real: the genuine message verifies");
     assert_eq(_t_lr_verify("user=admin", 10), 0, "the vector discriminates: a different message does not");
 
-    # --- Both workers pinned to ONE lane --------------------------------
-    var tv = thread_create(&_t_lr_victim, 0);
-    var ta = thread_create(&_t_lr_attacker, 0);
-    assert(tv != 0, "victim thread spawned");
-    assert(ta != 0, "attacker thread spawned");
+    # --- A hundred at once ----------------------------------------------
+    var workers = vec_new();
+    for (var i = 0; i < _T_LR_EACH; i = i + 1) {
+        vec_push(workers, thread_create(&_t_lr_victim, 0));
+        vec_push(workers, thread_create(&_t_lr_attacker, 0));
+    }
+    var started = 0;
+    for (var s = 0; s < vec_len(workers); s = s + 1) {
+        if (vec_get(workers, s) != 0) { started = started + 1; }
+    }
+    assert_eq(started, 2 * _T_LR_EACH, "a hundred workers start");
+    while (atomic_load(&_t_lr_ready) < started) { sleep_ms(1); }
     atomic_store(&_t_lr_go, 1);
-    thread_join(tv);
-    thread_join(ta);
+    for (var j = 0; j < vec_len(workers); j = j + 1) {
+        if (vec_get(workers, j) != 0) { thread_join(vec_get(workers, j)); }
+    }
 
-    # The precondition the gate rests on: the two workers really did share a lane.
-    assert_eq(atomic_load(&_t_lr_victim_lane), 1, "the victim worker holds the aliased lane 1");
-    assert_eq(atomic_load(&_t_lr_attacker_lane), 1,
-      "and so does the attacker: the pinned arm really aliases");
-
-    # THE GATE. Against the bare `rsa_pkcs1v15_verify_sha256` this is 0 of 200.
-    assert_eq(_t_lr_victim_ok, _t_lr_iters,
-      "a valid signature verifies under every interleaving of an aliased lane");
-    assert_eq(_t_lr_victim_rejected, 0,
-      "no valid signature is spuriously rejected — the 401-storm half of the race");
-
-    # THE SECURITY CANARY. Timing-dependent, so it is asserted but is not what
-    # makes this suite discriminating: max contention can drive false accepts to
-    # zero while every valid verify fails, which is why the gate above is the
-    # invariant and this is the corroboration.
+    assert_eq(_t_lr_victim_ok, _T_LR_EACH * _T_LR_ITERS,
+      "a valid signature verifies every time, with a hundred threads verifying: no 401 for a token that is good");
     assert_eq(_t_lr_attacker_accepted, 0,
-      "a signature over a different message never verifies — no auth bypass");
-
-    # --- Control: distinct lanes ----------------------------------------
-    # Proves the assertions above are specific to ALIASING rather than merely to
-    # threading — with natural lane assignment the same workload is clean, so a
-    # failure above cannot be blamed on thread_create or the tally.
-    _t_lr_victim_ok = 0;
-    _t_lr_victim_rejected = 0;
-    _t_lr_attacker_accepted = 0;
-    atomic_store(&_t_lr_go, 0);
-    var tv2 = thread_create(&_t_lr_victim_natural, 0);
-    var ta2 = thread_create(&_t_lr_attacker_natural, 0);
-    atomic_store(&_t_lr_go, 1);
-    thread_join(tv2);
-    thread_join(ta2);
-    assert_eq(_t_lr_victim_ok, _t_lr_iters, "control: distinct lanes verify cleanly");
-    assert_eq(_t_lr_attacker_accepted, 0, "control: distinct lanes accept no forgery");
+      "and one over another message never does: no way past the check");
 
     return assert_summary();
 }

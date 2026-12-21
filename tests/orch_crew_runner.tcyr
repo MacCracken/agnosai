@@ -332,6 +332,22 @@ fn _t_crew(name, n, process): i64 {
     return s;
 }
 
+# The least any of twenty runs of a crew of `n` allocates in `process`, on bus `tx` or on none for 0.
+#
+# **The least and not one run's**: since cyrius 6.7.21 a buffer grows where it is when nothing was
+# allocated after it, so what a run of several threads costs depends on how they fell, about 1 time in
+# 10. What a run needs is in every one of them. The first, not counted, takes what is only taken once.
+fn _t_least_cost(process, n, tx): i64 {
+    var least = 1 << 40;
+    for (var i = 0; i < 21; i = i + 1) {
+        var r = _t_llm_runner(_t_crew("wz", n, process));
+        if (tx != 0) { r = agnosai_crew_runner_with_events(r, tx); }
+        var cost = _t_run_cost(r);
+        if (i > 0 && cost < least) { least = cost; }
+    }
+    return least;
+}
+
 # A fresh subscribed sender for crew `spec`; the subscription goes through `out_sub`.
 fn _t_watch(spec, out_sub): i64 {
     var tx = agnosai_event_bus_sender(agnosai_event_bus_new(), agnosai_crew_id(spec));
@@ -1899,23 +1915,14 @@ fn main() {
     # baseline rather than a fixed byte count, so a payload changing shape does
     # not need this re-calibrated.
     #
-    # Exact rather than approximate: `alloc_used` sums request sizes, which no
-    # thread interleaving changes, and one warm-up pair absorbs first-use growth.
+    # Exact rather than approximate, by the least of twenty runs (`_t_least_cost`).
     var wz_tx = agnosai_event_bus_sender(agnosai_event_bus_new(), str_from("wave-zero"));
-    _t_run_cost(_t_llm_runner(_t_crew("wz", 4, agnosai_process_parallel(2))));
-    _t_run_cost(agnosai_crew_runner_with_events(
-        _t_llm_runner(_t_crew("wz", 4, agnosai_process_parallel(2))), wz_tx));
-    var wz_bare = _t_run_cost(_t_llm_runner(_t_crew("wz", 4, agnosai_process_parallel(2))));
-    var wz_quiet = _t_run_cost(agnosai_crew_runner_with_events(
-        _t_llm_runner(_t_crew("wz", 4, agnosai_process_parallel(2))), wz_tx));
+    var wz_bare = _t_least_cost(agnosai_process_parallel(2), 4, 0);
     assert(wz_bare > 0, "the bare parallel run is measured at all");
-    assert_eq(wz_quiet, wz_bare,
+    assert_eq(_t_least_cost(agnosai_process_parallel(2), 4, wz_tx), wz_bare,
       "a parallel LLM crew allocates the same with an unwatched bus as with none");
-
-    var wzd_bare = _t_run_cost(_t_llm_runner(_t_crew("wzd", 3, agnosai_process_dag())));
-    var wzd_quiet = _t_run_cost(agnosai_crew_runner_with_events(
-        _t_llm_runner(_t_crew("wzd", 3, agnosai_process_dag())), wz_tx));
-    assert_eq(wzd_quiet, wzd_bare, "and so does a DAG crew, whose waves share the gates");
+    assert_eq(_t_least_cost(agnosai_process_dag(), 3, wz_tx), _t_least_cost(agnosai_process_dag(), 3, 0),
+      "and so does a DAG crew, whose waves share the gates");
 
     # **A bus with nobody listening builds no payloads.**
     #

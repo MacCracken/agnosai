@@ -365,17 +365,34 @@ fn _agnosai_is_blocked_hostname(host: Str): i64 {
     return _agnosai_is_blocked_hostname_a(default_alloc(), host);
 }
 
-# The address sandhi would dial for `host`, packed as `agnosai_is_private_ipv4` reads it, or
-# AGNOSAI_NOT_AN_IP when sandhi would not read it as an address.
+# The address `host` is with its parts read as decimal, packed as `agnosai_is_private_ipv4` reads it, or
+# AGNOSAI_NOT_AN_IP when it is not one.
 #
 # ⚠ **A security check has to read a host the way the connection will (2.2.4).** The WHATWG
-# parser below reads a leading zero as octal, as a browser does, and sandhi reads it as decimal.
+# parser below reads a leading zero as octal, as a browser does, and sandhi read it as decimal.
 # So `0127.0.0.1` passed as the public 87.0.0.1 and sandhi connected to loopback, and
-# `169.0254.169.254` reached the metadata endpoint. Asking sandhi's own parser means the two
-# cannot differ. The WHATWG reading stays, as a host may yet be read that way by whatever a
-# redirect or a proxy hands it to, and a host must pass under both.
+# `169.0254.169.254` reached the metadata endpoint. sandhi reads such a host as a name since 1.14.1, so
+# **the zeros are taken off here before its parser is asked** (2.8.7): a proxy may still read them as
+# decimal, or an older sandhi. The WHATWG reading stays for the same reason, and a host must pass under
+# both.
 fn _agnosai_dialed_ipv4_a(a, host: Str): i64 {
-    var net = sandhi_net_parse_ipv4(str_data(str_clone_a(a, host)));
+    var n = str_len(host);
+    var d = str_data(host);
+    var text = alloc_via(a, n + 1);
+    # With no memory to look with, no address is cleared: 0.0.0.0 is refused by every check.
+    if (text == 0) { return 0; }
+    var w = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        var starts = w == 0;
+        if (w > 0) { starts = load8(text + w - 1) == 46; }
+        if (starts == 1 && load8(d + i) == 48 && i + 1 < n) {
+            if (_agnosai_is_digit(load8(d + i + 1)) == 1) { continue; }
+        }
+        store8(text + w, load8(d + i));
+        w = w + 1;
+    }
+    store8(text + w, 0);
+    var net = sandhi_net_parse_ipv4(text);
     if (net == 0 - 1) { return AGNOSAI_NOT_AN_IP; }
     return ((net & 255) << 24) | (((net >> 8) & 255) << 16) | (((net >> 16) & 255) << 8)
     | ((net >> 24) & 255);

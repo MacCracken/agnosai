@@ -32,8 +32,12 @@
 # sign) folds to `k`, and here it does not match one.
 # =========================================================================
 
-# The fold tables and the UTF-8 codec. Named here as `server/output_filter` names the codec, so the
-# guard profile's sidecar asks its consumer for them.
+# The fold tables and the UTF-8 codec. **The only `lib/` includes in `src/`, and they are for the guard
+# profile's consumers.** agnosai's own builds have both from `[deps] stdlib`, and an include is once by
+# spelling, so there these lines are skipped. `cyrius distlib` keeps a bundled module's `lib/` includes
+# as leaves of its sidecar. Without them its verify found the codec in a named dep and left `unicode` out,
+# and a consumer of `dist/agnosai-guard.cyr` alone (thoth) failed to build: "undefined function
+# '_uc_decode_utf8'".
 include "lib/unicode/_decode.cyr"
 include "lib/unicode/casefold.cyr"
 
@@ -101,7 +105,9 @@ fn _agnosai_fold_point(cp, out): i64 {
 #
 # ⚠ **A byte that is not UTF-8 is itself and nothing else.** The decoder answers U+FFFD for every one,
 # which would make any two broken bytes the same letter. They come out past the last code point,
-# 0x110000 and up.
+# 0x110000 and up, a byte at a time. **What the decoder says it used does not tell one**: since cyrius
+# 6.7.23 it takes a character cut short in one step, of up to three bytes. U+FFFD does, unless it was
+# written there, which is three bytes that start 0xEF. A cut character that starts so is two.
 #
 # The ranges skipped are Chinese, Japanese and Korean, which have no case.
 # `tests/strcase.tcyr` holds the skip to the table, code point by code point.
@@ -114,7 +120,7 @@ fn _agnosai_fold_char(d, len, at, out, count): i64 {
     }
     var cp = 0;
     var used = _uc_decode_utf8(d, at, len, &cp);
-    if (used == 1) {
+    if (cp == 0xFFFD && (used != 3 || b != 0xEF)) {
         store64(out, 0x110000 + b);
         return 1;
     }
