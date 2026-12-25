@@ -157,6 +157,23 @@ a while goes when it ends: a stream, a queued reply, an approval and an HTTP exc
 - **The threat model said tokens and cost were not limited.** They are since 2.4.1. It leaves out no path a Python tool may read now, and says
   that a client which changes its `X-Forwarded-For` is never rate-limited.
 
+### Performance
+
+Against 2.8.7, eight rounds of every file in turn on a quiet machine, the best reading of each: 312 rows, +0.0% at the median, 282 of them
+within 5%.
+
+- **A crew with a log costs less**: four tasks with a store that keeps nothing 154.0 → 129.2 µs (−16%), and with the file store
+  229.3 → 203.4 (−11%). A line of 4 KB is written in 5.5 µs when it is prose and 15.9 when it is code (`crew_log_line_4k_*`, new).
+- `approval_request_cancel_512_pending` 6.75 → 3.08 µs, `handoff_render_3_answers_4k` 81.9 → 73.4, and refusing or taking a shared secret 5% to
+  7% less. A load test's user takes 0.67 µs of memory work where it took 15.7, as its buffers are 16 KiB and not 16 MiB.
+- **Slower: tool calls made at once**, 110.6 → 121.2 µs for a turn of four (+10%), and ten tasks four at a time 344 → 364 (+6%). One call at a
+  time costs what it did. The cause is the arena pool, where the threads now meet at one lock: with 2.8.7's pool put back in this version, the
+  four read 112.2. That is the price of the pool keeping 8 MB where it kept 198, and a turn's two model calls take many times as long.
+- Slower by what they now do: an id checked for `%2f`, `%2e` and `%5c` 51 → 174 ns, a request queued 0.75 → 0.90 µs, as its reply is freed, and
+  the list of approvals 1.62 → 1.90 µs, as it copies each id while it has the gate.
+- `score_agent_no_context` reads 111 → 121 ns with no change to the scorer.
+- New rows: a JWT checked with a 4096-bit key 2.0 ms and with an 8192-bit one 7.9, and a stream that comes and goes 0.33 µs.
+
 ### Documentation
 
 - `docs/development/state.md` is one page. What it had gathered since 2.0 is in git, `git show 2.8.7:docs/development/state.md`, and the

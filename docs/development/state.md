@@ -22,7 +22,7 @@ after it read outside text can be asked about ([ADR 048](../adr/048-ask-before-a
 | **aarch64 Linux** | builds, 5,899,816 B |
 | **idle** | 44 MB resident, 102 threads, where huge pages are `always`. The target is under 100 |
 | **dist** | `dist/agnosai.cyr` 58,904 lines, which needs cyrius 6.7.23, and `dist/agnosai-guard.cyr` 1,717, one number apart from 2.8.7's, which a consumer of it alone builds with 6.7.18 |
-| **benchmarks** | @@BENCH@@ |
+| **benchmarks** | Against 2.8.7, eight rounds of every file in turn on a quiet machine: +0.0% at the median of 312 rows. A crew with a log costs 11% to 16% less. Four tool calls at once cost 10% more, about 11 µs a turn, which is the arena pool keeping 8 MB where it kept 198 (CHANGELOG). `bench-history.csv` has 318 rows for 2.9.0, −3.1% at the median on 2.8.7's, which is a quieter machine and not the code |
 
 ## What it holds to
 
