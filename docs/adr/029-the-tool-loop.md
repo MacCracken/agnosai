@@ -182,6 +182,7 @@ so a journal that kept the call reads 0, and not what the next turn wrote there.
 
 A tool on the network is not at 0, and what is left is not the tool's: sandhi leaves 408–480 B an exchange (waiting on sandhi), the SSRF
 guard parses a URL on the global heap, 136 B a check, and `load_testing` joins its threads, 4,120 B a user (roadmap 2.3.6).
+**Since then**: the guard and the threads leave 0 since 2.3.6, and an exchange, redirects and all, since 2.9.0.
 
 What is read of a result is rendered to the cap and no further, and redaction comes before the cut, so it sees a key the cut
 would halve (it read 256 bytes past it through 2.8.6, [ADR 046](046-the-output-filter-replaces-tokens-not-words.md)). `bayan_json_v_build_a` renders all of it, and an arena keeps its chunks: a 4 MiB object left this
@@ -243,3 +244,12 @@ under the tool's. A crew outliving its parent span is fine: only the id is hande
 - **Retry a failed schema from the original, tools and all.** The model would have to run its tools again.
 - **Stop at the step limit with one last call offering no tools.** Spends a call to get an answer the model may not
   stand behind, and reads as a success. A task that did not finish says so.
+
+## Addendum, 2.9.0: hoosh's limits are gone, and a turn can be asked about
+
+- **The floor is hoosh 3.0.1** ([ADR 047](047-the-gateway-is-hoosh-3-and-says-what-went-wrong.md)), which has no limit of 256 messages and
+  takes a larger body. So `agnosai_tool_loop_set_limits` refuses no number of messages, and a transcript may be set to 3 MiB. The defaults,
+  16 turns, 8 calls, 32 KiB and 256 KiB, are what they were: they hold a task's cost, which hoosh never did.
+- **A model's thinking goes back with its calls**, and counts against the transcript.
+- **Between a gate and the journal, a reviewer can be asked** about the calls that change something, once the task has read outside text
+  ([ADR 048](048-ask-before-a-tool-changes-something-once-outside-text-was-read.md)).

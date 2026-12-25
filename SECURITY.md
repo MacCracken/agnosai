@@ -76,7 +76,14 @@ within 14 days of confirmation.
   exempt so a flood cannot take out a liveness probe. See
   [ADR 021](docs/adr/021-rate-limit-mounted-by-default.md).
 - **Outbound requests** (A2A callbacks, remote tool packages, the security-audit
-  tool) go through an SSRF gate that refuses private and loopback addresses and
+  tool) go through an SSRF gate that refuses a private or loopback address
+  written in the URL and the names `localhost`, `*.local` and `*.internal`, and
   re-checks **every redirect hop**, refusing an HTTPS-to-HTTP downgrade.
+  ⚠ **It does not resolve names**: one whose DNS record is a private, loopback
+  or cloud-metadata address is let through. A `callback_url` is its sender's to
+  choose, and since 2.9.0 the server does POST to it, so whoever may call
+  `POST /api/v1/a2a/receive`, which is anyone while authentication is off, can
+  have it POST a delegation's answer to a host in its own network. Turn
+  authentication on, and limit the server's egress outside agnosai.
 - **Fleet communication**: When fleet features are enabled, inter-node messages
   traverse the network. Deploy behind authenticated transports in production.

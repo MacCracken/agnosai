@@ -90,7 +90,9 @@ enum AgnosaiOrchestratorOff {
     # The pool the crews this orchestrator owns take their arenas from, made on first use, under
     # `MUTEX` (ADR 037).
     AGN_OR_POOL = 160;
-    AGN_OR_SIZE = 168;
+    # 1 to ask a reviewer about a call that changes something once its task has read outside text (ADR 048).
+    AGN_OR_ASK_OUTSIDE = 168;
+    AGN_OR_SIZE = 176;
 }
 
 # What a tenant has spent, through every crew it ran, and how many of its crews are admitted and
@@ -134,6 +136,7 @@ fn agnosai_orchestrator_new(budget): i64 {
     # decides through this one.
     store64(o + AGN_OR_GATE, agnosai_approval_gate_new());
     store64(o + AGN_OR_APPROVE_MEDIUM, 0);
+    store64(o + AGN_OR_ASK_OUTSIDE, 0);
     store64(o + AGN_OR_CREW_SEM, agnosai_semaphore_new(_agnosai_orch_crew_permits(budget)));
     store64(o + AGN_OR_TENANTS, 0);
     store64(o + AGN_OR_TENANT_USE, map_new_str());
@@ -231,6 +234,33 @@ fn agnosai_orchestrator_with_medium_approval(o, on): i64 {
     if (on == 1) { v = 1; }
     store64(o + AGN_OR_APPROVE_MEDIUM, v);
     return o;
+}
+
+# Ask a reviewer, with 1, before a tool changes something for a task that has read outside text (ADR 048): the
+# call waits on this orchestrator's gate, under an `approval_id` of its own, and a rejected one is refused while
+# its task goes on without it. ⚠ **With no gate every such call is refused.** 0, how an orchestrator starts, lets
+# them run, each marked in the log, the audit chain and its task's record.
+#
+# ⚠ **A tool that does not say what it does counts as reading outside text and as changing something**, so with
+# this on, declare your tools first (`agnosai_tool_with_outside_text`, `agnosai_tool_with_changes`), or a task's
+# second turn is asked about whatever it calls. Read when a crew is registered.
+fn agnosai_orchestrator_with_outside_text_approval(o, on): i64 {
+    var v = 0;
+    if (on != 0) { v = 1; }
+    store64(o + AGN_OR_ASK_OUTSIDE, v);
+    return o;
+}
+
+# What an operator wrote for `agnosai_orchestrator_with_outside_text_approval`, in any case: 1 for `1`, `true`, `yes`
+# and `on`, 0 for `0`, `false`, `no`, `off` and nothing, and -1 for what is neither. ⚠ **Take a -1 for a yes**, and say
+# so: whoever wrote it wanted the question asked.
+fn agnosai_ask_after_outside_text_from(v: Str): i64 {
+    if (str_len(v) == 0 || str_eq_cstr(v, "0") == 1) { return 0; }
+    if (agnosai_str_eq_ci(v, str_from("false")) == 1 || agnosai_str_eq_ci(v, str_from("no")) == 1) { return 0; }
+    if (agnosai_str_eq_ci(v, str_from("off")) == 1) { return 0; }
+    if (str_eq_cstr(v, "1") == 1 || agnosai_str_eq_ci(v, str_from("true")) == 1) { return 1; }
+    if (agnosai_str_eq_ci(v, str_from("yes")) == 1 || agnosai_str_eq_ci(v, str_from("on")) == 1) { return 1; }
+    return 0 - 1;
 }
 
 # Attach an event bus. Each crew gets its own sender, removed when it finishes.
@@ -823,6 +853,7 @@ fn _agnosai_orch_register_with(o, spec, parent, rp): i64 {
       load64(o + AGN_OR_TOOL_JOURNAL));
     agnosai_crew_runner_with_approval(runner, load64(o + AGN_OR_GATE),
       load64(o + AGN_OR_APPROVE_MEDIUM));
+    agnosai_crew_runner_with_outside_text_approval(runner, load64(o + AGN_OR_ASK_OUTSIDE));
 
     # The state and the cancel flag, published together. ⚠ A flag says a runner holds this
     # crew, and `cancel_crew` and `forget_crew` both go by it, so there can be no moment with
@@ -1055,7 +1086,7 @@ fn agnosai_orchestrator_run_crew_err(o, spec, out_err): i64 {
 # own timeout needs a budget of at least one second (`agnosai_orchestrator_timeout_secs`
 # treats <= 0 as unset), and a trivial crew finishes in microseconds — so the
 # substitution is unreachable end to end without a one-second sleep. Same reason
-# the three seams in `docs/development/state.md` exist; nothing is injected in
+# a tool's and a client's transport can be a stub; nothing is injected in
 # production.
 #
 # ⚠ The oracle's `warn!` carries TWO fields (`crew_id`, `timeout_secs`), and

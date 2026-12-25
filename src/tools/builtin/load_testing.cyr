@@ -8,7 +8,7 @@
 #     user; this spawns one OS thread per user via `thread_create`. A load
 #     generator that ran sequentially would not be one, so this is not a place
 #     to take the easy shape.
-#   * **Every worker owns THREE arenas and allocates only through them.** This
+#   * **Every worker owns TWO arenas and allocates only through them.** This
 #     is port plan blocker #3's prescribed pattern, applied here for the first
 #     time. The global bump allocator is not thread-safe (and never frees), so
 #     a worker calling bare `alloc` / `vec_push` / `sandhi_http_get` would race
@@ -21,8 +21,6 @@
 #     arena would accumulate every response body for the worker's lifetime —
 #     at 25,000 requests per worker that is unbounded growth the oracle does
 #     not have, because Rust drops each response as it goes.
-#
-#     The third holds the worker's **connection**: see `agnosai_lt_http_executor`.
 #
 #     Nothing that outlives the run is allocated from a worker arena;
 #     `agnosai_lt_aggregate` copies every latency and status count out.
@@ -49,7 +47,6 @@ include "src/log.cyr"
 
 include "src/done_word.cyr"
 include "src/mapped_arena.cyr"
-include "src/tls_permit.cyr"
 
 # Maximum total requests across all users, preventing unbounded memory growth.
 # Mirrors the oracle's MAX_TOTAL_REQUESTS.
@@ -60,13 +57,11 @@ var AGNOSAI_LT_MAX_USERS = 500;
 var AGNOSAI_LT_MIN_DURATION_SECS = 1;
 var AGNOSAI_LT_MAX_DURATION_SECS = 300;
 
-# What each of a worker's arenas starts at. It grows: sandhi takes its receive buffer at the full
-# `AGNOSAI_LT_MAX_RESPONSE_BYTES` before a byte arrives, which gets a chunk of its own.
+# What each of a worker's arenas starts at. It grows: a body is read into the scratch arena whole.
 var AGNOSAI_LT_ARENA_BYTES = 65536;
 
-# Every request gets a 30 s budget. ⚠ **As a total AND as a read and write limit.** sandhi checks
-# `total_ms` between reads, so on its own it cannot end a read that is already blocked, and through
-# 2.3.5 a target that accepted and never answered held the worker, and the run behind it, for good.
+# Every request gets a 30 s budget, one for the whole exchange: since sandhi 1.14.0 that ends a read
+# already blocked too, as a target that accepts and never answers leaves one.
 var AGNOSAI_LT_REQUEST_TIMEOUT_MS = 30000;
 
 # Bodies are read and discarded, so this only has to be large enough that an
@@ -75,21 +70,21 @@ var AGNOSAI_LT_REQUEST_TIMEOUT_MS = 30000;
 # growable and reset after every request, so a large body is transient.
 var AGNOSAI_LT_MAX_RESPONSE_BYTES = 16777216;
 
-# ⚠ **A worker's three arenas are mapped for the run and given back after it** (2.7.4,
+# ⚠ **A worker's arenas are mapped for the run and given back after it** (2.7.4,
 # `src/mapped_arena.cyr`). They came from pools, which keep what they were ever given, and their
 # number is the caller's `concurrent_users`: one run of 500 users against a real target took a server
-# from 68 MB to 4.5 GB for good, on a host whose huge pages are always on.
+# from 68 MB to 4.5 GB for good, on a host whose huge pages are always on. What sandhi has for a connection is its own:
+# an arena for each https one open at once, used again by the next run (10 MB for 40 users), and three small
+# blocks a user that its pool never gives back.
 
 # How long a worker's idle connection stays usable, in milliseconds: for good, in effect (34
-# years). ⚠ **Not a tuning knob.** A connection this calls stale is closed inside sandhi and a new
-# one opens in the arena the worker had picked for a reused one, which `agnosai_lt_http_executor`
-# is not prepared for. A worker has nothing to do between one request and the next, so nothing
-# should be stale, and a paused process must not change that.
+# years). A worker has nothing to do between one request and the next, so its connection is never
+# idle for a reason of its own, and a run on a busy machine must not start timing handshakes.
 var _AGNOSAI_LT_IDLE_FOR_GOOD_MS = 1 << 40;
 
-# Worker context heap layout. One per simulated user. `CONN` is the arena its connection lives in,
-# `POOL` is sandhi's pool holding that connection between requests, both taken on the first real
-# request, and `DONE` turns 1 as its thread's last act (`src/done_word.cyr`).
+# Worker context heap layout. One per simulated user. `POOL` is sandhi's pool, which holds the user's
+# connection between requests and is made on the first real one, and `DONE` turns 1 as its thread's
+# last act (`src/done_word.cyr`).
 enum AgnosaiLtWorkerOff {
     AGN_LT_URL = 0;
     AGN_LT_DEADLINE_NS = 8;
@@ -101,10 +96,9 @@ enum AgnosaiLtWorkerOff {
     AGN_LT_STATUS_COUNTS = 56;
     AGN_LT_ERRORS = 64;
     AGN_LT_WORKER_ID = 72;
-    AGN_LT_CONN = 80;
-    AGN_LT_POOL = 88;
-    AGN_LT_DONE = 96;
-    AGN_LT_SIZE = 104;
+    AGN_LT_POOL = 80;
+    AGN_LT_DONE = 88;
+    AGN_LT_SIZE = 96;
 }
 
 # LoadTestResult heap layout — 120 bytes. Latencies are nanoseconds; the
@@ -132,7 +126,6 @@ enum AgnosaiLtResultOff {
 fn agnosai_lt_worker_release(w): i64 {
     agnosai_mapped_arena_free(load64(w + AGN_LT_ARENA));
     agnosai_mapped_arena_free(load64(w + AGN_LT_SCRATCH));
-    agnosai_mapped_arena_free(load64(w + AGN_LT_CONN));
     return 0;
 }
 
@@ -157,7 +150,6 @@ fn agnosai_lt_worker_new_a(a, url: Str, deadline_ns, max_requests, executor_fp, 
     store64(w + AGN_LT_EXECUTOR_FP, executor_fp);
     store64(w + AGN_LT_ARENA, arena);
     store64(w + AGN_LT_SCRATCH, scratch);
-    store64(w + AGN_LT_CONN, 0);
     store64(w + AGN_LT_POOL, 0);
     store64(w + AGN_LT_DONE, 0);
 
@@ -249,21 +241,9 @@ fn _agnosai_lt_get(w, arena): i64 {
     var opts = sandhi_http_options_new_a(arena);
     if (opts == 0) { return 0; }
     sandhi_http_options_total_ms(opts, AGNOSAI_LT_REQUEST_TIMEOUT_MS);
-    sandhi_http_options_read_ms(opts, AGNOSAI_LT_REQUEST_TIMEOUT_MS);
-    sandhi_http_options_write_ms(opts, AGNOSAI_LT_REQUEST_TIMEOUT_MS);
     sandhi_http_options_max_response_bytes(opts, AGNOSAI_LT_MAX_RESPONSE_BYTES);
-    var pool = load64(w + AGN_LT_POOL);
-    sandhi_http_options_pool(opts, pool);
-    # ⚠ **A TLS permit only for a request that will connect (ADR 033).** A user keeps its one
-    # connection, so a permit for every request would hold 100 users to 64 for the whole run, and
-    # what it measured would not be 100 users. Only a handshake needs one.
-    var tls = 0;
-    if (pool == 0 || sandhi_http_pool_idle_count(pool) == 0) {
-        tls = agnosai_tls_permit_take(str_data(load64(w + AGN_LT_URL)));
-    }
-    var r = sandhi_http_get_opts_a(arena, str_data(load64(w + AGN_LT_URL)), headers, opts);
-    agnosai_tls_permit_give(tls);
-    return r;
+    sandhi_http_options_pool(opts, load64(w + AGN_LT_POOL));
+    return sandhi_http_get_opts_a(arena, str_data(load64(w + AGN_LT_URL)), headers, opts);
 }
 
 # A response's status code, or 0 for a transport error.
@@ -273,59 +253,24 @@ fn _agnosai_lt_status(r): i64 {
     return sandhi_http_status(r);
 }
 
-# A worker's connection arena and pool, on its first real request. Here and not in the constructor,
-# as a worker on a synthetic executor has no use for them. Returns the pool, or 0.
-fn _agnosai_lt_worker_connect(w): i64 {
-    if (load64(w + AGN_LT_CONN) == 0) {
-        var conn = agnosai_mapped_arena_new(AGNOSAI_LT_ARENA_BYTES);
-        if (conn == 0) { return 0; }
-        store64(w + AGN_LT_CONN, conn);
-    }
-    var pool = sandhi_http_pool_new_a(load64(w + AGN_LT_ARENA), 1, _AGNOSAI_LT_IDLE_FOR_GOOD_MS);
-    store64(w + AGN_LT_POOL, pool);
-    return pool;
-}
-
 # The real HTTP executor: one GET against the worker's target URL. Returns the status code, or 0 on
 # a transport error.
 #
 # Each simulated user keeps one connection, so a latency measures the target and not a handshake
-# per request, and a TLS target is not spent mostly on those.
+# per request, and a TLS target is not spent mostly on those. A connection has memory of its own
+# (sandhi 1.14.0), so every request runs in the scratch arena, the one that opens it too.
 #
-# ⚠ **Which arena a request runs in is what kept the connection alive.** Through sandhi 1.13 a
-# connection was allocated from the request's allocator, and the pool only keeps the pointer, so one
-# opened in the scratch arena would be overwritten by the next request. sandhi 1.14 gives a connection
-# memory of its own, so this is no longer needed and does no harm (roadmap). A request that will open one
-# (the pool is empty, so no connection is alive in the `CONN` arena) resets that arena and runs
-# there. A request that will reuse one runs in scratch.
-#
-# That rests on a request finding an idle connection opening no other. sandhi follows no redirect
-# here, has no retry at this level, and cannot call the connection stale
-# (`_AGNOSAI_LT_IDLE_FOR_GOOD_MS`). `tests/tools_builtin_load_testing.tcyr` holds it to that.
-#
-# **A reused connection that fails is tried once on a fresh one.** A server may close a keep-alive
-# connection without warning, and that says nothing about the target. A timeout is not retried: that
-# would double the 30 s, and it is a finding.
-#
-# ⚠ **A request can fail before it reaches the connection**, as a name that stopped resolving or an
-# allocation does, and then the pool still holds it, alive in the `CONN` arena. So the arena is reset
-# only with the pool seen empty, and never on the strength of a failure alone.
+# **A kept connection the server had closed is not a failing target**: sandhi sends the request once
+# more, on a fresh one, when none of an answer had come. A timeout, an answer cut short, and a fresh
+# connection that fails are findings about the target, and each counts as one error.
 fn agnosai_lt_http_executor(w): i64 {
-    var pool = load64(w + AGN_LT_POOL);
-    if (pool == 0) {
-        pool = _agnosai_lt_worker_connect(w);
+    if (load64(w + AGN_LT_POOL) == 0) {
+        # Here and not in the constructor, as a worker on a synthetic executor has no use for one.
+        var pool = sandhi_http_pool_new_a(load64(w + AGN_LT_ARENA), 1, _AGNOSAI_LT_IDLE_FOR_GOOD_MS);
         if (pool == 0) { return 0; }
+        store64(w + AGN_LT_POOL, pool);
     }
-    if (sandhi_http_pool_idle_count(pool) != 0) {
-        var reused = _agnosai_lt_get(w, load64(w + AGN_LT_SCRATCH));
-        var status = _agnosai_lt_status(reused);
-        if (status != 0) { return status; }
-        if (reused != 0 && sandhi_http_err_kind(reused) == SANDHI_ERR_TIMEOUT) { return 0; }
-        if (sandhi_http_pool_idle_count(pool) != 0) { return 0; }
-    }
-    var conn = load64(w + AGN_LT_CONN);
-    reset_via(conn);
-    return _agnosai_lt_status(_agnosai_lt_get(w, conn));
+    return _agnosai_lt_status(_agnosai_lt_get(w, load64(w + AGN_LT_SCRATCH)));
 }
 
 # The worker loop — the body of one simulated user.
@@ -366,10 +311,8 @@ fn agnosai_lt_worker_run(w): i64 {
         reset_via(load64(w + AGN_LT_SCRATCH));
     }
 
-    # Its connection goes with the worker. Only when there is one: a close allocates on the global
-    # heap, and a run that opened nothing should leave nothing.
-    var pool = load64(w + AGN_LT_POOL);
-    if (pool != 0 && sandhi_http_pool_idle_count(pool) != 0) { sandhi_http_pool_close(pool); }
+    # Its connection goes with the worker.
+    sandhi_http_pool_close(load64(w + AGN_LT_POOL));
     return 0;
 }
 
@@ -709,7 +652,7 @@ fn _agnosai_load_testing_execute(ctx, input): i64 {
     var a = agnosai_tool_input_alloc(input);
     var target = agnosai_tool_input_get_str(input, str_from_a(a, "target_url"));
     if (target == 0) {
-        return agnosai_tool_output_err_a(a, str_from_a(a, "missing required parameter: target_url"));
+        return agnosai_tool_output_refused_a(a, 0, str_from_a(a, "missing required parameter: target_url"));
     }
     var refused = agnosai_tool_target_refused(input, target);
     if (refused != 0) { return refused; }

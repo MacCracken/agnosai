@@ -1,0 +1,374 @@
+# The bugs the tests of a channel's end are there for (2.9.0): one that is not freed, one freed while somebody can still
+# reach it, one freed twice, and what is lost on the way.
+#
+# Two changes are not here because x86 cannot show them, and both were settled by reading. `agnosai_event_bus_recycle` reads
+# `closed` with the bus lock held, and `_agnosai_approval_finish` takes the gate's mutex even when its request is already gone:
+# each waits out the last writes of whoever closed the channel, which x86 cannot make visible late and aarch64 can. A third is
+# the stream reading `closed` after its receive, not before: the event it loses has to be sent, and the crew has to end, within
+# a few nanoseconds.
+
+[[mutant]]
+name = "sse: a subscription is given back open"
+file = "src/server/sse.cyr"
+suites = ["server_sse", "orch_crew_arena"]
+old = '''    if (closed == 0) { return 0; }
+    chan_free'''
+new = '''    chan_free'''
+
+[[mutant]]
+name = "sse: a second recycle is let through"
+file = "src/server/sse.cyr"
+suites = ["server_sse"]
+old = '''    if (closed == 1) { store64(sub + AGN_ER_CLOSED, 0); }
+'''
+new = ""
+
+[[mutant]]
+name = "sse: the ring is not freed"
+file = "src/server/sse.cyr"
+suites = ["channel_ends"]
+old = '''    chan_free(load64(sub + AGN_ER_CHAN));
+'''
+new = ""
+
+[[mutant]]
+name = "sse: the subscription is not freed"
+file = "src/server/sse.cyr"
+suites = ["channel_ends"]
+old = '''    fl_free(sub);
+'''
+new = ""
+
+[[mutant]]
+name = "sse: a subscriber that leaves stays listed"
+file = "src/server/sse.cyr"
+suites = ["channel_ends", "server_sse"]
+old = '''            vec_remove(subs, i);
+            _agnosai_event_sub_close_locked(sub);'''
+new = '''            _agnosai_event_sub_close_locked(sub);'''
+
+[[mutant]]
+name = "sse: a crew's end leaves its subscribers listed"
+file = "src/server/sse.cyr"
+suites = ["orch_crew_arena", "channel_ends"]
+old = '''        vec_truncate(subs, 0);
+'''
+new = ""
+
+[[mutant]]
+name = "sse: a crew's end closes with the lock released"
+file = "src/server/sse.cyr"
+suites = ["channel_ends"]
+old = '''        for (var i = 0; i < vec_len(subs); i = i + 1) { _agnosai_event_sub_close_locked(vec_get(subs, i)); }
+'''
+new = '''        for (var i = 0; i < vec_len(subs); i = i + 1) {
+            var ch = load64(vec_get(subs, i) + AGN_ER_CHAN);
+            store64(vec_get(subs, i) + AGN_ER_CLOSED, 1);
+            mutex_unlock(mtx);
+            chan_close(ch);
+            mutex_lock(mtx);
+        }
+'''
+
+[[mutant]]
+name = "sse: a late subscribe makes a channel"
+file = "src/server/sse.cyr"
+suites = ["server_sse"]
+old = '''    var tx = map_get(load64(bus + AGN_EB_CHANNELS), crew_id);
+    if (tx != 0) {
+        sub = _agnosai_event_sub_new();'''
+new = '''    var tx = _agnosai_event_bus_sender_locked(default_alloc(), bus, crew_id);
+    if (tx != 0) {
+        sub = _agnosai_event_sub_new();'''
+
+[[mutant]]
+name = "sse: a subscribe lists after the lock"
+file = "src/server/sse.cyr"
+suites = ["channel_ends"]
+old = '''    _agnosai_event_sender_add_locked(_agnosai_event_bus_sender_locked(a, bus, crew_id), sub);
+    mutex_unlock(mtx);'''
+new = '''    var tx = _agnosai_event_bus_sender_locked(a, bus, crew_id);
+    mutex_unlock(mtx);
+    sys_sched_yield();
+    mutex_lock(mtx);
+    _agnosai_event_sender_add_locked(tx, sub);
+    mutex_unlock(mtx);'''
+
+[[mutant]]
+name = "stream: an event's JSON is built on the global heap"
+file = "src/server/routes/sse.cyr"
+suites = ["server_routes_sse"]
+old = '''    var v = agnosai_crew_event_to_value_a(a, e);'''
+new = '''    var v = agnosai_crew_event_to_value(e);'''
+
+[[mutant]]
+name = "stream: its subscription is not given back"
+file = "src/server/routes/sse.cyr"
+suites = ["server_routes_sse"]
+old = '''    agnosai_event_bus_recycle(bus, sub);
+'''
+new = ""
+
+[[mutant]]
+name = "stream: it does not leave a crew that goes on"
+file = "src/server/routes/sse.cyr"
+suites = ["server_routes_sse"]
+old = '''    agnosai_event_bus_unsubscribe(bus, crew_id, sub);
+'''
+new = ""
+
+[[mutant]]
+name = "pubsub: a channel still subscribed is freed"
+file = "src/orchestrator/pubsub.cyr"
+suites = ["orch_pubsub"]
+old = '''    if (at < 0) { return 0; }
+    chan_free(ch);'''
+new = '''    chan_free(ch);'''
+
+[[mutant]]
+name = "pubsub: a channel is not freed"
+file = "src/orchestrator/pubsub.cyr"
+suites = ["channel_ends"]
+old = '''    chan_free(ch);
+    return 1;'''
+new = '''    return 1;'''
+
+[[mutant]]
+name = "pubsub: a channel can be given back twice"
+file = "src/orchestrator/pubsub.cyr"
+suites = ["orch_pubsub"]
+old = '''    if (at >= 0) { vec_remove(ended, at); }
+'''
+new = ""
+
+[[mutant]]
+name = "pubsub: a closed channel is not the subscriber's"
+file = "src/orchestrator/pubsub.cyr"
+suites = ["orch_pubsub"]
+old = '''    return vec_push(load64(ps + AGN_PS_ENDED), ch);'''
+new = '''    return 0;'''
+
+[[mutant]]
+name = "pubsub: a channel is the subscriber's before it is closed"
+file = "src/orchestrator/pubsub.cyr"
+suites = ["channel_ends"]
+old = '''    chan_close(ch);
+    return vec_push(load64(ps + AGN_PS_ENDED), ch);'''
+new = '''    vec_push(load64(ps + AGN_PS_ENDED), ch);
+    mutex_unlock(load64(ps + AGN_PS_MUTEX));
+    chan_close(ch);
+    mutex_lock(load64(ps + AGN_PS_MUTEX));
+    return 0;'''
+
+[[mutant]]
+name = "pubsub: a pattern's key is left"
+file = "src/orchestrator/pubsub.cyr"
+suites = ["channel_ends"]
+old = '''    fl_free(str_data(key));
+    return fl_free(key);'''
+new = '''    return 0;'''
+
+[[mutant]]
+name = "pubsub: a pattern's list is left"
+file = "src/orchestrator/pubsub.cyr"
+suites = ["channel_ends"]
+old = '''    vec_free_a(fl_allocator(), list);
+'''
+new = ""
+
+[[mutant]]
+name = "queue: the caller frees a reply its worker has still to send"
+file = "src/llm/inference_queue.cyr"
+suites = ["channel_ends"]
+old = '''    if (left != 0) { return 0; }
+'''
+new = ""
+
+[[mutant]]
+name = "queue: the worker lets go before it sends"
+file = "src/llm/inference_queue.cyr"
+suites = ["channel_ends"]
+old = '''    chan_send(load64(queued + AGN_QI_REPLY), result);
+    mutex_lock(load64(load64(queued + AGN_QI_QUEUE) + AGN_IQ_HOLDS));
+    _agnosai_inference_let_go_locked(queued, AGN_QI_WORKER);'''
+new = '''    mutex_lock(load64(load64(queued + AGN_QI_QUEUE) + AGN_IQ_HOLDS));
+    _agnosai_inference_let_go_locked(queued, AGN_QI_WORKER);
+    chan_send(load64(queued + AGN_QI_REPLY), result);'''
+
+[[mutant]]
+name = "queue: the worker never lets go"
+file = "src/llm/inference_queue.cyr"
+suites = ["channel_ends"]
+old = '''    mutex_lock(load64(load64(queued + AGN_QI_QUEUE) + AGN_IQ_HOLDS));
+    _agnosai_inference_let_go_locked(queued, AGN_QI_WORKER);
+'''
+new = ""
+
+[[mutant]]
+name = "queue: a caller lets go twice"
+file = "src/llm/inference_queue.cyr"
+suites = ["llm_inference_queue"]
+old = '''    map_u64_delete(load64(q + AGN_IQ_REPLIES), reply);
+'''
+new = ""
+
+[[mutant]]
+name = "queue: a record is left when its channel goes"
+file = "src/llm/inference_queue.cyr"
+suites = ["channel_ends"]
+old = '''    return fl_free(queued);'''
+new = '''    return 0;'''
+
+[[mutant]]
+name = "queue: a drained item is left"
+file = "src/llm/inference_queue.cyr"
+suites = ["llm_inference_queue"]
+old = '''        queue_item_free(item);
+        ran = ran + 1;'''
+new = '''        ran = ran + 1;'''
+
+[[mutant]]
+name = "approval: a cancel closes with the mutex released"
+file = "src/orchestrator/approval.cyr"
+suites = ["channel_ends"]
+old = '''    chan_close(ch);
+    mutex_unlock(mtx);'''
+new = '''    mutex_unlock(mtx);
+    chan_close(ch);'''
+
+[[mutant]]
+name = "approval: the channel is not freed"
+file = "src/orchestrator/approval.cyr"
+suites = ["channel_ends"]
+old = '''    chan_free(ch);
+'''
+new = ""
+
+[[mutant]]
+name = "approval: a wait ends without withdrawing its request"
+file = "src/orchestrator/approval.cyr"
+suites = ["orch_approval"]
+old = '''    if (map_get(load64(g + AGN_AG_PENDING), task_id) == ch) { _agnosai_approval_forget_locked(g, task_id); }
+'''
+new = ""
+
+[[mutant]]
+name = "approval: a wait withdraws a newer request"
+file = "src/orchestrator/approval.cyr"
+suites = ["orch_approval"]
+old = '''    if (map_get(load64(g + AGN_AG_PENDING), task_id) == ch) { _agnosai_approval_forget_locked(g, task_id); }
+'''
+new = '''    _agnosai_approval_forget_locked(g, task_id);
+'''
+
+[[mutant]]
+name = "approval: a decision that lands last is lost"
+file = "src/orchestrator/approval.cyr"
+suites = ["orch_approval"]
+old = '''    var last = chan_try_recv(ch);
+    chan_free(ch);'''
+new = '''    var last = 0;
+    chan_free(ch);'''
+
+[[mutant]]
+name = "approval: the end of a wait does not use what it found"
+file = "src/orchestrator/approval.cyr"
+suites = ["channel_ends"]
+old = '''    if (got == 0) { got = last; }
+'''
+new = ""
+
+[[mutant]]
+name = "approval: a task's key is left"
+file = "src/orchestrator/approval.cyr"
+suites = ["channel_ends"]
+old = '''    fl_free(str_data(key));
+    return fl_free(key);'''
+new = '''    return 0;'''
+
+[[mutant]]
+name = "approval: a replaced request clones its key again"
+file = "src/orchestrator/approval.cyr"
+suites = ["orch_approval"]
+old = '''    if (key == 0) {
+        key = str_clone_a(fl_allocator(), task_id);'''
+new = '''    if (1 == 1) {
+        key = str_clone_a(fl_allocator(), task_id);'''
+
+[[mutant]]
+name = "approval: the ids listed are the gate's own"
+file = "src/orchestrator/approval.cyr"
+suites = ["orch_approval"]
+old = '''vec_push_a(a, out, str_clone_a(a, k));'''
+new = '''vec_push_a(a, out, k);'''
+
+[[mutant]]
+name = "relay: a subscriber's unread messages are left"
+file = "src/fleet/relay.cyr"
+suites = ["fleet_relay", "channel_ends"]
+old = '''        relay_msg_release(m);
+        m = chan_try_recv(ch);'''
+new = '''        m = chan_try_recv(ch);'''
+
+[[mutant]]
+name = "relay: the channel is not freed"
+file = "src/fleet/relay.cyr"
+suites = ["channel_ends"]
+old = '''    chan_free(ch);
+'''
+new = ""
+
+[[mutant]]
+name = "relay: a channel it does not have is freed"
+file = "src/fleet/relay.cyr"
+suites = ["fleet_relay"]
+old = '''    if (relay_unsubscribe(load64(r + AGN_RLY_INNER), ch) == 0) { return 0; }
+'''
+new = '''    relay_unsubscribe(load64(r + AGN_RLY_INNER), ch);
+'''
+
+[[mutant]]
+name = "stream: an event's frame is built on the global heap"
+file = "src/server/routes/sse.cyr"
+suites = ["server_routes_sse"]
+old = '''    var w = _agnosai_sse_frame_seq(ra, cfd, etype, j, agnosai_crew_event_seq(e));'''
+new = '''    var w = _agnosai_sse_frame_seq(default_alloc(), cfd, etype, j, agnosai_crew_event_seq(e));'''
+
+[[mutant]]
+name = "stream: an event's arena is not given back"
+file = "src/server/routes/sse.cyr"
+suites = ["server_routes_sse"]
+old = '''
+    agnosai_arena_pool_release(_AGNOSAI_SSE_POOL, ra);'''
+new = ""
+
+[[mutant]]
+name = "decision: it is sent once the entry is gone"
+file = "src/orchestrator/approval.cyr"
+suites = ["channel_ends"]
+old = '''    var sent = chan_try_send(ch, decision + 1);
+    _agnosai_approval_forget_locked(g, task_id);
+    mutex_unlock(mtx);
+'''
+new = '''    _agnosai_approval_forget_locked(g, task_id);
+    mutex_unlock(mtx);
+    var sent = chan_try_send(ch, decision + 1);
+'''
+
+[[mutant]]
+name = "stream: it asks for its crew and then subscribes"
+file = "src/server/routes/sse.cyr"
+suites = ["server_routes_sse"]
+old = '''    var sub = agnosai_event_bus_subscribe_if(bus, crew_id);'''
+new = '''    var sub = 0;
+    if (agnosai_event_bus_has(bus, crew_id) == 1) { sub = agnosai_event_bus_subscribe(bus, crew_id); }'''
+
+[[mutant]]
+name = "bus: a subscriber that leaves is still listed"
+file = "src/server/sse.cyr"
+suites = ["server_sse", "server_routes_sse"]
+old = '''            vec_remove(subs, i);
+            _agnosai_event_sub_close_locked(sub);
+            return 1;'''
+new = '''            _agnosai_event_sub_close_locked(sub);
+            return 1;'''

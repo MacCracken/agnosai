@@ -2,30 +2,20 @@
 #
 # ## The level a row that starts threads is measured at (2.7.3)
 #
-# Two things about a process move what a crew costs in it, and neither is the crew. The measurements are in
-# `docs/development/performance.md`.
+# **Whether a thread has ever existed** moves what a crew costs in a process, and is not the crew. Once one has, `alloc`
+# takes its lock, for good: a ten-task sequential crew costs about 35 µs more. A server has always had one. So a file
+# whose rows start threads calls `_b_level` before its first row, and a row reads the same wherever in the file it is.
 #
-# - **Whether a thread has ever existed.** Once one has, `alloc` takes its lock, for good: a ten-task sequential
-#   crew costs about 35 µs more. A server has always had one.
-# - **Where a thread's stack lands.** cyrius maps 2 MiB for each with no `MAP_STACK`, and where huge pages are
-#   `always` the kernel lines a mapping that size up with one, so a thread's first push zeroes 2 MiB: 50 µs a
-#   thread. Whether it can be lined up depends on what else is mapped, so a row read 505 µs or 773 µs by what ran
-#   before it.
-#
-# So a file whose rows start threads calls `_b_level` before its first row. With it, a row reads the same wherever in
-# the file it is. Huge pages off is also how a server runs where they are `madvise`, which is most distributions.
+# Through 2.8.7 this turned huge pages off for the process as well: a thread's 2 MiB stack could land on one, and its
+# first push then zeroed all of it. cyrius asks for small pages under a stack since 6.7.23, so a row reads what a
+# server costs, wherever its huge pages are set. `docs/development/performance.md` has the measurements.
 
 fn _b_level_thread(arg): i64 { return 0; }
 
 # A thread that has been and gone.
-fn _b_level_threaded(): i64 {
+fn _b_level(): i64 {
     thread_join(thread_create(&_b_level_thread, 0));
     return 0;
-}
-
-fn _b_level(): i64 {
-    syscall(SYS_PRCTL, 41, 1, 0, 0, 0);     # PR_SET_THP_DISABLE, for this process
-    return _b_level_threaded();
 }
 
 # The gateway every bench client talks to, already read: three models, so a run measures the

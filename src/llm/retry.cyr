@@ -31,6 +31,9 @@
 # One log event, with this module's target and its span (ADR 042).
 include "src/log.cyr"
 
+# What a failed chat call says of itself (ADR 047).
+include "src/hoosh_error.cyr"
+
 include "src/core/json.cyr"
 
 # RetryConfig heap layout — 32 bytes.
@@ -126,17 +129,21 @@ fn agnosai_compute_delay(config, attempt): i64 {
         delay = delay * 2;
     }
     if (delay > max_delay) { delay = max_delay; }
+    return delay + _agnosai_retry_jitter_ns(config, delay);
+}
 
-    if (load64(config + AGN_RETRY_JITTER) == 0) { return delay; }
+# The random part of a delay of `delay`: 0-25% of it, or 0 with jitter off.
+fn _agnosai_retry_jitter_ns(config, delay): i64 {
+    if (load64(config + AGN_RETRY_JITTER) == 0) { return 0; }
 
     var jitter_range = (delay / AGNOSAI_NS_PER_MS) / 4;
-    if (jitter_range <= 0) { return delay; }
+    if (jitter_range <= 0) { return 0; }
 
     # The oracle draws inclusively from 0..=jitter_range; scaling a [0,1)
     # uniform by (range + 1) and truncating gives the same closed range.
     var pick = f64_to(f64_mul(rng_uniform(), f64_from(jitter_range + 1)));
     if (pick > jitter_range) { pick = jitter_range; }
-    return delay + pick * AGNOSAI_NS_PER_MS;
+    return pick * AGNOSAI_NS_PER_MS;
 }
 
 # `_agnosai_to_ascii_lower` moved to src/units.cyr at 2.0.7 — a generic ASCII helper that the
@@ -144,11 +151,21 @@ fn agnosai_compute_delay(config, attempt): i64 {
 
 # Whether an error message indicates a transient, retryable failure.
 #
+# **An answer of hoosh's is judged by its status and its code (ADR 047)**, and by nothing its provider wrote after them:
+# see `agnosai_hoosh_error_retryable`. What follows is for every other text, a transport failure's among them, which
+# names a kind and nothing else.
+#
+# ⚠ **A chat call that ran out of time is not one to repeat (2.9.0)**, though its kind reads `TIMEOUT`: the gateway
+# has the prompt, its provider may still be answering it, and the next would be a second one to pay for.
+#
 # The needle list is the oracle's, in its order. Matching is substring-based
 # after ASCII-folding, so "HTTP 429 Too Many Requests" retries and "invalid API key"
 # does not. It folds as it compares: a lowered copy and a `Str` per needle cost 300
 # bytes of no-free bump for every error a crew met.
 fn agnosai_is_retryable(error_msg: Str): i64 {
+    var said = agnosai_hoosh_error_retryable(error_msg);
+    if (said >= 0) { return said; }
+    if (error_msg != 0) { if (str_eq_cstr(error_msg, "hoosh transport error: TIMEOUT") == 1) { return 0; } }
     if (agnosai_str_contains_ci_cstr(error_msg, "rate limit") == 1) { return 1; }
     if (agnosai_str_contains_ci_cstr(error_msg, "429") == 1) { return 1; }
     if (agnosai_str_contains_ci_cstr(error_msg, "503") == 1) { return 1; }
@@ -204,8 +221,53 @@ fn agnosai_with_retry_a(a, config, task_id: Str, fp, ctx, out_value): i64 {
 
 # `agnosai_with_retry_a`, its log lines in the span whose context is `sc`, or in none for 0 (2.6.2).
 fn agnosai_with_retry_in_a(a, config, task_id: Str, fp, ctx, out_value, sc): i64 {
+    return agnosai_with_retry_until_a(a, config, task_id, fp, ctx, out_value, sc, 0, 0);
+}
+
+# How long one sleep of a wait between two attempts is, in ms, which is how soon it hears of a cancel.
+var _AGN_RETRY_SLICE_MS = 100;
+
+# The wait before the attempt after `attempt`, in nanoseconds, or -1 when there is to be none (2.9.0, ADR 047).
+#
+# No shorter than the Retry-After in `err`, when it has one. All such waits of one call come out of the config's longest
+# delay together, counted in `waited`, and one that does not fit ends the call: the provider has said that an earlier
+# attempt will be refused, and its answer says when to come back. That is hoosh's own rule for its own retries, which
+# have run out by the time this sees the refusal.
+fn agnosai_retry_wait_ns(config, attempt, err: Str, waited): i64 {
+    var delay = agnosai_compute_delay(config, attempt);
+    var after = agnosai_hoosh_error_retry_after_ms(err) * AGNOSAI_NS_PER_MS;
+    if (after <= delay) { return delay; }
+    var so_far = load64(waited) + after;
+    if (so_far > load64(config + AGN_RETRY_MAX_DELAY_NS)) { return 0 - 1; }
+    store64(waited, so_far);
+    # A little on top: those a provider refused at once must not all come back at once.
+    return after + _agnosai_retry_jitter_ns(config, load64(config + AGN_RETRY_BASE_DELAY_NS));
+}
+
+# Sleep `ns`, watching `cancelled`, a crew's flag or 0. Whether it slept them out.
+fn _agnosai_retry_sleep(ns, cancelled): i64 {
+    var left = ns / AGNOSAI_NS_PER_MS;
+    while (left > 0) {
+        if (cancelled != 0) { if (atomic_load(cancelled) != 0) { return 0; } }
+        var ms = left;
+        if (ms > _AGN_RETRY_SLICE_MS) { ms = _AGN_RETRY_SLICE_MS; }
+        sleep_ms(ms);
+        left = left - ms;
+    }
+    if (cancelled != 0) { if (atomic_load(cancelled) != 0) { return 0; } }
+    return 1;
+}
+
+# `agnosai_with_retry_in_a`, that makes no attempt its crew has no use for (2.9.0). `cancelled` is the crew's cancel
+# flag, or 0: raised during a wait, it ends it. `deadline_ns` is the crew's, on `clock_now_ns`, or 0: a wait that
+# would outlast it is not begun. Either way the error that asked for the wait is the answer.
+fn agnosai_with_retry_until_a(a, config, task_id: Str, fp, ctx, out_value, sc, cancelled, deadline_ns): i64 {
+    # ⚠ Below 0 is none: with no attempt at all this answered 0, which is how it says that all went well.
     var max_retries = load64(config + AGN_RETRY_MAX_RETRIES);
+    if (max_retries < 0) { max_retries = 0; }
     var last_err = 0;
+    var waited: i64[1];
+    store64(&waited, 0);
 
     for (var attempt = 0; attempt <= max_retries; attempt = attempt + 1) {
         var err = callptr(fp, ctx, out_value);
@@ -218,7 +280,12 @@ fn agnosai_with_retry_in_a(a, config, task_id: Str, fp, ctx, out_value, sc): i64
         }
         last_err = err;
 
-        if (attempt >= max_retries) {
+        # Never more than the config's, and fewer for what hoosh has asked again itself.
+        var allowed = max_retries;
+        if (allowed > AGNOSAI_HOOSH_RETRIES) {
+            if (agnosai_hoosh_error_retried(err) == 1) { allowed = AGNOSAI_HOOSH_RETRIES; }
+        }
+        if (attempt >= allowed) {
             _agnosai_retry_log_a(a, SK_WARN, "inference failed, retries exhausted", 35, task_id,
               attempt, err, sc);
             return err;
@@ -229,8 +296,22 @@ fn agnosai_with_retry_in_a(a, config, task_id: Str, fp, ctx, out_value, sc): i64
             return err;
         }
 
+        var wait = agnosai_retry_wait_ns(config, attempt, err, &waited);
+        if (wait < 0) {
+            _agnosai_retry_log_a(a, SK_WARN, "inference failed, and the wait asked for is too long", 52, task_id,
+              attempt, err, sc);
+            return err;
+        }
+        if (deadline_ns != 0) {
+            if (clock_now_ns() + wait >= deadline_ns) {
+                _agnosai_retry_log_a(a, SK_WARN, "inference failed, with no time left to retry", 44, task_id,
+                  attempt, err, sc);
+                return err;
+            }
+        }
+
         _agnosai_retry_log_a(a, SK_WARN, "inference failed, retrying", 26, task_id, attempt, err, sc);
-        sleep_ms(agnosai_compute_delay(config, attempt) / AGNOSAI_NS_PER_MS);
+        if (_agnosai_retry_sleep(wait, cancelled) == 0) { return err; }
     }
 
     # Unreachable: the loop runs at least once and every path returns. Kept as

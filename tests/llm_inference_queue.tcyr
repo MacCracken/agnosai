@@ -262,6 +262,34 @@ fn main(): i64 {
       "carrying the transport's own message");
     assert_eq(chan_try_recv(rxbad), badres, "and that too reaches the caller");
 
+    # --- 2.9.0: a reply is given back, by a caller that has read it or gives up ---
+    var rq = agnosai_inference_queue_new();
+    var rel = agnosai_inference_queue_enqueue_normal(rq, _t_req("rel"), str_from("rel"));
+    var relitem = cpq_dequeue(agnosai_inference_queue_cpq(rq));
+    var relres = agnosai_inference_queue_run_item_with(relitem, client, &_t_chat_ok);
+    assert_eq(chan_recv(rel), relres, "a reply that came");
+    assert_eq(agnosai_inference_result_response(relres), _t_canned_response(),
+      "is still there to read, after its worker");
+    assert_eq(agnosai_inference_queue_release(rq, rel), 1, "until its caller releases it");
+    assert_eq(agnosai_inference_queue_release(rq, rel), 0, "once");
+    assert_eq(agnosai_inference_queue_release(rq, chan_new(1)), 0,
+      "and a channel that is not this queue's is left alone");
+    var given_up = agnosai_inference_queue_enqueue_normal(rq, _t_req("gone"), str_from("gone"));
+    assert_eq(agnosai_inference_queue_release(rq, given_up), 1, "a caller may give up before its reply comes");
+    assert_eq(agnosai_inference_queue_release(rq, given_up), 0, "once too, with the worker still to run");
+    assert_eq(agnosai_inference_queue_pending(rq), 1, "which leaves the request queued");
+    assert_eq(agnosai_inference_queue_drain(rq, client), 1, "to run, and answer nobody");
+
+    # Counted in poison mode, after a first one has made what the transport keeps.
+    fl_poison_enable();
+    agnosai_inference_queue_enqueue_normal(rq, _t_req("first"), str_from("first"));
+    agnosai_inference_queue_drain(rq, client);
+    var live = fl_live_count();
+    agnosai_inference_queue_release(rq, agnosai_inference_queue_enqueue_normal(rq, _t_req("last"), str_from("last")));
+    agnosai_inference_queue_drain(rq, client);
+    assert_eq(fl_live_count() - live, 0, "and a drain leaves nothing of an item its caller gave up");
+    fl_poison_disable();
+
     # --- the worker thread --------------------------------------------------
     var q5 = agnosai_inference_queue_new();
     var rxw = agnosai_inference_queue_enqueue_normal(q5, _t_req("w"), str_from("w"));
@@ -280,6 +308,18 @@ fn main(): i64 {
     }
     assert_neq(wres, 0, "the worker drained the queue and replied");
     assert_eq(agnosai_inference_result_is_ok(wres), 0, "with the offline Err");
+
+    # What it does to a request it does to its queue item: nothing is left of either (2.9.0).
+    fl_poison_enable();
+    var wlive = fl_live_count();
+    agnosai_inference_queue_release(q5, agnosai_inference_queue_enqueue_normal(q5, _t_req("w2"), str_from("w2")));
+    var polls = 0;
+    while (polls < 6000 && (agnosai_inference_queue_pending(q5) > 0 || fl_live_count() > wlive)) {
+        sleep_ms(10);
+        polls = polls + 1;
+    }
+    assert_eq(fl_live_count() - wlive, 0, "the worker leaves nothing of a request it has run");
+    fl_poison_disable();
 
     assert_eq(agnosai_inference_worker_exited(w), 0, "and has not exited while running");
     agnosai_inference_queue_worker_stop(w);

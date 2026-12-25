@@ -40,10 +40,10 @@
 #   * **the connected frame**, which the oracle's third test never reads: it
 #     asserts a 200 and a content type and stops, because reading the body of a
 #     live stream would hang `oneshot`.
-#   * **`has` is asked BEFORE `subscribe`**, and an unknown crew leaves no entry
-#     behind. `subscribe` creates the channel as a side effect, so asking in the
-#     other order makes every id look live — and the bus would grow an entry per
-#     probe of a nonexistent crew.
+#   * **it subscribes only to a crew the bus has**, and an unknown crew leaves no
+#     entry behind. The other subscribes create the channel as a side effect,
+#     which makes every id look live — and the bus would grow an entry per probe
+#     of a nonexistent crew.
 #   * **the id is canonicalised**, so an UPPERCASE uuid finds a crew registered
 #     in lowercase instead of reporting "crew not found" for a running crew.
 #
@@ -138,8 +138,8 @@ fn _t_stream_thread(arg): i64 {
 # ⚠ The handoff waits for the sender's RECEIVER COUNT to reach 2 — the
 # pre-subscribed watcher plus the handler's own subscription — rather than
 # sleeping a fixed interval. A sleep would be a race in the direction that
-# hides a bug: remove the crew before the handler subscribes and `has` answers
-# 0, the handler takes the unknown-crew path, and every assertion below still
+# hides a bug: remove the crew before the handler subscribes and there is none to
+# subscribe to, the handler takes the unknown-crew path, and every assertion below still
 # has something to match on the wrong frame.
 fn _t_run_live(state, id_raw: Str, live_id: Str): Str {
     return _t_run_live_sending(state, id_raw, live_id, 0);
@@ -238,9 +238,6 @@ fn _t_client_leaves(): i64 {
     assert(clock_now_ms() - t0 < 60000, "within a poll or so, not at a keep-alive");
     assert_eq(agnosai_event_bus_has(bus, str_from(_T_CREW)), 1, "and the crew is not touched");
     assert_eq(agnosai_event_sender_receiver_count(tx), 1, "only the stream's subscription goes");
-    var back = _agnosai_event_bus_take_idle(bus);
-    assert_neq(back, 0, "back to the bus, for the next stream");
-    agnosai_event_bus_recycle(bus, back);
     sys_close(srv);
 
     # A connection that broke before the stream began: the first write fails, and nothing more
@@ -254,6 +251,107 @@ fn _t_client_leaves(): i64 {
     AGNOSAI_SSE_KEEPALIVE_SECS = keep_alive;
     assert_eq(agnosai_event_sender_receiver_count(tx), 1, "and gives its subscription back too");
     sys_close(load32(&fds2));
+    return 0;
+}
+
+# --- a stream that starts as its crew ends (2.9.0) --------------------------
+
+var _t_go_stream = 0;
+var _t_go_remove = 0;
+var _t_end_bus = 0;
+
+fn _t_stream_when_told(arg): i64 {
+    while (atomic_load(&_t_go_stream) == 0) { sleep_ms(1); }
+    return _t_stream_thread(0);
+}
+
+fn _t_remove_when_told(arg): i64 {
+    while (atomic_load(&_t_go_remove) == 0) { sleep_ms(1); }
+    return agnosai_event_bus_remove(_t_end_bus, _t_thread_id);
+}
+
+# The stream is stopped as it makes its subscription, by the freelist's lock held here, and the crew
+# ends then. Asked and subscribed in one hold of the bus's lock, the stream is the crew's and ends with
+# it. In two, it would bring the crew's channel back, and nothing would end either.
+#
+# ⚠ Nothing here may allocate from the freelist while its lock is held, and the crew is removed on a
+# thread of its own, as it waits for the stream.
+fn _t_starts_as_its_crew_ends(): i64 {
+    var s = _t_state();
+    _t_end_bus = agnosai_app_state_events(s);
+    _t_thread_state = s;
+    _t_thread_fd = _t_open_capture();
+    _t_thread_id = str_from(_T_CREW);
+    _t_thread_done = 0;
+    agnosai_event_bus_sender(_t_end_bus, _t_thread_id);
+    assert_eq(thread_create_detached(&_t_stream_when_told, 0), 1, "a stream is about to start");
+    assert_eq(thread_create_detached(&_t_remove_when_told, 0), 1, "and its crew to end");
+    sleep_ms(50);
+
+    _fl_lock_acquire();
+    atomic_store(&_t_go_stream, 1);
+    sleep_ms(100);
+    atomic_store(&_t_go_remove, 1);
+    sleep_ms(100);
+    _fl_lock_release();
+
+    for (var w = 0; w < 5000 && _t_thread_done == 0; w = w + 1) { sleep_ms(1); }
+    assert_eq(_t_thread_done, 1, "a stream that starts as its crew ends, ends with it");
+    assert_eq(agnosai_event_bus_len(_t_end_bus), 0, "and brings no channel back for it");
+    if (_t_thread_done == 0) {
+        agnosai_event_bus_remove(_t_end_bus, _t_thread_id);
+        for (var x = 0; x < 5000 && _t_thread_done == 0; x = x + 1) { sleep_ms(1); }
+    }
+    file_close(_t_thread_fd);
+    return 0;
+}
+
+# **A stream leaves nothing (2.9.0).** Counted in the freelist's poison mode: the subscription and its
+# ring are gone whether the client left or the crew ended, and nothing touched them after.
+fn _t_nothing_left(): i64 {
+    var s = _t_state();
+    var bus = agnosai_app_state_events(s);
+    var watcher = agnosai_event_bus_subscribe(bus, str_from(_T_CREW));
+    var fds[8];
+    fl_poison_enable();
+    var live = fl_live_count();
+    for (var i = 0; i < 5; i = i + 1) {
+        sys_socketpair(1, 1, 0, &fds);
+        sys_close(load32(&fds + 4));
+        agnosai_sse_crew_stream(s, load32(&fds), str_from(_T_CREW));
+        sys_close(load32(&fds));
+    }
+    assert_eq(fl_live_count() - live, 0, "five streams whose clients left leave nothing");
+    _t_run_live(s, str_from(_T_CREW), str_from(_T_CREW));
+    assert_eq(fl_live_count() - live, 0, "nor does one whose crew ended");
+    assert_eq(agnosai_event_bus_recycle(bus, watcher), 1, "with the crew's own subscription still its owner's to give");
+    fl_poison_disable();
+    assert_eq(fl_poison_violations(), 0, "and nothing written to after its free");
+
+    # An event as a stream sends one, in the arena the stream rewinds after each.
+    var a = arena_allocator(8192);
+    var data = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(data, str_from("task_id"), bayan_json_v_str_new(str_from("t-1")));
+    var ev = agnosai_crew_event_new(str_from(_T_CREW), str_from("task_started"), data);
+    var none = str_from("");
+    var at = alloc_used();
+    var j = _agnosai_sse_event_json(a, ev, none);
+    assert_eq(alloc_used() - at, 0, "an event costs the global heap nothing");
+    _t_has(j, "\"task_id\":\"t-1\"", "and says what it carries");
+
+    # One longer than the 64 KiB a request's arena has, streamed again and again. The first makes the pool's
+    # arena grow to it, and the rest find it so.
+    var long = alloc(100000);
+    memset(long, 120, 100000);
+    bayan_json_v_obj_set(data, str_from("output"), bayan_json_v_str_new(str_new(long, 100000)));
+    var fd = _t_open_capture();
+    assert_eq(_agnosai_sse_send_event(fd, ev) >= 0, 1, "a long event goes out");
+    at = alloc_used();
+    for (var k = 0; k < 5; k = k + 1) { _agnosai_sse_send_event(fd, ev); }
+    assert_eq(alloc_used() - at, 0, "and five more of it leave the global heap nothing");
+    var size = sys_lseek(fd, 0, 1);
+    file_close(fd);
+    assert(size > 600000, "each written whole");
     return 0;
 }
 
@@ -279,14 +377,12 @@ fn main(): i64 {
     _t_has(body, "\"event_type\":\"error\"", "and the event object types itself");
     _t_lacks(body, "SSE stream connected", "and no connected frame is emitted");
 
-    # ⚠ `has` is asked BEFORE `subscribe`, and the speculative channel is torn
-    # down. Reversing the two makes every id look live; skipping the removal
-    # grows the bus by one entry per probe of a crew that does not exist.
+    # ⚠ `agnosai_event_bus_subscribe_if`, not a subscribe that creates the
+    # channel: that makes every id look live, and grows the bus by one entry per
+    # probe of a crew that does not exist.
     assert_eq(agnosai_event_bus_has(agnosai_app_state_events(s1), str_from(_T_UNKNOWN)), 0,
       "and the bus is NOT left holding an entry for a crew that does not exist");
     assert_eq(agnosai_event_bus_len(agnosai_app_state_events(s1)), 0, "so it stays empty");
-    assert_eq(_agnosai_event_bus_take_idle(agnosai_app_state_events(s1)), 0,
-      "and no subscription was made for it, to give back (2.5.1)");
 
     # --- oracle: `sse_endpoint_returns_event_stream_content_type` -----------
     # Same call, asserted for what that test asserts: the status and the type.
@@ -311,11 +407,6 @@ fn main(): i64 {
     _t_has(live, _T_CREW, "and the crew id");
     _t_lacks(live, "crew not found", "and never claims the crew is missing");
     _t_lacks(live, "id: ", "and the connected frame carries no id: it is no crew event (ADR 032)");
-    # 2.5.1: the stream's subscription goes back to the bus as it ends, and the next is that one.
-    var reused = _agnosai_event_bus_take_idle(bus);
-    assert_neq(reused, 0, "a stream's subscription goes back to the bus when the stream ends");
-    assert_eq(agnosai_event_sub_closed(reused), 0, "open again, for the next stream to take");
-    agnosai_event_bus_recycle(bus, reused);
 
     # --- past the oracle: a crew event's frame carries its seq as `id:` (ADR 032) ---
     var s5 = _t_state();
@@ -342,6 +433,8 @@ fn main(): i64 {
     _t_lacks(upper, _T_CREW_UPPER, "not the spelling the client sent");
 
     _t_client_leaves();
+    _t_starts_as_its_crew_ends();
+    _t_nothing_left();
 
     # 2.3.5: every scratch path this suite made goes, so two runs at once share none and a run
     # leaves nothing behind (`tests/test_tmp.cyr`).

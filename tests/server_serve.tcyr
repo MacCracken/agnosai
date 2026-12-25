@@ -57,6 +57,7 @@ include "src/server/rate_limit.cyr"
 include "src/server/router.cyr"
 include "src/server/serve.cyr"
 include "tests/test_helpers.cyr"
+include "tests/test_log.cyr"
 include "tests/span_helpers.cyr"
 
 fn _t_state(): i64 {
@@ -347,10 +348,12 @@ fn _t_detached_threads_free_their_stacks(): i64 {
 var _t_cb_len = 0;
 var _t_cb_url = 0;
 var _t_cb_body = 0;
+var _t_cb_post = 0;
 
 fn _t_record_callback(arena, method, url, headers, opts, timeout_ms, body, body_len): i64 {
     _t_cb_url = url;
     _t_cb_body = body;
+    _t_cb_post = streq(method, "POST");
     _t_cb_len = body_len;
     return 0;
 }
@@ -421,6 +424,120 @@ fn _t_callback_posts_the_response(): i64 {
     assert(_t_cb_len > 0, "the callback POSTed a NON-EMPTY body");
     assert_eq(_t_cb_len, str_len(rendered), "of exactly the rendered response's length");
     assert(_t_cb_url != 0, "to the callback URL");
+    assert_eq(_t_cb_post, 1, "as a POST, in the C string sandhi takes a method in");
+    return 0;
+}
+
+# One request read whole on `_t_wire_fd`'s listener, and answered.
+var _t_wire_fd = 0;
+var _t_wire_got = 0;
+var _t_wire_says = "200 OK";
+
+fn _t_wire_server(arg): i64 {
+    var at, cfd = sock_accept(_t_wire_fd);
+    if (is_err_result(at) == 1) { return 0; }
+    var buf = alloc(4096);
+    var n = 0;
+    while (n < 4096) {
+        var rt, more = sock_recv(cfd, buf + n, 4096 - n);
+        if (is_err_result(rt) == 1 || more <= 0) { break; }
+        n = n + more;
+        if (str_contains_cstr(str_new(buf, n), "\"t-wire\"}") == 1) { break; }
+    }
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "HTTP/1.1 ");
+    str_builder_add_cstr(sb, _t_wire_says);
+    str_builder_add_cstr(sb, "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    var answer = str_builder_build(sb);
+    sock_send_all(cfd, str_data(answer), str_len(answer));
+    sock_close(cfd);
+    atomic_store(&_t_wire_got, str_new(buf, n));
+    return 0;
+}
+
+# One callback by the thread a server starts, with the transport a server has, to a listener here that answers
+# `says`. What the listener was sent, or 0. The guard on a callback's address is asked at dispatch, before the
+# thread, so the thread's own work can be watched on the wire.
+fn _t_callback_on_the_wire(says): i64 {
+    var lt, lfd = tcp_socket();
+    sock_reuse(lfd);
+    var port = 0;
+    for (var p = 47951; p < 47961 && port == 0; p = p + 1) {
+        var bt, bv = sock_bind(lfd, INADDR_LOOPBACK(), p);
+        if (is_err_result(bt) == 0) { port = p; }
+    }
+    var st, sv = sock_listen(lfd, 4);
+    assert(port != 0 && is_err_result(st) == 0, "a listener for the callback");
+    if (port == 0) { return 0; }
+    _t_wire_fd = lfd;
+    _t_wire_got = 0;
+    _t_wire_says = says;
+    var th = thread_create(&_t_wire_server, 0);
+
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "http://127.0.0.1:");
+    str_builder_add_int(sb, port);
+    str_builder_add_cstr(sb, "/done");
+    var cb = alloc(AGN_CALLBACK_SIZE);
+    store64(cb + AGN_CB_URL, str_builder_build(sb));
+    store64(cb + AGN_CB_BODY, str_from("{\"task_id\":\"t-wire\"}"));
+    agnosai_serve_set_callback_transport(0);
+    _tl_start(SK_WARN);
+    _agnosai_serve_callback_thread(cb);
+    _tl_stop();
+    for (var w = 0; w < 5000 && atomic_load(&_t_wire_got) == 0; w = w + 1) { sleep_ms(1); }
+    var got = atomic_load(&_t_wire_got);
+    if (got != 0) { thread_join(th); }
+    sock_close(lfd);
+    return got;
+}
+
+fn _t_callback_arrives(): i64 {
+    var got = _t_callback_on_the_wire("200 OK");
+    assert(got != 0, "the callback reaches the address it was given");
+    if (got == 0) { return 0; }
+    assert_eq(str_starts_with(got, str_from("POST /done HTTP/1.1\r\n")), 1, "as a POST to its path");
+    assert_eq(str_contains_cstr(got, "Content-Type: application/json"), 1, "that says it is JSON");
+    assert_eq(str_contains_cstr(got, "\r\n\r\n{\"task_id\":\"t-wire\"}"), 1, "with the response for a body");
+    _tl_never("A2A callback failed", "and one that was taken is not logged as failed");
+
+    # One its receiver refuses is, by its status: nothing else says why a delegation's answer was not taken.
+    _t_callback_on_the_wire("401 Unauthorized");
+    _tl_saw("A2A callback failed status=401 url=http://127.0.0.1:", "a callback refused with a 401 is logged");
+    _t_callback_on_the_wire("302 Found");
+    _tl_saw("A2A callback failed status=302 url=http://127.0.0.1:", "and one sent nowhere by a redirect");
+    return 0;
+}
+
+# A transport that is out until it is told.
+var _t_cb_out = 0;
+var _t_cb_may_end = 0;
+
+fn _t_slow_callback(arena, method, url, headers, opts, timeout_ms, body, body_len): i64 {
+    atomic_store(&_t_cb_out, 1);
+    while (atomic_load(&_t_cb_may_end) == 0) { sleep_ms(1); }
+    return 0;
+}
+
+# **A stop waits for a callback as it does for a request (2.9.0).** Its delegation has been answered by then, so
+# nothing else would hold the process until the POST is out.
+fn _t_callback_is_in_flight(): i64 {
+    var rsp = agnosai_route_json(HTTP_OK, bayan_json_v_obj_new());
+    for (var w = 0; w < 5000 && agnosai_serve_inflight() != 0; w = w + 1) { sleep_ms(1); }
+    assert_eq(agnosai_serve_inflight(), 0, "nothing is in flight before it");
+    agnosai_serve_set_callback_transport(&_t_slow_callback);
+    var sent = agnosai_serve_dispatch_callback(_t_callback_body("https://example.com/cb"), rsp);
+    assert_eq(sent, 1, "a callback is sent");
+    assert_eq(agnosai_serve_inflight(), 1, "and counts from its dispatch, before its thread has run");
+    for (var x = 0; x < 30000 && atomic_load(&_t_cb_out) == 0; x = x + 1) { sleep_ms(1); }
+    assert_eq(agnosai_serve_inflight(), 1, "for as long as it is out");
+    atomic_store(&_t_cb_may_end, 1);
+    for (var y = 0; y < 30000 && agnosai_serve_inflight() != 0; y = y + 1) { sleep_ms(1); }
+    assert_eq(agnosai_serve_inflight(), 0, "and no longer");
+    var refused = agnosai_serve_dispatch_callback(_t_callback_body("http://127.0.0.1/cb"), rsp);
+    assert_eq(refused, 0, "one refused is not sent");
+    assert_eq(agnosai_serve_inflight(), 0, "nor counted");
+    agnosai_serve_set_callback_transport(0);
     return 0;
 }
 
@@ -2144,14 +2261,14 @@ fn _t_allocation_profile(): i64 {
     # A mutation found exactly that. Both strings pass 64 bytes once a
     # 36-character id is appended, which is where the builder starts growing.
     var mid = str_from("6ba7b810-9dad-11d1-80b4-00c04fd430c8");
-    _agnosai_route_approval_message_a(ar, 1, AGNOSAI_APPROVAL_APPROVED, mid);
-    _agnosai_route_approval_message_a(ar, 0, AGNOSAI_APPROVAL_REJECTED, mid);
+    _agnosai_route_approval_message_a(ar, 1, AGNOSAI_APPROVAL_APPROVED, 1, mid);
+    _agnosai_route_approval_message_a(ar, 0, AGNOSAI_APPROVAL_REJECTED, 1, mid);
     reset_via(ar);
     var bm = alloc_used();
     for (var mi = 0; mi < 32; mi = mi + 1) {
-        _agnosai_route_approval_message_a(ar, 1, AGNOSAI_APPROVAL_APPROVED, mid);
-        _agnosai_route_approval_message_a(ar, 1, AGNOSAI_APPROVAL_REJECTED, mid);
-        _agnosai_route_approval_message_a(ar, 0, AGNOSAI_APPROVAL_APPROVED, mid);
+        _agnosai_route_approval_message_a(ar, 1, AGNOSAI_APPROVAL_APPROVED, 1, mid);
+        _agnosai_route_approval_message_a(ar, 1, AGNOSAI_APPROVAL_REJECTED, 1, mid);
+        _agnosai_route_approval_message_a(ar, 0, AGNOSAI_APPROVAL_APPROVED, 1, mid);
         reset_via(ar);
     }
     assert((alloc_used() - bm) == 0,
@@ -2372,6 +2489,8 @@ fn main(): i64 {
     _t_callback_gate();
     _t_callback_dispatch_is_gated();
     _t_callback_posts_the_response();
+    _t_callback_arrives();
+    _t_callback_is_in_flight();
     _t_detached_threads_free_their_stacks();
     _t_rate_limit_off_by_default();
     _t_rate_limit_default_is_mounted();

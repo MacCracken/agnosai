@@ -7,6 +7,161 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.0] — 2026-12-24
+
+The gateway is hoosh 3.0.1 or newer, and agnosai reads what it says when something goes wrong
+([ADR 047](docs/adr/047-the-gateway-is-hoosh-3-and-says-what-went-wrong.md)). A task that has read text from outside is marked, and a
+reviewer can be asked before a tool changes something after that
+([ADR 048](docs/adr/048-ask-before-a-tool-changes-something-once-outside-text-was-read.md)). What agnosai makes for
+a while goes when it ends: a stream, a queued reply, an approval and an HTTP exchange each leave nothing behind.
+
+### Breaking
+
+- **A gateway older than hoosh 3.0.1 is not supported.** Upgrade hoosh first. What agnosai did for older ones is gone:
+  - `/v1/models` is no longer read when `/v1/models/catalog` is not there: a crew that names no model fails and says so;
+  - `agnosai_model_catalog_set_reread_ms` and `agnosai_model_catalog_owner` are gone. A list is read again when it is needed, and a
+    result's `provider` is the one hoosh names;
+  - hoosh 3.0 does not start on an address other machines can reach without a token, or `tokens = []` to say that it is open on purpose. Give
+    agnosai the same token in `HOOSH_TOKEN`.
+- **The text of a gateway's error has its code**: `hoosh returned HTTP 429 (rate_limit_exceeded, upstream, retry after 20 s): …`, where
+  it was `hoosh returned HTTP 429: …`. A consumer that compares the whole text must look for the status, or the code.
+- **An answer with no text, from a model that ran out of tokens or was stopped by a content filter, fails its task.** It completed with an
+  empty `output`. An empty answer a model meant to give still completes.
+- **An `approval_requested` event may be about calls and not about an answer.** It has `tool_calls` then, and is decided by its
+  `approval_id`, and so is its `approval_decided`: `rejected` there is a call that did not run, not a task that failed. Only with the new
+  option on.
+- **An id with `%2f`, `%2e` or `%5c` in it, in either case, is refused** by the mneme and delta tools (`src/tools/agnos.cyr`), as a plain `/`
+  or `..` is. Such an id went out as it was, and a service that decodes a path before it routes it served another one. One encoded dot is
+  enough: write `agnosai.cyr`, not `agnosai%2ecyr`.
+- **Outbound https is not held to 64 exchanges at once.** The cap was for sigil's 64 verify lanes, and sigil has none since 3.14.0
+  ([ADR 033's addendum](docs/adr/033-budgets-caps-and-crew-concurrency-are-enforced.md)). `src/tls_permit.cyr` is gone, with
+  `agnosai_tls_permit_take`, `_take_str` and `_give`, `agnosai_tls_permits_free`, `_taken` and `_went_without`, `AGNOSAI_TLS_MAX_IN_FLIGHT`
+  and `AGNOSAI_TLS_PERMIT_WAIT_MS`. A caller that wants a cap puts an `agnosai_semaphore` round its calls. ⚠ With a sigil older than 3.14.0
+  the 65th handshake at once fails as a bad certificate.
+- **The URL of a redirect lasts as long as the callback that is asked about it does**: `url_fp` of `agnosai_tool_gate_new`, and a `hop_fp`
+  given to `agnosai_guarded_fetch_hops`. It was on the heap that never frees, so a callback could keep the pointer. Kept now, it points at
+  memory used for something else: copy it with `str_clone`.
+- **The approval gate's log lines name `approval_id` where they named `task`** (`agnosai::orchestrator::approval`), with the new option off
+  too. For a task's answer its value is still the task's id. A log search or an alert that filters these lines on `task` finds nothing until
+  it is changed.
+- **`agnosai_approval_wait_for_decision` and `agnosai_approval_wait_until` free the channel they are given.** Wait on one once, and do not wait
+  on it again, close it or `chan_free` it afterwards: a caller that freed it itself must stop.
+- **`agnosai_chan_reopen` is gone.** A closed channel is freed, with cyrius's `chan_free`, and not opened again.
+
+### Added
+
+- **`HOOSH_TOKEN`**, the bearer token for a hoosh that asks for one (`src/main.cyr`). Never logged. White space around it goes, and one that
+  cannot be sent is an error at start-up (`agnosai_hoosh_token_from`).
+- **A tool says what it reads and changes** (`src/tools/native.cyr`): `agnosai_tool_with_outside_text(tool, 0)`, that nothing it returns was
+  written elsewhere, and `agnosai_tool_with_changes(tool, 0)`, that it only reads. One that says neither is taken to do both.
+  [The guide](docs/guides/adding-tools.md) says which to say when.
+- **A task that has read outside text is marked**, `metadata.outside_text`, and so is every task handed its answer, a crew it delegates to,
+  and all of them after a restart. A call that changes something after that is logged, and has `after_outside_text: true` in the task's record
+  and in the audit chain. A gate or a tool can ask: `agnosai_tool_call_outside_text`, `agnosai_tool_input_outside_text`. An author marks a
+  task whose own text holds a page with `agnosai_task_with_outside_text`.
+- **`AGNOSAI_ASK_AFTER_OUTSIDE_TEXT`**, off when unset, has a reviewer asked before such a call runs. Refused, unanswered for five minutes, or
+  with nobody to ask, the call does not run, the model is told why, and the task goes on. A crew that ended meanwhile starts nothing. A
+  library caller has `agnosai_orchestrator_with_outside_text_approval`.
+- **`POST /api/v1/approvals` takes an `approval_id`** in place of a `task_id`. Every approval event, the audit chain and a crew's snapshot name
+  it. For a task's answer it is the task's id, as before.
+- **A result says why its model stopped, and whether the answer was cached**: `metadata.finish_reason`, and `metadata.cache`, `"hit"` or
+  `"semantic"`.
+- **RS256 JWTs are verified against RSA keys of up to 8192 bits**, where 4096 were the most (`src/server/auth.cyr`). A key in a certificate is
+  still held to 4096, as sigil's certificate parser refuses a longer one: give such a key as a `PUBLIC KEY` PEM. A token costs one
+  verification, refused or not: 0.6 ms at 2048 bits, 2.2 at 4096, 5.0 at 6144 and 8.9 at 8192 on an idle core, and about twice that on a busy
+  machine. ⚠ With a key over 4096 bits lower `AGNOSAI_RATE_LIMIT`, behind a proxy that overwrites `X-Forwarded-For` ([ADR 021's
+  addendum](docs/adr/021-rate-limit-mounted-by-default.md)).
+- **A library caller can give back what it subscribed to or asked for**: `agnosai_pubsub_release`, `agnosai_relay_unsubscribe` and
+  `agnosai_inference_queue_release`. A channel never given back stays, as every one did. `agnosai_event_bus_subscribe_if` subscribes to a
+  crew only while the bus has it, and `agnosai_event_bus_unsubscribe` leaves one.
+- `agnosai_jwt_config_refusal` says why a JWT public key was refused, and `AGNOSAI_JWT_MAX_TOKEN` is the longest token that can be accepted.
+
+### Security
+
+- **A tool no longer gets the server's secrets.** A process or Python tool was started with the server's whole environment but for four
+  loader variables, so a script could print `AGNOSAI_AUTH_SECRET`, the server's bearer secret, and what a tool prints can reach a model.
+  `AGNOSAI_AUTH_SECRET`, `HOOSH_TOKEN` and `OTEL_EXPORTER_OTLP_HEADERS` are taken out now (`agnosai_sanitized_envp`). ⚠ Every other variable
+  still reaches a tool: start the server with no secret of another program's.
+- ⚠ **The server now POSTs to a delegation's `callback_url`**, which it never managed to do before. Its sender chooses the host, the port and
+  the path. An address in the server's own network is refused when it is written in the URL, and **not when a name resolves to it**. Turn
+  authentication on for `POST /api/v1/a2a/receive`, and limit what the server can reach outside agnosai ([the threat
+  model](docs/development/threat-model.md)).
+- **With JWTs, an `Authorization` header longer than any token that could be accepted is a 401 before it is read.** One as long as a request may
+  be, 10 MiB, was scanned and hashed first.
+
+### Changed
+
+- **A crew's log lines are written by bayan** (`src/crew_log.cyr`), byte for byte what they were, so a log of 2.8.7 replays. The log had a
+  writer of its own as bayan's was ten times slower; since bayan 1.11.2 it is the faster one. Where answers are code or markdown, each of the
+  log's arenas can keep more than it did, up to twice as much, and it grows with the crew: 0.5 MB more after 16 answers of 11 KB, 1 MB after
+  40. With nothing but prose it keeps no more. A line that cannot be written as JSON is an error.
+- **An arena pool hands out the arena it was given back last** (`src/arena_pool.cyr`), where it was the first. Calls made one after
+  another went round every arena and each grew to the largest: 40 answers of 2 MB, one at a time, kept 198 MB, and now 8.
+  `agnosai_arena_pool_fallbacks` counts the arenas made past the pool's slots, and not each time one of those was used again.
+- **What a refusal's code says decides whether hoosh is asked again**, and never the provider's words (`src/hoosh_error.cyr`,
+  `src/llm/retry.cyr`):
+  - a `408`, a `502` or a provider's `429` once, not three times: hoosh has asked its provider four times by then, so one task could make 16
+    calls and wait 20 s;
+  - hoosh's own `429`, a route's `rate_limit`, up to three times, as before;
+  - whatever has a `Retry-After`, seconds or a date, after that long, up to 30 s in all for one call, or not at all when that is longer or the
+    crew's deadline comes first. A cancel ends the wait;
+  - a used-up quota, a spent budget, a key the provider refuses, and an answer that did not come in time: never. The last was asked for up to
+    three times more, each a prompt paid for again.
+- **agnosai waits 660 s for the gateway, for the first byte as for the last**, from 300 and 600. hoosh sends nothing until it has the whole
+  answer, so 300 s without a byte ended calls it was still working on, and it is hoosh, whose own limit is 600, that should say a provider was
+  silent. As before, a crew's deadline is read between calls and does not cut one short.
+- **An answer may be 2 MiB.** 256 KiB held a model's thinking too, and 300,000 bytes of it was `hoosh transport error:
+  PROTOCOL`.
+- **An answer from hoosh's cache costs no money** against a crew's, a task's or a tenant's budget. Its first cost was charged each time. Its
+  tokens still count towards a budget of tokens.
+- **A model's thinking goes back to it with its tool calls**, which DeepSeek and others refuse a turn without. It counts towards the bytes a
+  task's transcript may hold.
+- **A tool loop's transcript can be set to 3 MiB**, from 400 KiB, and has no ceiling on its messages: hoosh 3.0.1 has none. The defaults are
+  what they were.
+- **On an OpenAI route, an agent of high complexity with tools now gets `gpt-6-astra`**, at $10/$50 per million tokens, as hoosh says it takes
+  tools since 2.14.1. `AGNOSAI_MODEL_PREMIUM` holds it to another.
+- **A guarded fetch, a load test and the AGNOS tools set one limit on an exchange**, its total, where they set the same one on each read and
+  write too. sandhi's total did not end a read already blocked until its 1.14.0. A caller of `agnosai_guarded_fetch_hops` that puts its own
+  read limit in `opts` keeps it.
+- **A JWT key that cannot be used is named with its reason at start-up**: `JWT public key refused — every JWT request will be rejected`, and
+  in `reason` what is wrong: no PEM that can be read, no RSA key that can be used, too narrow, or a certificate's fault. It said `failed to
+  decode` for all of them. Each request's `auth misconfigured` line has it too.
+
+### Fixed
+
+- **No A2A callback ever arrived.** The method was given to sandhi as a `Str` and not as a C string, so there was no `POST` in the request,
+  and all that was left of it was an `A2A callback failed` line. A delegation's response now reaches its `callback_url`
+  (`src/server/serve.cyr`), and a test reads it off the wire. A stop waits for one as it does for a request, and one its receiver does not
+  answer with a 2xx is logged with the status.
+- **Every request with a token left a copy of it on the heap that never frees**, and with JWTs the two parts of the token parsed as well
+  (`src/server/auth.cyr`). The check works in the request's arena now. A library caller has `agnosai_auth_check_a`.
+- **A stream, a queued reply, an approval and a relay's subscriber each left their channel for good**, and each streamed event its JSON. They
+  are freed as they end. An event of more than about 16 KB left up to four times its size as well, for each client that read it.
+- **A stream could lose its crew's last event**, when the crew ended between two looks at it, and a client that asked for a crew that had just
+  ended could be given a stream that nothing would close. A client that left just as its crew ended could crash the server, in a window of a
+  few instructions, found by reading.
+- **An approval that arrived as its time ran out was dropped**, after its reviewer had been told it was taken. It counts now. And a wait that was
+  cancelled could withdraw a newer question about the same task.
+- **A followed redirect left its URL on the heap that never frees**, and an exchange leaves nothing now (sandhi left up to 928 bytes before
+  1.14.0).
+- **A load test hid an answer that was cut short**: it asked again, and counted the second. It is an error now. A connection the target had
+  closed before it answered is still tried once more, by sandhi.
+- **`agnosai_with_retry` with a negative `max_retries` made no call and said that all went well.** It makes the one.
+- **A built-in tool called without an argument it needs says that it did nothing** (`effect: none`). It said that it might have run, so a
+  resumed crew asked a reviewer about a call that never left the process.
+- **A runner with no tool registry reads its cancel and its deadline between two attempts at an answer**, as one with a registry does.
+- **Five log messages were cut short by a letter or two**, a prompt injection's and a refused callback's among them.
+  `scripts/check-log-lengths.py` did not read the calls that go through a module's own helper, and now does.
+- **CI took a toolchain it could not download for one it had installed**, and every step after that failed for no reason it named
+  (`.github/workflows/ci.yml`, `release.yml`). The install step fails now.
+- **The threat model said tokens and cost were not limited.** They are since 2.4.1. It leaves out no path a Python tool may read now, and says
+  that a client which changes its `X-Forwarded-For` is never rate-limited.
+
+### Documentation
+
+- `docs/development/state.md` is one page. What it had gathered since 2.0 is in git, `git show 2.8.7:docs/development/state.md`, and the
+  traps that still catch are in [`traps.md`](docs/development/traps.md).
+
 ## [2.8.7] — 2026-12-20
 
 The output filter takes out the secret and leaves the text. thoth runs it over every file its model reads, and it took `task-list` for a

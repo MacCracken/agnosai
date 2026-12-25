@@ -1,7 +1,8 @@
 # Testing
 
 > How agnosai is tested, how to run it, and how to write a test that fails only for a bug. How many suites and
-> assertions there are, and what the last release's gate read, is in [`state.md`](../development/state.md).
+> assertions there are, and what the last release's gate read, is in [`state.md`](../development/state.md). What has cost
+> real hours is in [`traps.md`](../development/traps.md).
 
 ## Running the tests
 
@@ -60,8 +61,12 @@ is a floor, not proof.
   `src/` files under test, callees before callers.
 - **Assert the value you expect**: `assert_eq(got, want, "what it means")`, not that something is merely not 0.
 - **Name every public function your change adds** in a test that runs it.
-- Helpers are in `tests/*.cyr`: `test_helpers`, `test_log` (what was logged), `test_tmp` (temporary paths) and
-  `span_helpers`. Their names start with `_t`, as a test's own functions do, so they cannot replace one of `src/`'s.
+- **Count what is left when something ends.** After `fl_poison_enable()`, `fl_live_count()` is how many freelist blocks are live
+  and `fl_poison_violations()` how many were written to after their free, or freed twice. `alloc_used()` is the global heap,
+  which frees nothing. `tests/channel_ends.tcyr` uses all three, with threads on both sides of each thing that ends.
+- Helpers are in `tests/*.cyr`: `test_helpers`, `test_log` (what was logged), `test_tmp` (temporary paths),
+  `span_helpers` and `tls_vectors` (a certificate for `127.0.0.1` and the authority to trust for it). Their names start with
+  `_t`, as a test's own functions do, so they cannot replace one of `src/`'s.
 
 ## A test must not fail because the machine is busy
 
@@ -123,6 +128,20 @@ way, a copy that is borrowed instead, an allocation moved to the heap that is ne
 
 Lists are kept in `tests/mutants/` by topic. `old` has to be in its file exactly once, so a list whose code has moved on says
 so. Bring it up to date when you change that code, or delete what no longer applies.
+
+**A test that a path leaves nothing on the heap** compares `alloc_used()` before and after. Four things have made one look
+stronger than it was:
+
+- An empty fixture allocates next to nothing whether or not the code is right. Fill it.
+- A route's refusals allocate apart from its answers. Measure both.
+- A round number as the limit lets a small leak through. Measure what the path should cost in the same run, and compare with
+  that, or with 0.
+- A ratio says nothing once the smaller side is near 0.
+
+**A path behind a network, or behind a program that may not be installed, is reached through a stub**: a client's chat or
+transport is a function pointer (`agnosai_hoosh_client_with_chat`, `agnosai_agnos_client_new`), and `run_item_with` and
+`agnosai_wasm_tool_output_of` take what the network would have given. With only the failing path reachable, a mutant that lost
+the answer once passed every test.
 
 ## Benchmarks
 

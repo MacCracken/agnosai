@@ -136,18 +136,10 @@ fn _t_ok(gate, url): i64 {
 
 # ── what a real request leaves on the global heap ───────────────────────────
 #
-# Each bound is sandhi's own (roadmap: waiting on sandhi), exact and for this server's response, so that a copy of
-# ours shows above it: `str_cstr` per request or per hop is only the URL's length. Lower them when
-# sandhi moves.
-var _T_SANDHI_BYTES_PER_CHAIN = 928;
-# A request's own, and the redirect target's text, which `agnosai_fetch_resolve_location` builds on
-# the global heap. The guard's parse was 136 B more through 2.3.5.
-var _T_BYTES_PER_REFUSED_HOP = 464;
-# 128 B of it is the pool's route key: this server closes after every answer, so each request opens
-# a connection, and the load tester asks the pool first.
-var _T_SANDHI_BYTES_PER_REQUEST = 480;
+# Nothing, since sandhi 1.14.0. A copy of ours would show: `str_cstr` per request or per hop is only
+# the URL's length.
 
-# What one redirect chain leaves on the global heap, its arena warm.
+# What 20 redirect chains leave on the global heap, their arena warm.
 fn _t_chain_cost(target: Str, opts, arena): i64 {
     var headers = sandhi_headers_new();
     for (var w = 0; w < 4; w = w + 1) {
@@ -161,10 +153,10 @@ fn _t_chain_cost(target: Str, opts, arena): i64 {
         agnosai_guarded_fetch_hops(arena, "GET", target, headers, opts, 2000, 0, 0, 0, &_t_hop_check, 1);
         reset_via(arena);
     }
-    return (alloc_used() - before) / 20;
+    return alloc_used() - before;
 }
 
-# What one request of the real load-test executor leaves on the global heap. The worker runs twice
+# What 200 requests of the real load-test executor leave on the global heap. The worker runs twice
 # on the same arenas, the first run warming them: the pool would hand a new worker cold ones.
 fn _t_request_cost(target: Str): i64 {
     _T_SECOND = 0;
@@ -173,7 +165,7 @@ fn _t_request_cost(target: Str): i64 {
     store64(w + AGN_LT_MAX_REQUESTS, 220);
     var before = alloc_used();
     agnosai_lt_worker_run(w);
-    var cost = (alloc_used() - before) / 200;
+    var cost = alloc_used() - before;
     assert_eq(vec_len(agnosai_lt_worker_latencies(w)), 220, "the executor ran every request");
     assert_eq(load64(w + AGN_LT_ERRORS), 0, "against a real socket, and each one answered");
     agnosai_lt_worker_release(w);
@@ -183,11 +175,40 @@ fn _t_request_cost(target: Str): i64 {
 fn _t_socket_cost_suite(target: Str, opts, arena): i64 {
     _T_RESPONSE = _t_redirect(str_from("/next"));
     _T_SECOND = _t_ok_response();
-    assert(_t_chain_cost(target, opts, arena) <= _T_SANDHI_BYTES_PER_CHAIN,
-      "a redirect chain leaves only sandhi's own: nothing of ours, per hop");
+    assert_eq(_t_chain_cost(target, opts, arena), 0, "a redirect chain leaves nothing on the global heap");
     _T_RESPONSE = _t_ok_response();
-    assert(_t_request_cost(target) <= _T_SANDHI_BYTES_PER_REQUEST,
-      "a real load-test request leaves only sandhi's own: nothing of ours, per request");
+    assert_eq(_t_request_cost(target), 0, "nor does a real load-test request");
+    return 0;
+}
+
+# A target that sends every request on, by a path alone: each hop is resolved against the URL of the last,
+# whose arena is another request's by then, and whose text is the fetch's to give back. The second answer
+# is longer than the first, so what the first left in the arena does not outlast it by luck.
+fn _t_loop_suite(target: Str, opts, arena): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/next\r\nX-Pad: ");
+    for (var i = 0; i < 3000; i = i + 1) { str_builder_add_byte(sb, 120); }
+    _T_RESPONSE = _t_redirect(str_from("/first"));
+    _T_SECOND = _t_redirect(str_builder_build(sb));
+    _T_HITS = 0;
+    _T_KEEP = 1;
+    _t_hops_asked = 0;
+    fl_poison_enable();
+    var blocks = fl_live_count();
+    var r = agnosai_guarded_fetch_hops(arena, "GET", target, sandhi_headers_new(), opts, 20000, 0, 0, 0,
+      &_t_hop_check, 1);
+    var left = fl_live_count() - blocks;
+    fl_poison_disable();
+    _T_KEEP = 0;
+    assert_eq(r, 0, "a target that redirects for ever is given up on");
+    assert_eq(_T_HITS, AGNOSAI_FETCH_MAX_HOPS + 1, "after the first request and ten redirects");
+    assert_eq(_t_hops_asked, AGNOSAI_FETCH_MAX_HOPS + 1, "each asked about");
+    assert_eq(str_starts_with(_T_REQUEST, str_from("GET /next HTTP/1.1\r\nHost: 127.0.0.1:")), 1,
+      "and each sent to the path it was given, on the host it came from");
+    assert_eq(left, 0, "and no URL is kept once the fetch is over");
+    assert_eq(fl_poison_violations(), 0, "or written past its end");
+    reset_via(arena);
+    _T_SECOND = 0;
     return 0;
 }
 
@@ -614,8 +635,7 @@ fn _t_tools_end_to_end(): i64 {
     _T_SECOND = held_second;
     reset_via(arena);
 
-    # A target that accepts and never answers is a timeout. sandhi checks a total deadline between
-    # reads, so without a read limit this fetch, and every tool on it, never came back.
+    # A target that accepts and never answers is a timeout.
     _T_SILENT = 1;
     var kind_cell = 0;
     var t_silent = clock_now_ms();
@@ -627,8 +647,8 @@ fn _t_tools_end_to_end(): i64 {
     assert(waited < 60000, "inside its limit");
     reset_via(arena);
 
-    # The guard runs in the fetch's arena: a hop it refuses leaves one request of sandhi's, and
-    # nothing of its own. The server's replies are counted too, as they are in the other bounds.
+    # The guard runs in the fetch's arena, so a hop it refuses leaves nothing either. The server's
+    # replies are counted too, as they are in the others.
     reset_via(arena);
     var hop_headers = sandhi_headers_new();
     agnosai_guarded_fetch(arena, "GET", target, hop_headers, opts, 2000);
@@ -639,8 +659,7 @@ fn _t_tools_end_to_end(): i64 {
         agnosai_guarded_fetch(arena, "GET", target, hop_headers, opts, 2000);
         reset_via(arena);
     }
-    assert((alloc_used() - hop_before) / 20 <= _T_BYTES_PER_REFUSED_HOP,
-      "a refused hop leaves only sandhi's own: the guard's parse is in the arena");
+    assert_eq(alloc_used() - hop_before, 0, "nor does a refused hop: the guard's parse is in the arena");
     assert_eq(_T_HITS, 1, "and went no further");
 
     # A hop check of the caller's own takes that guard's place, and hears each hop.
@@ -682,6 +701,7 @@ fn _t_tools_end_to_end(): i64 {
     assert_eq(str_eq(agnosai_audit_target_url(kept), target), 1, "which reads back whole");
 
     _t_socket_cost_suite(target, opts, arena);
+    _t_loop_suite(target, opts, arena);
 
     store64(&_T_STOP, 1);
     var wt, wfd = tcp_socket();

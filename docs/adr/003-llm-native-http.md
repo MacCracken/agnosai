@@ -120,3 +120,8 @@ mislead:
   The original consequences said the opposite for both.
 - Base URL and API key are constructor arguments, so any OpenAI-compatible
   gateway can stand in for hoosh.
+
+## Addendum, 2.9.0
+
+hoosh has published a client bundle since 2.13.2, so *no `dist/` module* above is history. The seam stays agnosai's own:
+[ADR 047](047-the-gateway-is-hoosh-3-and-says-what-went-wrong.md) says why.

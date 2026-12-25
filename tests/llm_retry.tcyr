@@ -51,6 +51,221 @@ fn _t_ms_ns(n): i64 {
     return n * AGNOSAI_NS_PER_MS;
 }
 
+# What the next refusal says, and the clock at each attempt.
+var _t_says = 0;
+var _t_at: i64[8];
+
+fn _t_cb_says(ctx, out_value): i64 {
+    if (_t_calls < 8) { store64(&_t_at + _t_calls * 8, clock_now_ns()); }
+    _t_calls = _t_calls + 1;
+    return _t_says;
+}
+
+# Raise the flag at `flag` once the first attempt has been made.
+fn _t_raises(flag): i64 {
+    var waited = 0;
+    while (atomic_load(&_t_calls) == 0 && waited < 60000) {
+        sleep_ms(1);
+        waited = waited + 1;
+    }
+    atomic_store(flag, 1);
+    return 0;
+}
+
+# ADR 047: an answer of hoosh's is judged by its status and its code, and by nothing after them.
+fn test_hoosh_says(): i64 {
+    test_group("what hoosh says of a failure");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 429 (rate_limit_exceeded): slow down")), 1,
+      "a rate passes");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 502 (upstream_error): x")), 1,
+      "a provider that is unwell");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 503 (unavailable): x")), 1, "a gateway that is");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 504 (upstream_timeout): x")), 0,
+      "not a provider that was silent for five minutes: the prompt would be paid for again");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 408 (upstream_timeout): x")), 1,
+      "one that says itself it was out of time");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 500 (internal_error): x")), 1,
+      "and hoosh's own fault");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 502: bad gateway")), 1, "with no code, the status");
+
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 429 (insufficient_quota): 429, rate limit")), 0,
+      "money that is used up is not a rate");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 429 (budget_exceeded): token budget exceeded")), 0,
+      "nor is a token pool");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 502 (upstream_auth_failed): server error")), 0,
+      "and a key hoosh's operator must mend is no blip");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 502 (insufficient_quota): 500")), 0,
+      "nor is their credit");
+    assert_eq(agnosai_is_retryable(str_from(
+          "hoosh returned HTTP 400 (invalid_request): upstream provider returned HTTP 400: gpt-500 has no capacity for 4290 tokens")), 0, #skip-lint
+      "a refused request is not sent again for a number or a word in what its provider wrote");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 400 (context_length_exceeded): 503")), 0,
+      "nor one too long");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 404 (model_not_found): timeout-1")), 0,
+      "nor a wrong model");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 413 (request_too_large): 502")), 0,
+      "nor one too large");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 422 (invalid_request): 502")), 0,
+      "nor one not understood");
+    assert_eq(agnosai_is_retryable(str_from("hoosh returned HTTP 401 (invalid_token): 503")), 0,
+      "nor the wrong token");
+
+    assert_eq(agnosai_is_retryable(str_from("hoosh transport error: TIMEOUT")), 0,
+      "a gateway that did not answer in time has the prompt, and its provider may be answering it yet");
+    assert_eq(agnosai_is_retryable(str_from("a timeout")), 1, "any other text that says so still is");
+    assert_eq(agnosai_is_retryable(str_from("hoosh transport error: CONNECT")), 0,
+      "and nothing listening still is not");
+    return 0;
+}
+
+# How often a call that keeps failing with `says` is made, with `retries` of the config's.
+fn _t_asked(says, retries): i64 {
+    var out: i64[1];
+    _t_calls = 0;
+    _t_says = str_from(says);
+    var err = agnosai_with_retry(agnosai_retry_config_new(retries, _t_ms_ns(1), _t_ms_ns(2000), 0), str_from("n"),
+      &_t_cb_says, 0, &out);
+    assert(err == _t_says, "the last refusal is the answer");
+    return _t_calls;
+}
+
+# hoosh makes four attempts of its own. Through 2.8.7 agnosai made four of each: sixteen of a provider that is down.
+fn test_hoosh_asked(): i64 {
+    test_group("what hoosh has asked again itself");
+    assert_eq(_t_asked("hoosh returned HTTP 502 (upstream_error): x", 3), 2, "a provider that is unwell: once more");
+    assert_eq(_t_asked("hoosh returned HTTP 502 (upstream_unreachable): x", 3), 2, "one that is not there");
+    assert_eq(_t_asked("hoosh returned HTTP 408 (upstream_timeout): x", 3), 2, "one that ran out of time");
+    assert_eq(_t_asked("hoosh returned HTTP 429 (rate_limit_exceeded): x", 3), 2, "and one with no word of when");
+    assert_eq(_t_asked("hoosh returned HTTP 429 (rate_limit_exceeded, upstream, retry after 0 s): x", 3), 2,
+      "one that says when is asked then, and once too: hoosh had waited for it itself");
+    assert_eq(_t_asked("hoosh returned HTTP 429 (rate_limit_exceeded, retry after 0 s): x", 3), 4,
+      "hoosh's own limit is asked as often as the config says, as it lets one call by at a time");
+    assert_eq(_t_asked("hoosh returned HTTP 502 (upstream_error, retry after 0 s): x", 3), 2,
+      "so is a provider's 503 that says when, which is a 502 from hoosh");
+    assert_eq(_t_asked("hoosh returned HTTP 503 (unavailable): x", 3), 4, "and so is hoosh for itself");
+    assert_eq(_t_asked("hoosh returned HTTP 500 (internal_error): x", 3), 4, "whatever its trouble");
+    assert_eq(_t_asked("connection reset", 3), 4, "and what never reached it");
+    assert_eq(_t_asked("hoosh returned HTTP 502 (upstream_error): x", 0), 1, "a config of none is still none");
+    assert_eq(_t_asked("hoosh returned HTTP 504 (upstream_timeout): x", 3), 1, "a silent provider is asked once");
+    return 0;
+}
+
+# The Retry-After a refusal carries is waited out, when it fits.
+fn test_waits(): i64 {
+    test_group("the wait a provider asks for");
+    var waited: i64[1];
+    store64(&waited, 0);
+    var c = agnosai_retry_config_new(3, _t_ms_ns(100), 30 * AGNOSAI_NS_PER_SEC, 0);
+    var plain = str_from("hoosh returned HTTP 429 (rate_limit_exceeded): x");
+    assert_eq(agnosai_retry_wait_ns(c, 0, plain, &waited), _t_ms_ns(100), "none asked for: the backoff");
+    assert_eq(agnosai_retry_wait_ns(c, 2, plain, &waited), _t_ms_ns(400), "which grows");
+    assert_eq(load64(&waited), 0, "and is not counted");
+    var soon = str_from("hoosh returned HTTP 429 (rate_limit_exceeded, retry after 0 s): x");
+    assert_eq(agnosai_retry_wait_ns(c, 1, soon, &waited), _t_ms_ns(200),
+      "one shorter than the backoff changes nothing");
+    var twelve = str_from("hoosh returned HTTP 429 (rate_limit_exceeded, retry after 12 s): x");
+    assert_eq(agnosai_retry_wait_ns(c, 0, twelve, &waited), 12 * AGNOSAI_NS_PER_SEC, "a longer one is what is waited");
+    assert_eq(agnosai_retry_wait_ns(c, 1, twelve, &waited), 12 * AGNOSAI_NS_PER_SEC, "each time");
+    assert_eq(load64(&waited), 24 * AGNOSAI_NS_PER_SEC, "and counted");
+    assert_eq(agnosai_retry_wait_ns(c, 2, twelve, &waited), 0 - 1,
+      "until they would pass the longest delay between them");
+    assert_eq(load64(&waited), 24 * AGNOSAI_NS_PER_SEC, "and one that is not made is not counted");
+    store64(&waited, 0);
+    var over = str_from("hoosh returned HTTP 429 (rate_limit_exceeded, retry after 31 s): x");
+    assert_eq(agnosai_retry_wait_ns(c, 0, over, &waited), 0 - 1, "one that never fits is never begun");
+    var fits = str_from("hoosh returned HTTP 429 (rate_limit_exceeded, retry after 30 s): x");
+    assert_eq(agnosai_retry_wait_ns(c, 0, fits, &waited), 30 * AGNOSAI_NS_PER_SEC, "one that just fits is");
+
+    var jit = agnosai_retry_config_new(3, _t_ms_ns(100), 30 * AGNOSAI_NS_PER_SEC, 1);
+    var in_range = 1;
+    var varied = 0;
+    for (var i = 0; i < 100; i = i + 1) {
+        store64(&waited, 0);
+        var w = agnosai_retry_wait_ns(jit, 0, twelve, &waited) - 12 * AGNOSAI_NS_PER_SEC;
+        if (w < 0 || w > _t_ms_ns(25)) { in_range = 0; }
+        if (w > 0) { varied = 1; }
+    }
+    assert(in_range == 1 && varied == 1, "with jitter it is no shorter, and a little longer");
+
+    # --- in the loop ---
+    var out: i64[1];
+    var quick = agnosai_retry_config_new(1, _t_ms_ns(1), 2 * AGNOSAI_NS_PER_SEC, 0);
+    _t_calls = 0;
+    _t_says = str_from("hoosh returned HTTP 429 (rate_limit_exceeded, retry after 1 s): x");
+    assert(agnosai_with_retry(quick, str_from("w1"), &_t_cb_says, 0, &out) == _t_says, "refused twice");
+    assert_eq(_t_calls, 2, "it was asked again");
+    assert(load64(&_t_at + 8) - load64(&_t_at) >= _t_ms_ns(950),
+      "after the second it asked for, and not its backoff of 1 ms");
+
+    _t_calls = 0;
+    _t_says = str_from("hoosh returned HTTP 429 (rate_limit_exceeded, retry after 3600 s): x");
+    assert(agnosai_with_retry(agnosai_retry_config_default(), str_from("w2"), &_t_cb_says, 0, &out) == _t_says,
+      "an hour's wait is the answer");
+    assert_eq(_t_calls, 1, "and nothing is asked before it is over");
+    return 0;
+}
+
+# A wait ends when its crew does.
+fn test_until(): i64 {
+    test_group("a wait and its crew");
+    var out: i64[1];
+    var a = default_alloc();
+    var flag: i64[1];
+    var c = agnosai_retry_config_new(1, _t_ms_ns(1), 60 * AGNOSAI_NS_PER_SEC, 0);
+    _t_says = str_from("hoosh returned HTTP 429 (rate_limit_exceeded, retry after 45 s): x");
+
+    store64(&flag, 0);
+    atomic_store(&_t_calls, 0);
+    var began = clock_now_ns();
+    var t = thread_create(&_t_raises, &flag);
+    var err = agnosai_with_retry_until_a(a, c, str_from("u1"), &_t_cb_says, 0, &out, 0, &flag, 0);
+    var took = (clock_now_ns() - began) / AGNOSAI_NS_PER_MS;
+    thread_join(t);
+    assert(err == _t_says, "a cancelled crew's call ends with the refusal it was waiting on");
+    assert_eq(_t_calls, 1, "and asks no more");
+    assert(took < 10000, "without waiting the 45 s out");
+
+    # Cancelled before the wait: not a millisecond of it, however short.
+    _t_calls = 0;
+    _t_says = str_from("hoosh returned HTTP 503 (unavailable): x");
+    agnosai_with_retry_until_a(a, c, str_from("u2"), &_t_cb_says, 0, &out, 0, &flag, 0);
+    assert_eq(_t_calls, 1, "one cancelled already makes no second attempt after a short backoff either");
+    _t_calls = 0;
+    var at_once = agnosai_retry_config_new(3, 0, 0, 0);
+    agnosai_with_retry_until_a(a, at_once, str_from("u5"), &_t_cb_says, 0, &out, 0, &flag, 0);
+    assert_eq(_t_calls, 1, "nor with no backoff at all");
+
+    _t_calls = 0;
+    _t_says = str_from("hoosh returned HTTP 429 (rate_limit_exceeded, retry after 45 s): x");
+    began = clock_now_ns();
+    err = agnosai_with_retry_until_a(a, c, str_from("u3"), &_t_cb_says, 0, &out, 0, 0,
+      clock_now_ns() + 20 * AGNOSAI_NS_PER_SEC);
+    took = (clock_now_ns() - began) / AGNOSAI_NS_PER_MS;
+    assert(err == _t_says, "a wait that would outlast the crew's time is the refusal too");
+    assert_eq(_t_calls, 1, "with no attempt after it");
+    assert(took < 15000, "and is not begun");
+
+    _t_calls = 0;
+    _t_says = str_from("hoosh returned HTTP 503 (unavailable): x");
+    agnosai_with_retry_until_a(a, c, str_from("u4"), &_t_cb_says, 0, &out, 0, 0,
+      clock_now_ns() + 60 * AGNOSAI_NS_PER_SEC);
+    assert_eq(_t_calls, 2, "one that fits in it is made");
+
+    # Fewer than no retries is none, and the call is made.
+    _t_calls = 0;
+    err = agnosai_with_retry(agnosai_retry_config_new(0 - 1, 0, 0, 0), str_from("u7"), &_t_cb_says, 0, &out);
+    assert(err == _t_says, "a refusal is the answer with a negative count of retries too");
+    assert_eq(_t_calls, 1, "after one attempt");
+
+    # A backoff under a second is held against it as a long wait is.
+    _t_calls = 0;
+    var short = agnosai_retry_config_new(3, _t_ms_ns(800), 30 * AGNOSAI_NS_PER_SEC, 0);
+    agnosai_with_retry_until_a(a, short, str_from("u6"), &_t_cb_says, 0, &out, 0, 0,
+      clock_now_ns() + _t_ms_ns(300));
+    assert_eq(_t_calls, 1, "one of 800 ms is not begun with 300 left");
+    return 0;
+}
+
 fn _t_v237_form(): i64 {
     test_group("the JSON form");
     var ar = arena_allocator_growable(4096);
@@ -184,6 +399,10 @@ fn main() {
     assert_eq(_t_calls, 1, "none config attempts exactly once");
 
     _t_v237_form();
+    test_hoosh_says();
+    test_hoosh_asked();
+    test_waits();
+    test_until();
     return assert_summary();
 }
 

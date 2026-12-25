@@ -6,7 +6,9 @@
 # keeps nothing (what the log costs the crew: every event built, numbered and rendered), and with a
 # log on the file store in `$TMPDIR` (that, and the writes and fsyncs, which are the disk's: on a
 # tmpfs they are nearly nothing, on ext4 they are most of the row). Then a snapshot, and reading a
-# four-task log back into a replay.
+# four-task log back into a replay. Last, one line rendered by the log's writer and by bayan's, turn
+# about, and what the arena it is rendered in keeps after each: which of the two the log should use is
+# this file's to say (`src/crew_log.cyr`, *rendering a line*).
 #
 # Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
 # =========================================================================
@@ -228,6 +230,46 @@ fn _b_read(store): i64 {
     return 0;
 }
 
+# A `task_completed` line whose answer is `n` bytes of `piece` over and over.
+fn _b_line_value(piece, n): i64 {
+    var sb = str_builder_new();
+    for (var i = 0; i < n / strlen(piece) + 1; i = i + 1) { str_builder_add_cstr(sb, piece); }
+    var id = str_from("8b0f7a52-6f0e-4a52-9a7e-2f6b8f1f5a11");
+    var data = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(data, str_from("task_id"), bayan_json_v_str_new(id));
+    bayan_json_v_obj_set(data, str_from("status"), bayan_json_v_str_new(str_from("completed")));
+    var md = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(md, str_from("model"), bayan_json_v_str_new(str_from("gpt-4o-mini")));
+    bayan_json_v_obj_set(md, str_from("cost_micro_usd"), bayan_json_v_int_new(450));
+    var result = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(result, str_from("task_id"), bayan_json_v_str_new(id));
+    bayan_json_v_obj_set(result, str_from("output"), bayan_json_v_str_new(str_new(str_data(str_builder_build(sb)), n)));
+    bayan_json_v_obj_set(result, str_from("status"), bayan_json_v_str_new(str_from("completed")));
+    bayan_json_v_obj_set(result, str_from("metadata"), md);
+    var line = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(line, str_from("seq"), bayan_json_v_int_new(6));
+    bayan_json_v_obj_set(line, str_from("event"), bayan_json_v_str_new(str_from("task_completed")));
+    bayan_json_v_obj_set(line, str_from("data"), data);
+    bayan_json_v_obj_set(line, str_from("result"), result);
+    return line;
+}
+
+# One line with a 4 KiB answer of `piece`, rendered and handed to a store that keeps nothing.
+fn _b_line(name, piece): i64 {
+    var n = 20000;
+    var v = _b_line_value(piece, 4096);
+    var ra = arena_allocator_growable(8192);
+    var log = agnosai_crew_log_reopen_a(default_alloc(), _b_null_store(), str_from("line"), 1);
+    var b = bench_new(name);
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) { _agnosai_crew_log_put_a(ra, log, v, 0); reset_via(ra); }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     sakshi_set_level(SK_FATAL);
@@ -245,6 +287,10 @@ fn main(): i64 {
     _b_run("crew_log_run_4_task_file_store", file, 200, 1);
     _b_snapshot();
     _b_read(file);
+    _b_line("crew_log_line_4k_prose",
+      "The service can run while it is moved, as every reader takes the old column until the last row is done. ");
+    _b_line("crew_log_line_4k_code",
+      "\tif err := db.Exec(\"UPDATE t SET a = 1 WHERE id = ?\", id); err != nil {\n\t\treturn err\n\t}\n");
     sys_rmdir(str_data(dir));
     return 0;
 }

@@ -304,54 +304,23 @@ fn test_named(): i64 {
     return 0;
 }
 
+# The provider is hoosh's word, `usage.provider`, or nobody's (ADR 030, ADR 047).
 fn test_attribution(): i64 {
-    # --- the families the prefix needles billed to Ollama ---
-    var g = _t_gw(200, _t_lineup());
-    _t_body = _t_answer_for(str_from("o4-mini"), 0, "done");
-    _t_meta_is(agnosai_execute_task(_t_task(), _t_named("o4-mini"), g, 0), "provider", "openai",
-      "o4-mini is OpenAI's by its entry, where no prefix matched it and it billed to Ollama");
-    _t_body = _t_answer_for(str_from("openai/gpt-oss-120b"), 0, "done");
-    _t_meta_is(agnosai_execute_task(_t_task(), _t_named("openai/gpt-oss-120b"), g, 0), "provider",
-      "groq", "a gpt-oss id is Groq's, whatever its name starts with");
-    _t_body = _t_answer_for(str_from("qwen/qwen3.8-27b"), 0, "done");
-    _t_meta_is(agnosai_execute_task(_t_task(), _t_named("qwen/qwen3.8-27b"), g, 0), "provider",
-      "groq", "and qwen/ too");
-
-    # --- a provider answers with the dated form of an alias ---
-    _t_body = _t_answer_for(str_from("o4-mini-20260101"), 0, "done");
-    _t_meta_is(agnosai_execute_task(_t_task(), _t_named("o4-mini"), g, 0), "provider", "openai",
-      "an answer the catalog does not list falls back to the id asked for");
-
-    # --- the gateway's word beats the catalog's ---
     var said = _t_gw(200, _t_lineup());
     _t_body = _t_answer_for(str_from("o4-mini"), "ollama", "done");
     _t_meta_is(agnosai_execute_task(_t_task(), _t_named("o4-mini"), said, 0), "provider", "ollama",
       "usage.provider is the serving route, which a DLP re-route makes differ from owned_by");
-    assert_eq(_t_gets, 0, "and with it the catalog is not read at all");
+    assert_eq(_t_gets, 0, "and the catalog is not read for it");
 
-    # --- nobody knows: the key is omitted, not guessed ---
-    var unknown = _t_gw(200, _t_lineup());
-    _t_body = _t_answer_for(str_from("not-listed"), 0, "done");
-    var r = agnosai_execute_task(_t_task(), _t_named("not-listed"), unknown, 0);
-    assert_eq(agnosai_task_result_status(r), AGNOSAI_STATUS_COMPLETED, "an id nobody lists still runs");
-    assert_eq(_t_meta(r, "provider"), 0,
-      "and names no provider, rather than the Ollama it used to fall through to");
-    assert(_t_meta(r, "model") != 0, "with the rest of its metadata");
-
-    var nocat = _t_gw(503, 0);
-    _t_body = _t_answer_for(str_from("gpt-4o"), 0, "done");
-    assert_eq(_t_meta(agnosai_execute_task(_t_task(), _t_named("gpt-4o"), nocat, 0), "provider"), 0,
-      "as with no catalog at all");
-    agnosai_execute_task(_t_task(), _t_named("gpt-4o"), nocat, 0);
-    assert_eq(_t_gets, 1, "which a second answer does not read for again");
-
-    # --- a result in an arena is attributed like any other ---
-    var ar = arena_allocator_growable(65536);
-    var ag = _t_gw(200, _t_lineup());
+    # --- a gateway that does not say: the key is omitted, not guessed ---
+    var unsaid = _t_gw(200, _t_lineup());
     _t_body = _t_answer_for(str_from("o4-mini"), 0, "done");
-    var ar_r = agnosai_execute_task_in_crew_a(ar, agnosai_task_new_a(ar, str_from_a(ar, "go")),
-      _t_named("o4-mini"), ag, 0, 0, 0);
-    _t_meta_is(ar_r, "provider", "openai", "attributed in an arena");
+    var r = agnosai_execute_task(_t_task(), _t_named("o4-mini"), unsaid, 0);
+    assert_eq(agnosai_task_result_status(r), AGNOSAI_STATUS_COMPLETED, "it still runs");
+    assert_eq(_t_meta(r, "provider"), 0, "and names no provider, not the one the catalog lists the id under");
+    assert(_t_meta(r, "model") != 0, "with the rest of its metadata");
+    assert_eq(_t_gets, 0, "with no read of the catalog, which hoosh 3.0 makes needless");
+    _t_body = 0;
     return 0;
 }
 
@@ -435,17 +404,15 @@ fn test_reselect(): i64 {
     _t_selects(g, 0, "current", "and the next task starts from there");
     assert_eq(_t_gets, 2, "with no more reads");
 
-    # --- a provider's 404, which reaches us as a 502 ---
+    # --- a provider's 404, which is the client's since hoosh 3.0 ---
     var up = _t_gw(200, _t_only("retired"));
     _t_selects(up, 0, "retired", "the catalog again");
-    for (var i = 0; i < 4; i = i + 1) {
-        _t_then("hoosh returned HTTP 502: upstream provider returned HTTP 404: model: retired");
-    }
+    _t_then("hoosh returned HTTP 404 (model_not_found): upstream provider returned HTTP 404: model: retired");
     _t_list = _t_only("current");
     var ur = agnosai_execute_task(_t_task(), 0, up, 0);
     assert_eq(agnosai_task_result_status(ur), AGNOSAI_STATUS_COMPLETED,
       "the case a stale catalog actually hits: the id routes, and the provider refuses it");
-    _t_sent(4, "current", "after the retries a 502 gets");
+    _t_sent(1, "current", "at once, as asking for the same id again could not work");
 
     # --- anything else is not about the id ---
     var other = _t_gw(200, _t_only("fine"));
@@ -491,9 +458,7 @@ fn test_reselect(): i64 {
     var ow = agnosai_execute_task(_t_task(), _t_named("typo"), own, 0);
     assert_eq(agnosai_task_result_status(ow), AGNOSAI_STATUS_FAILED, "an agent's own id fails");
     assert_eq(vec_len(_t_models), 1, "and is not swapped for a tier it did not ask for");
-    assert_eq(_t_gets, 0,
-      "and asks the gateway nothing: a read cannot change it, and hoosh never frees what one costs, \
-    so a crew of typos would grow the gateway");
+    assert_eq(_t_gets, 0, "and asks the gateway nothing: a read cannot change what is sent");
 
     var op = _t_gw(200, _t_lineup());
     agnosai_model_set_tier_override(AGNOSAI_TIER_CAPABLE, str_from("operators-typo"));
@@ -503,17 +468,6 @@ fn test_reselect(): i64 {
     assert_eq(agnosai_task_result_status(opr), AGNOSAI_STATUS_FAILED, "as does the operator's");
     assert_eq(vec_len(_t_models), 1, "just as plainly");
     assert_eq(_t_gets, 0, "and with as little asked");
-
-    # --- inside the interval a refusal costs the gateway nothing, and the list still counts ---
-    agnosai_model_catalog_set_reread_ms(60000);
-    var paced = _t_gw(200, _t_only("retired"));
-    _t_selects(paced, 0, "retired", "held");
-    _t_then("hoosh returned HTTP 404: no provider for model");
-    _t_list = _t_only("current");
-    var pr = agnosai_execute_task(_t_task(), 0, paced, 0);
-    agnosai_model_catalog_set_reread_ms(0);
-    assert_eq(agnosai_task_result_status(pr), AGNOSAI_STATUS_FAILED, "a refusal just after a read");
-    assert_eq(_t_gets, 1, "does not read again");
 
     # --- an id the held catalog is too old to know ---
     var young = _t_gw(200, _t_only("something-else"));
@@ -701,7 +655,6 @@ fn test_tool_selection(): i64 {
     _t_sent(0, "gpt-6-astra", "and the same agent with no loop sends no tools, so astra will do");
 
     # --- nothing takes tools: no request, and the reason ---
-    agnosai_model_catalog_set_reread_ms(60000);
     var none = _t_gw(200, _t_no_tools());
     var nr = agnosai_execute_task_with_tools_a(default_alloc(), _t_task(), _t_tool_agent(), none, 0,
       0, 0, _t_tool_loop());
@@ -714,15 +667,11 @@ fn test_tool_selection(): i64 {
         agnosai_execute_task_with_tools_a(default_alloc(), _t_task(), _t_tool_agent(), none, 0, 0, 0,
           _t_tool_loop());
     }
-    assert_eq(_t_gets, 1,
-      "⚠ and ten such tasks read once: the list has chat models, so only hoosh changing it helps, and \
-    an unrationed read per task is what the ration exists to stop");
-    agnosai_model_catalog_set_reread_ms(0);
+    assert_eq(_t_gets, 10, "and each such task asks, as hoosh may have a model for it by now");
     var nt = agnosai_execute_task(_t_task(), _t_agent(0), none, 0);
     assert_eq(agnosai_task_result_status(nt), AGNOSAI_STATUS_COMPLETED, "a task with no tools runs there");
 
     # --- a gateway coming back is asked at once, tools or not ---
-    agnosai_model_catalog_set_reread_ms(60000);
     var down = _t_gw(503, _t_openai());
     var out: i64[1];
     store64(&out, 0);
@@ -730,8 +679,7 @@ fn test_tool_selection(): i64 {
       "a gateway that is down has no model for a task with tools");
     _t_status = 200;
     _t_selects_tools(down, 0, "gpt-6-sol", "and the next one reads it as soon as it is back");
-    assert_eq(_t_gets, 2, "inside the interval: a slot with nothing in it is not rationed");
-    agnosai_model_catalog_set_reread_ms(0);
+    assert_eq(_t_gets, 2, "with one read for each");
 
     # --- the agent's word and the operator's are not checked for tools ---
     var own = _t_gw(200, _t_openai());
@@ -761,8 +709,6 @@ fn test_tool_selection(): i64 {
 
 fn main(): i64 {
     alloc_init();
-    # A suite re-reads at once to see what a re-read does. The interval has a test of its own.
-    agnosai_model_catalog_set_reread_ms(0);
     test_tiers();
     test_named();
     test_attribution();

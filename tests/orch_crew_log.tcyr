@@ -7,6 +7,9 @@
 # disk that refuses does: a spec that will not go down leaves no log, an intent that will not go
 # down refuses its call, and an event that will not go down lets the crew go on.
 #
+# And what a line's bytes are: frozen ones, and a whole log 2.8.7 wrote, which is written again to the
+# byte and replays (`tests/crew_log_vectors.cyr`).
+#
 # Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
 # =========================================================================
 
@@ -47,6 +50,7 @@ include "src/orchestrator/approval.cyr"
 include "src/orchestrator/crew_runner.cyr"
 include "tests/test_helpers.cyr"
 include "tests/test_tmp.cyr"
+include "tests/crew_log_vectors.cyr"
 
 var _T_DIR = _tt_tmp_path("crew-log", "");
 
@@ -502,38 +506,100 @@ fn test_managed_marks(): i64 {
     return 0;
 }
 
-# The log's own writer writes what bayan's does, byte for byte, for every kind of value and every
-# byte a string can hold.
-fn test_writer_matches_bayan(): i64 {
+# ── the bytes of a line ────────────────────────────────────────────────────
+
+# A store that keeps the last line it was handed.
+var _t_line = 0;
+
+fn _t_l_append(ctx, id, buf, len, sync): i64 {
+    _t_line = str_clone(str_new(buf, len));
+    return 0;
+}
+
+# `v` as the log writes it, its newline with it, rendered in `ra` as a line is.
+fn _t_put_a(ra, v): i64 {
+    var store = agnosai_state_store_backend(0, &_t_r_save, &_t_r_load, &_t_l_append, &_t_r_read, &_t_r_list,
+      &_t_r_remove);
+    _t_line = 0;
+    _agnosai_crew_log_put_a(ra, agnosai_crew_log_reopen_a(default_alloc(), store, str_from("bytes"), 1), v, 0);
+    return _t_line;
+}
+
+# Every byte a string can hold and every kind of value, as a tree.
+fn _t_every_value(): i64 {
     var all = alloc(256);
     for (var i = 0; i < 255; i = i + 1) { store8(all + i, i + 1); }
-    var text = str_new(all, 255);
     var v = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(v, str_from("every byte"), bayan_json_v_str_new(text));
+    bayan_json_v_obj_set(v, str_from("every byte"), bayan_json_v_str_new(str_new(all, 255)));
     bayan_json_v_obj_set(v, str_from("quote \" and \\ in a key"), bayan_json_v_str_new(str_from("")));
     var arr = bayan_json_v_arr_new();
     bayan_json_v_arr_push(arr, bayan_json_v_int_new(0 - 42));
-    bayan_json_v_arr_push(arr, bayan_json_v_int_new(9223372036854775807));
+    bayan_json_v_arr_push(arr, bayan_json_v_int_new(0x7FFFFFFFFFFFFFFF));
+    bayan_json_v_arr_push(arr, bayan_json_v_int_new(1 << 63));
+    bayan_json_v_arr_push(arr, bayan_json_v_uint_new(0 - 1));
     bayan_json_v_arr_push(arr, bayan_json_v_bool_new(1));
     bayan_json_v_arr_push(arr, bayan_json_v_bool_new(0));
     bayan_json_v_arr_push(arr, bayan_json_v_null());
     bayan_json_v_arr_push(arr, bayan_json_v_float_new(f64_div(f64_from(1), f64_from(3))));
+    bayan_json_v_arr_push(arr, bayan_json_v_float_new(f64_div(f64_from(0 - 1), f64_from(2))));
+    bayan_json_v_arr_push(arr, bayan_json_v_float_new(f64_from(2)));
+    bayan_json_v_arr_push(arr, bayan_json_v_float_new(f64_mul(f64_from(1000000000000), f64_from(10000000000))));
+    bayan_json_v_arr_push(arr, bayan_json_v_float_new(f64_div(f64_from(1), f64_from(10000000))));
     bayan_json_v_arr_push(arr, bayan_json_v_arr_new());
     bayan_json_v_arr_push(arr, bayan_json_v_obj_new());
+    var in_obj = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(in_obj, str_from("a"), bayan_json_v_arr_new());
+    var in_arr = bayan_json_v_arr_new();
+    bayan_json_v_arr_push(in_arr, in_obj);
+    var outer = bayan_json_v_arr_new();
+    bayan_json_v_arr_push(outer, in_arr);
+    bayan_json_v_arr_push(arr, outer);
     bayan_json_v_obj_set(v, str_from("nested"), arr);
+    return v;
+}
+
+# `s` as a JSON string and a newline, a byte at a time: RFC 8259's escapes, and any other control
+# byte as `\u00` and two lower-case digits.
+fn _t_escaped(s: Str): i64 {
+    var hex = "0123456789abcdef";
     var sb = str_builder_new();
-    _agnosai_crew_log_value_a(default_alloc(), sb, v);
-    var ours = str_builder_build(sb);
-    assert(str_eq(ours, bayan_json_v_build(v)) == 1, "the log's writer writes what bayan's does, byte for byte");
+    str_builder_add_cstr(sb, "\"");
+    for (var i = 0; i < str_len(s); i = i + 1) {
+        var c = load8(str_data(s) + i);
+        if (c == '"') { str_builder_add_cstr(sb, "\\\""); }
+        elif (c == '\\') { str_builder_add_cstr(sb, "\\\\"); }
+        elif (c == 8) { str_builder_add_cstr(sb, "\\b"); }
+        elif (c == 9) { str_builder_add_cstr(sb, "\\t"); }
+        elif (c == 10) { str_builder_add_cstr(sb, "\\n"); }
+        elif (c == 12) { str_builder_add_cstr(sb, "\\f"); }
+        elif (c == 13) { str_builder_add_cstr(sb, "\\r"); }
+        elif (c < 32) {
+            str_builder_add_cstr(sb, "\\u00");
+            str_builder_putc(sb, load8(hex + (c >> 4)));
+            str_builder_putc(sb, load8(hex + (c & 15)));
+        } else { str_builder_putc(sb, c); }
+    }
+    str_builder_add_cstr(sb, "\"\n");
+    return str_builder_build(sb);
+}
+
+# What a line's bytes are, for every kind of value and every byte a string can hold, and that they
+# read back.
+fn test_line_bytes(): i64 {
+    var ours = _t_put_a(default_alloc(), _t_every_value());
+    assert(str_eq(ours, _t_every_value_line()) == 1, "every kind of value and every byte, to the byte");
     # Bytes that are not UTF-8 are written as they are, and a JSON reader refuses them (bayan 1.11.3). Read as
     # `?`, they do not take the line with them: a crew's log with one in it is still a crew's log.
-    assert_eq(bayan_json_v_parse_buf(str_data(ours), str_len(ours)), 0, "bayan does not read it back");
-    var back = _agnosai_json_parse_own(str_data(ours), str_len(ours));
+    var n = str_len(ours) - 1;
+    assert_eq(bayan_json_v_parse_buf(str_data(ours), n), 0, "bayan does not read it back");
+    var back = _agnosai_json_parse_own(str_data(ours), n);
     assert(back != 0, "and agnosai does");
     if (back != 0) {
         var read = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(back, "every byte"));
         assert_eq(str_len(read), 255, "with a byte for each it was given");
-        assert_eq(memeq(str_data(read), str_data(text), 127), 1, "the same one, where it is text");
+        var same = 0;
+        for (var t = 0; t < 127; t = t + 1) { if (load8(str_data(read) + t) == t + 1) { same = same + 1; } }
+        assert_eq(same, 127, "the same one, where it is text");
         var marks = 0;
         for (var r = 127; r < 255; r = r + 1) { if (load8(str_data(read) + r) == '?') { marks = marks + 1; } }
         assert_eq(marks, 128, "and a `?` where it is not");
@@ -549,7 +615,7 @@ fn test_writer_matches_bayan(): i64 {
     }
     assert_eq(_agnosai_json_parse_own("{\"a\":", 5), 0, "and half a line is no line");
 
-    # The writer reads eight bytes at a time: each byte that needs an escape, at each place in a
+    # A writer reads eight bytes at a time: each byte that needs an escape, at each place in a
     # word, among plain bytes and UTF-8.
     var specials = "\"\\\n\x01\x1f\x7f\xc3";
     var wrong = 0;
@@ -560,13 +626,142 @@ fn test_writer_matches_bayan(): i64 {
             store8(buf + 20, 0xc3);
             store8(buf + 21, 0xa9);
             store8(buf + p, load8(specials + k));
-            var one = bayan_json_v_str_new(str_new(buf, 24));
-            var sb2 = str_builder_new();
-            _agnosai_crew_log_value_a(default_alloc(), sb2, one);
-            if (str_eq(str_builder_build(sb2), bayan_json_v_build(one)) == 0) { wrong = wrong + 1; }
+            var one = str_new(buf, 24);
+            var got = _t_put_a(default_alloc(), bayan_json_v_str_new(one));
+            if (str_eq(got, _t_escaped(one)) == 0) { wrong = wrong + 1; }
         }
     }
     assert_eq(wrong, 0, "a byte that needs an escape is escaped wherever it falls in a word");
+    return 0;
+}
+
+# The first `n` lines of `text`.
+fn _t_head(text: Str, n): i64 {
+    for (var i = 0; i < str_len(text); i = i + 1) {
+        if (load8(str_data(text) + i) == 10) {
+            n = n - 1;
+            if (n == 0) { return str_new(str_data(text), i + 1); }
+        }
+    }
+    return text;
+}
+
+# A log 2.8.7 left on a disk: its lines are what this code writes for the same values, and it
+# replays, whole or stopped in the middle.
+fn test_log_of_2_8_7(): i64 {
+    var text = _t_log_2_8_7();
+    var d = str_data(text);
+    var start = 0;
+    var lines = 0;
+    var same = 0;
+    for (var i = 0; i < str_len(text); i = i + 1) {
+        if (load8(d + i) == 10) {
+            var was = str_new(d + start, i + 1 - start);
+            lines = lines + 1;
+            if (str_eq(_t_put_a(default_alloc(), _agnosai_json_parse_own(d + start, i - start)), was) == 1) {
+                same = same + 1;
+            }
+            start = i + 1;
+        }
+    }
+    assert_eq(lines, 17, "seventeen lines");
+    assert_eq(same, 17, "each written as 2.8.7 wrote it, to the byte");
+
+    var store = _t_store();
+    var id = str_from("aa91bac9-0a6e-4f09-bc49-5ca1824f3f47");
+    var first = str_from("4d3cb653-c89a-46ed-a31a-5da9b36d841b");
+    var second = str_from("fd51c59b-2604-4112-a17b-0630d520f42f");
+    var answer = "He said \"no\" to C:\\tmp.\n\t- na\xC3\xAFve \xE6\x97\xA5\xE6\x9C\xAC "
+        + "\xF0\x9F\x98\x80\r\n\x01\x08\x0c\x1f\x7f end";
+    var err: i64[1];
+    agnosai_state_store_remove(store, id);
+    agnosai_state_store_append(store, id, d, str_len(text), 0);
+    var rp = agnosai_crew_log_read(store, id, &err);
+    assert(rp != 0 && load64(&err) == 0, "the whole log replays");
+    if (rp != 0) {
+        var spec = agnosai_crew_replay_spec(rp);
+        assert(str_eq_cstr(agnosai_crew_tenant(spec), "tenant \"a\"") == 1, "its crew's tenant");
+        assert_eq(load64(agnosai_crew_tool_limits(spec) + 16), 5000, "and tool limits");
+        var ctx = agnosai_task_context(vec_get(agnosai_crew_tasks(spec), 0));
+        assert_eq(bayan_json_v_float(map_get(ctx, str_from("floor"))), f64_div(f64_from(1), f64_from(3)),
+          "a float in a task's context, to the bit");
+        assert_eq(agnosai_crew_replay_seq(rp), 12, "to its last event");
+        assert(str_eq_cstr(agnosai_task_result_output(agnosai_crew_replay_finished(rp, first)), answer) == 1,
+          "the first task's answer, every byte of it");
+        assert(str_eq_cstr(agnosai_task_result_output(agnosai_crew_replay_finished(rp, second)), answer) == 1,
+          "and the second's");
+        var st = agnosai_crew_replay_state(rp);
+        assert(st != 0 && agnosai_crew_state_status(st) == AGNOSAI_CREW_COMPLETED, "and that the crew ended");
+        assert_eq(vec_len(agnosai_crew_state_results(st)), 2, "with both results");
+    }
+
+    # Stopped as the second task's call was about to run: its eleventh line is that call's intent.
+    var part = _t_head(text, 11);
+    agnosai_state_store_remove(store, id);
+    agnosai_state_store_append(store, id, str_data(part), str_len(part), 0);
+    rp = agnosai_crew_log_read(store, id, &err);
+    assert(rp != 0 && load64(&err) == 0, "a log cut short replays too");
+    if (rp != 0) {
+        assert_eq(agnosai_crew_replay_state(rp), 0, "as a crew that did not end");
+        assert(agnosai_crew_replay_finished(rp, first) != 0, "its first task finished");
+        assert_eq(agnosai_crew_replay_finished(rp, second), 0, "and its second not");
+        var calls = agnosai_crew_replay_uncertain_a(default_alloc(), rp, second);
+        assert_eq(vec_len(calls), 1, "one call may have run");
+        var asked = agnosai_replay_call_arguments(vec_get(calls, 0));
+        assert(asked != 0 && str_eq_cstr(asked, "{\"x\":0.1,\"at\":\"C:\\\\tmp\\n\"}") == 1,
+          "and what it was asked is what 2.8.7 wrote down");
+    }
+    agnosai_state_store_remove(store, id);
+    return 0;
+}
+
+# A pooled arena keeps the most it was ever given, so what a line asks for while it is written stays with the
+# process. The lines here are a crew's four answers in one line, prose and code in turn, at sixteen lengths up to
+# 16 KiB. Written once and with its newline over the terminating zero, the arena keeps 794,624 bytes for them;
+# with one more copy of the line, 1,196,032.
+fn test_line_memory(): i64 {
+    var sb = str_builder_new();
+    var pb = str_builder_new();
+    for (var c = 0; c < 256; c = c + 1) {
+        str_builder_add_cstr(sb, "\tif err := db.Exec(\"UPDATE t SET a = 'x\\\\y'\"); err != nil {\n");
+        str_builder_add_cstr(sb, "\t\treturn err\n\t}\n");
+        str_builder_add_cstr(pb, "The service can run while it is moved, ");
+        str_builder_add_cstr(pb, "as readers take the old column until the end. ");
+    }
+    var code = str_builder_build(sb);
+    var prose = str_builder_build(pb);
+    var ra = arena_allocator_growable(8192);
+    var longest = 0;
+    for (var n = 1024; n <= 16384; n = n + 1024) {
+        var answers = bayan_json_v_arr_new();
+        for (var i = 0; i < 4; i = i + 1) {
+            var from = prose;
+            if ((n / 1024 + i) % 2 == 0) { from = code; }
+            bayan_json_v_arr_push(answers, bayan_json_v_str_new(str_new(str_data(from), n)));
+        }
+        longest = str_len(_t_put_a(ra, answers));
+        reset_via(ra);
+    }
+    assert(longest > 65536, "the longest line is past 64 KiB");
+    assert(arena_capacity_total(allocator_state(ra)) <= 860160, "and the arena keeps no copy of it but one");
+    return 0;
+}
+
+# A tree that cannot be written is an error, and no part of it goes down.
+fn test_unwritable_line(): i64 {
+    var store = agnosai_state_store_backend(0, &_t_r_save, &_t_r_load, &_t_l_append, &_t_r_read, &_t_r_list,
+      &_t_r_remove);
+    var log = agnosai_crew_log_reopen_a(default_alloc(), store, str_from("unwritable"), 1);
+    var v = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(v, str_from("before"), bayan_json_v_str_new(str_from("fine")));
+    bayan_json_v_obj_set(v, str_from("answer"), bayan_json_v_str_new(0));
+    _t_line = 0;
+    var err = _agnosai_crew_log_put_a(default_alloc(), log, v, 1);
+    assert(err != 0, "a line with a null for a string is an error");
+    if (err != 0) {
+        assert_eq(agnosai_error_kind(err), AGNOSAI_ERR_SERIALIZATION, "of the kind that says it was not written");
+    }
+    assert_eq(_t_line, 0, "and nothing was appended");
     return 0;
 }
 
@@ -640,7 +835,10 @@ fn main(): i64 {
     test_journal();
     test_refusals();
     test_spec_round_trip();
-    test_writer_matches_bayan();
+    test_line_bytes();
+    test_log_of_2_8_7();
+    test_line_memory();
+    test_unwritable_line();
     test_managed_marks();
     test_names();
     _tt_cleanup();

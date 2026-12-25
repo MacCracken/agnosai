@@ -1,7 +1,7 @@
 # Performance Testing & Benchmarks
 
 > How agnosai's benchmarks run and where their history lives. The numbers themselves
-> are in `bench-history.csv` and the per-release notes in [`state.md`](state.md).
+> are in `bench-history.csv` and the CHANGELOG.
 
 This page used to describe the Rust tree's Criterion benchmarks (`cargo bench`). That
 tree, v1.1.0, was deleted at 2.7.1 and is in git history (`rust-old/`, through tag 2.7.0); its numbers are
@@ -59,18 +59,19 @@ What a row reads depends on the process it runs in as well as on the code. Three
 
 | What | Moves | By |
 |---|---|---|
-| A thread's stack landing on a huge page | any row that starts threads | about 50 µs a thread. A crew of ten tasks, four at a time, read 773 µs, or 505 with an idle thread in the process, or 742 with that and 256 MB of heap |
+| A thread's stack landing on a huge page, until cyrius 6.7.23 | any row that starts threads | about 50 µs a thread. A crew of ten tasks, four at a time, read 773 µs, or 505 with an idle thread in the process, or 742 with that and 256 MB of heap |
 | A thread ever having existed | any row that allocates | `alloc` takes its lock from then on. A ten-task sequential crew, 413 → 448 µs |
 | Work in the timed loop that is not what the row names | `lt_aggregate_*` | the 500-worker row was 34 ms of building its workers to 18 of aggregating them |
 
-The first is cyrius's: it maps a 2 MiB stack without `MAP_STACK`, and where huge pages are `always` the kernel lines it up
-with one when it can (filed 2026-12-19). It had passed for a regression at 2.5.2, when `run_crew_10_tasks_parallel_4` went
+The first was cyrius's: it mapped a 2 MiB stack without `MAP_STACK`, and where huge pages are `always` the kernel lined it up
+with one when it could. It asks for small pages there since 6.7.23, so the bench files no longer turn them off for
+themselves (2.9.0). It had passed for a regression at 2.5.2, when `run_crew_10_tasks_parallel_4` went
 from 476 to 699 µs, and for an improvement at 2.4.0, when four tool calls went from 243 to 151.
 
 So:
 
-- **A file whose rows start threads calls `_b_level` before the first** (`benches/helpers.cyr`): no huge pages for the
-  process, and a thread that has been and gone, as in any server. Its rows then read the same first or last in the file, within 3%.
+- **A file whose rows start threads calls `_b_level` before the first** (`benches/helpers.cyr`): a thread that
+  has been and gone, as in any server. Its rows then read the same first or last in the file, within 3%.
 - **Build a fixture off the clock.**
 - **A row whose measurement changes gets a new name.** The old series ends, and nobody sets the two side by side. At 2.7.3:
 
@@ -103,5 +104,5 @@ of 20, and within 3% when each sample waited for the machine to be under 12% bus
 
 Bound a change against a band of earlier rows, never a single row — one outlier low
 reads as a regression that is not there. When a number moves, attribute it before
-claiming anything: same source on two toolchains (the `CYRIUS_HOME` shim in
-`state.md`) separates compiler effects from code effects.
+claiming anything: same source on two toolchains (a `CYRIUS_HOME` of its own for each, as
+`scripts/gate_common.py` makes) separates compiler effects from code effects.

@@ -60,6 +60,9 @@ it keeps.**
 - **The SSE stream takes the bus's idle subscriptions** (`agnosai_event_bus_subscribe_a`) and gives its own back
   (`agnosai_event_bus_recycle`), and subscribes only to a crew that exists. Through 2.5.0 it subscribed to one that did
   not, which minted a sender and removed the channel of a crew that registered in between.
+  **2.9.0 note**: there are no idle ones. A stream makes its subscription and frees it, and it asks for a crew's channel
+  and subscribes to it in one step (`agnosai_event_bus_subscribe_if`): in two, a crew that ended between them was given a
+  channel again, which nothing closed.
 
 ## Consequences
 

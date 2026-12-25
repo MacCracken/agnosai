@@ -1,8 +1,8 @@
 # AgnosAI — Claude Code Instructions
 
 > **Core rule**: this file is **preferences, process, and procedures** — durable
-> rules that change rarely. Volatile state (current version, port progress, test
-> counts, module line counts) lives in
+> rules that change rarely. Volatile state (current version, pins, test counts,
+> sizes) lives in
 > [`docs/development/state.md`](docs/development/state.md). Do not inline state here.
 
 ## Project Identity
@@ -49,7 +49,7 @@ Two things this does **not** change:
   binary.
 
 Port-local modules with no `rust-old/` counterpart (`units`, `order`, `id`,
-`guarded_fetch`, `chan_lossy`, `arena_pool`, `mapped_arena`, `crew_arena`, `done_word`, `log_fields`, `semaphore`, `tls_permit`, `handoff`, `crew_log`, `http_headers`, `jcs`, `a2a_v1`, `shutdown`, `log`, `personality`, `refusal`, `task_hint`) stay at `src/` root — the directory tree means
+`guarded_fetch`, `chan_lossy`, `arena_pool`, `mapped_arena`, `crew_arena`, `done_word`, `log_fields`, `semaphore`, `handoff`, `crew_log`, `hoosh_error`, `http_headers`, `jcs`, `a2a_v1`, `shutdown`, `log`, `personality`, `refusal`, `task_hint`) stay at `src/` root — the directory tree means
 "this mirrors rust-old", and inventing a home for them would dilute that.
 
 Anything walking `src/` must recurse: `find src -name '*.cyr'`, not `src/*.cyr`,
@@ -188,7 +188,8 @@ docs/ (required):
     overview.md      — module map, data flow, consumers, dependency stack
     math.md          — (if applicable) mathematical reference for algorithms/formulas
   development/
-    state.md         — VOLATILE state: version, port progress, test counts (refreshed every release)
+    state.md         — VOLATILE state: version, pins, test counts, sizes (one page, rewritten every release)
+    traps.md         — what has cost hours and could again, numbered: comments cite the numbers
     roadmap.md       — open and planned work by release; forward-facing only
     cyrius-port-plan.md — the port's plan of record: phases, blockers, corrections
 

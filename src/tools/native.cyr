@@ -43,7 +43,7 @@ enum AgnosaiToolSchemaOff {
     AGN_SCHEMA_SIZE = 24;
 }
 
-# ToolInput heap layout — 88 bytes: a Str-keyed map of bayan values, and what the
+# ToolInput heap layout — 112 bytes: a Str-keyed map of bayan values, and what the
 # chokepoint knows of the call (ADR 025). An input belongs to one call, which is what lets it
 # carry this without a thread-local and without changing `execute_fp`.
 #
@@ -66,7 +66,9 @@ enum AgnosaiToolInputOff {
     # The calling agent, as its task holds it, and its task's budget tracker, or 0 (2.4.3, ADR 035).
     AGN_INPUT_AGENT = 88;
     AGN_INPUT_BUDGET = 96;
-    AGN_INPUT_SIZE = 104;
+    # 1 when the calling task had read outside text as the model asked for this call (ADR 048).
+    AGN_INPUT_OUTSIDE_TEXT = 104;
+    AGN_INPUT_SIZE = 112;
 }
 
 # ToolOutput heap layout — 32 bytes.
@@ -105,7 +107,7 @@ enum AgnosaiToolGateOff {
     AGN_GATE_SIZE = 40;
 }
 
-# Tool vtable heap layout — 48 bytes. `schema_fp` and `execute_fp` are called
+# Tool vtable heap layout — 80 bytes. `schema_fp` and `execute_fp` are called
 # with the tool's own `ctx` as the first argument, so one implementation can
 # back many instances.
 enum AgnosaiToolOff {
@@ -117,7 +119,11 @@ enum AgnosaiToolOff {
     AGN_TOOL_GATE = 40;
     AGN_TOOL_RELEASE_FP = 48;
     AGN_TOOL_HOLDS = 56;
-    AGN_TOOL_SIZE = 64;
+    # What the tool says of itself (ADR 048), each 1 until it says otherwise: that what it returns holds text from
+    # outside, and that a call to it changes something.
+    AGN_TOOL_OUTSIDE_TEXT = 64;
+    AGN_TOOL_CHANGES = 72;
+    AGN_TOOL_SIZE = 80;
 }
 
 # Describe a single tool parameter. `required` is 1 or 0.
@@ -342,6 +348,7 @@ fn _agnosai_tool_input_over_a(a, parameters): i64 {
     store64(i + AGN_INPUT_ALLOC, 0);
     store64(i + AGN_INPUT_AGENT, 0);
     store64(i + AGN_INPUT_BUDGET, 0);
+    store64(i + AGN_INPUT_OUTSIDE_TEXT, 0);
     return i;
 }
 
@@ -390,6 +397,20 @@ fn agnosai_tool_input_with_caller(input, agent, budget): i64 {
     store64(input + AGN_INPUT_AGENT, agent);
     store64(input + AGN_INPUT_BUDGET, budget);
     return input;
+}
+
+# Say that the calling task had read outside text as its model asked for this call (ADR 048). Returns
+# the input.
+fn agnosai_tool_input_with_outside_text(input, yes): i64 {
+    store64(input + AGN_INPUT_OUTSIDE_TEXT, yes);
+    return input;
+}
+
+# Whether the calling task had read text from outside as its model asked for this call: a page, a file,
+# another system's answer, or the answer of a task that had (ADR 048). What a gate's `call_fp` asks when
+# it has a rule of its own for that. 0 for a call no task made.
+fn agnosai_tool_input_outside_text(input): i64 {
+    return load64(input + AGN_INPUT_OUTSIDE_TEXT);
 }
 
 # The calling agent, or 0 for a call no task made.
@@ -669,7 +690,37 @@ fn agnosai_tool_new(name: Str, description: Str, schema_fp, execute_fp, ctx): i6
     store64(t + AGN_TOOL_GATE, 0);
     store64(t + AGN_TOOL_RELEASE_FP, 0);
     store64(t + AGN_TOOL_HOLDS, 0);
+    store64(t + AGN_TOOL_OUTSIDE_TEXT, 1);
+    store64(t + AGN_TOOL_CHANGES, 1);
     return t;
+}
+
+# Say whether what `t` returns can hold text from outside (ADR 048): a page, a file, another system's
+# answer, or anything else its crew's author did not write. 0 says it cannot. ⚠ **A tool that does not
+# say is taken to return some**, as one that says nothing is one nobody has looked at. Once a task's
+# model has read outside text, a call to a tool that changes something is marked, and with
+# `agnosai_orchestrator_with_outside_text_approval` on, asked about. Returns `t`.
+fn agnosai_tool_with_outside_text(t, yes): i64 {
+    store64(t + AGN_TOOL_OUTSIDE_TEXT, yes);
+    return t;
+}
+
+# Say whether a call to `t` changes something outside its own task (ADR 048): it sends, writes, deletes
+# or starts something. 0 says it only reads. ⚠ **A fetch of a URL the model chooses sends**: what the
+# model has read can go out in the URL. A tool that does not say is taken to change something. Returns `t`.
+fn agnosai_tool_with_changes(t, yes): i64 {
+    store64(t + AGN_TOOL_CHANGES, yes);
+    return t;
+}
+
+# Whether what `t` returns can hold text from outside: 1 unless it said not.
+fn agnosai_tool_outside_text(t): i64 {
+    return load64(t + AGN_TOOL_OUTSIDE_TEXT);
+}
+
+# Whether a call to `t` changes something: 1 unless it said not.
+fn agnosai_tool_changes(t): i64 {
+    return load64(t + AGN_TOOL_CHANGES);
 }
 
 # Have `fp(ctx)` called when the last registry holding `t` lets it go (2.3.5): what a tool
@@ -709,7 +760,8 @@ fn agnosai_tool_drop(t): i64 {
 # what the model wrote.
 #
 # `url_fp` is `fn(ctx, input, url): verdict`, an `AGNOSAI_GATE_*`, asked of a tool's target and
-# of **every redirect hop**, so a target check does not end at the first 302.
+# of **every redirect hop**, so a target check does not end at the first 302. ⚠ A hop's `url` lasts as long as the
+# callback does: a gate that keeps it copies it (`str_clone`). Its memory is used again at once.
 #
 # Both run on the calling thread, once per call or hop, and may run on many threads at once.
 fn agnosai_tool_gate_new(call_fp, url_fp, ctx): i64 {
@@ -739,7 +791,8 @@ fn agnosai_tool_gate_with_batch(g, batch_fp): i64 {
 # `result_fp` is `fn(ctx, input, out, finding): Str`, called once per call after it ran.
 # `finding` is what `agnosai_prompt_scan_input` said of the result, or 0 when clean. It answers 0
 # to let the result through, or the text the model reads in its place. The task's record keeps
-# the result either way, so a measurement survives a model that may not read it.
+# the result either way, so a measurement survives a model that may not read it. That text counts as
+# outside text when the tool's own result would have (ADR 048): it may be the page, shortened.
 fn agnosai_tool_gate_with_result(g, result_fp): i64 {
     store64(g + AGN_GATE_RESULT_FP, result_fp);
     return g;
@@ -821,7 +874,10 @@ fn agnosai_tool_output_refused(t, text: Str): i64 {
     return agnosai_tool_output_refused_a(default_alloc(), t, text);
 }
 
-# `agnosai_tool_output_refused`, in allocator `a`.
+# `agnosai_tool_output_refused`, in allocator `a`. ⚠ **What a tool answers when it stops before it starts**, a parameter
+# missing or one it will not take, with `t` 0, which logs nothing: `agnosai_tool_output_err_a` says the effect is not
+# known, and a call that did nothing would then be taken for one that may have (ADR 029), and its own words for text
+# from outside (ADR 048).
 fn agnosai_tool_output_refused_a(a, t, text: Str): i64 {
     return _agnosai_tool_output_refused_in_a(a, t, text, 0);
 }

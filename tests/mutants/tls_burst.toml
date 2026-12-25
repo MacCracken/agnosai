@@ -1,0 +1,241 @@
+# What 2.9.0 broke on purpose in the ways out over https: the exchanges of each made to go one at a time.
+# Run with `scripts/mutants.py tests/mutants/tls_burst.toml`. Each waits out the suite's minute.
+
+[[mutant]]
+name = "one at a time: chat"
+file = "src/llm/hoosh.cyr"
+suites = ["tls_burst"]
+old = '''
+fn _agnosai_hoosh_chat_a(a, base_url: Str, api_key: Str, request, out_response,
+  _span, _self, parent_sc, _t0): i64 {
+    var began_ns = clock_now_ns();
+    var ra = agnosai_inference_request_alloc(request);
+    var url = _agnosai_hoosh_endpoint_cstr_a(a, base_url);
+    var headers = _agnosai_hoosh_headers_a(a, api_key);
+    if (headers != 0) {
+        if (_agnosai_hoosh_add_traceparent_a(a, headers, _self) != 0) { headers = 0; }
+    }
+    var body = agnosai_inference_request_to_json_a(a, request);
+    if (url == 0 || headers == 0 || body == 0) {
+        _agnosai_hoosh_span_done(_span, _self, parent_sc, _t0, 0,
+          _agnosai_hoosh_error_type(a, _span, "no_response"));
+        return str_from_a(ra, "hoosh transport error: could not build the request");
+    }
+
+    var r = sandhi_http_post_opts_a(a, url, headers, str_data(body), str_len(body), _AGNOSAI_HOOSH_OPTS);'''
+new = '''
+var _mutant_lock = mutex_new();
+fn _agnosai_hoosh_chat_a(a, base_url: Str, api_key: Str, request, out_response,
+  _span, _self, parent_sc, _t0): i64 {
+    var began_ns = clock_now_ns();
+    var ra = agnosai_inference_request_alloc(request);
+    var url = _agnosai_hoosh_endpoint_cstr_a(a, base_url);
+    var headers = _agnosai_hoosh_headers_a(a, api_key);
+    if (headers != 0) {
+        if (_agnosai_hoosh_add_traceparent_a(a, headers, _self) != 0) { headers = 0; }
+    }
+    var body = agnosai_inference_request_to_json_a(a, request);
+    if (url == 0 || headers == 0 || body == 0) {
+        _agnosai_hoosh_span_done(_span, _self, parent_sc, _t0, 0,
+          _agnosai_hoosh_error_type(a, _span, "no_response"));
+        return str_from_a(ra, "hoosh transport error: could not build the request");
+    }
+
+    mutex_lock(_mutant_lock);
+    var r = sandhi_http_post_opts_a(a, url, headers, str_data(body), str_len(body), _AGNOSAI_HOOSH_OPTS);
+    mutex_unlock(_mutant_lock);'''
+
+[[mutant]]
+name = "one at a time: model lists"
+file = "src/llm/hoosh.cyr"
+suites = ["tls_burst"]
+old = '''
+fn agnosai_hoosh_get_a(a, base_url: Str, api_key: Str, path: Str, out_body): i64 {
+    var url = _agnosai_hoosh_url_cstr_a(a, base_url, str_data(path), str_len(path));
+    var headers = _agnosai_hoosh_headers_a(a, api_key);
+    if (url == 0 || headers == 0) { return 0 - SANDHI_ERR_INTERNAL; }
+
+    var r = sandhi_http_get_opts_a(a, url, headers, _AGNOSAI_HOOSH_GET_OPTS);'''
+new = '''
+var _mutant_lock = mutex_new();
+fn agnosai_hoosh_get_a(a, base_url: Str, api_key: Str, path: Str, out_body): i64 {
+    var url = _agnosai_hoosh_url_cstr_a(a, base_url, str_data(path), str_len(path));
+    var headers = _agnosai_hoosh_headers_a(a, api_key);
+    if (url == 0 || headers == 0) { return 0 - SANDHI_ERR_INTERNAL; }
+
+    mutex_lock(_mutant_lock);
+    var r = sandhi_http_get_opts_a(a, url, headers, _AGNOSAI_HOOSH_GET_OPTS);
+    mutex_unlock(_mutant_lock);'''
+
+[[mutant]]
+name = "one at a time: guarded fetch"
+file = "src/guarded_fetch.cyr"
+suites = ["tls_burst"]
+old = '''
+fn _agnosai_fetch_follow(arena, method, url: Str, headers, opts, timeout_ms,
+  body, body_len, out_kind, hop_fp, hop_ctx, held): i64 {
+    var current = url;
+    var verb = method;
+    var hops = 0;
+    var deadline = clock_now_ns() + timeout_ms * AGNOSAI_NS_PER_MS;
+
+    while (hops <= AGNOSAI_FETCH_MAX_HOPS) {
+        var left_ms = (deadline - clock_now_ns()) / AGNOSAI_NS_PER_MS;
+        if (left_ms <= 0) { return 0; }
+        # Alone, this ends a read already blocked too, since sandhi 1.14.0 (until 2.9.0 a read and a
+        # write limit were set beside it). A caller's own limits on those, in `opts`, are kept.
+        sandhi_http_options_total_ms(opts, left_ms);
+
+        var r = sandhi_http_request_auto_a(arena, verb, str_data(str_clone_a(arena, current)), headers,
+          body, body_len, opts);'''
+new = '''
+var _mutant_lock = mutex_new();
+fn _agnosai_fetch_follow(arena, method, url: Str, headers, opts, timeout_ms,
+  body, body_len, out_kind, hop_fp, hop_ctx, held): i64 {
+    var current = url;
+    var verb = method;
+    var hops = 0;
+    var deadline = clock_now_ns() + timeout_ms * AGNOSAI_NS_PER_MS;
+
+    while (hops <= AGNOSAI_FETCH_MAX_HOPS) {
+        var left_ms = (deadline - clock_now_ns()) / AGNOSAI_NS_PER_MS;
+        if (left_ms <= 0) { return 0; }
+        # Alone, this ends a read already blocked too, since sandhi 1.14.0 (until 2.9.0 a read and a
+        # write limit were set beside it). A caller's own limits on those, in `opts`, are kept.
+        sandhi_http_options_total_ms(opts, left_ms);
+
+        mutex_lock(_mutant_lock);
+        var r = sandhi_http_request_auto_a(arena, verb, str_data(str_clone_a(arena, current)), headers,
+          body, body_len, opts);
+        mutex_unlock(_mutant_lock);'''
+
+[[mutant]]
+name = "one at a time: AGNOS tools"
+file = "src/tools/agnos.cyr"
+suites = ["tls_burst"]
+old = '''
+fn agnosai_agnos_http_transport(a, c, method, url: Str, body, detail_out): i64 {
+    store64(detail_out, 0);
+
+    var arena = agnosai_arena_pool_acquire(_AGNOSAI_AGNOS_POOL);
+    if (arena == 0) { return 0; }
+
+    var opts = sandhi_http_options_new_a(arena);
+    if (opts == 0) {
+        agnosai_arena_pool_release(_AGNOSAI_AGNOS_POOL, arena);
+        return 0;
+    }
+    sandhi_http_options_total_ms(opts, AGNOSAI_AGNOS_TIMEOUT_MS);
+    sandhi_http_options_max_response_bytes(opts, AGNOSAI_AGNOS_MAX_BYTES);
+    sandhi_http_options_tls_policy(opts, SANDHI_TLS_POLICY_DEFAULT);
+
+    var headers = sandhi_headers_new_a(arena);
+    var payload = 0;
+    var payload_len = 0;
+    if (body != 0) {
+        sandhi_headers_add_a(arena, headers, "Content-Type", "application/json");
+        var encoded = bayan_json_v_build_a(arena, body);
+        payload = str_data(encoded);
+        payload_len = str_len(encoded);
+    }
+
+    # ⚠ Not `str_cstr`, which copies onto the global heap whatever it is given. A clone is
+    # NUL-terminated, and this one goes back with the exchange.
+    var r = sandhi_http_request_auto_a(arena, method, str_data(str_clone_a(arena, url)), headers, payload,
+      payload_len, opts);'''
+new = '''
+var _mutant_lock = mutex_new();
+fn agnosai_agnos_http_transport(a, c, method, url: Str, body, detail_out): i64 {
+    store64(detail_out, 0);
+
+    var arena = agnosai_arena_pool_acquire(_AGNOSAI_AGNOS_POOL);
+    if (arena == 0) { return 0; }
+
+    var opts = sandhi_http_options_new_a(arena);
+    if (opts == 0) {
+        agnosai_arena_pool_release(_AGNOSAI_AGNOS_POOL, arena);
+        return 0;
+    }
+    sandhi_http_options_total_ms(opts, AGNOSAI_AGNOS_TIMEOUT_MS);
+    sandhi_http_options_max_response_bytes(opts, AGNOSAI_AGNOS_MAX_BYTES);
+    sandhi_http_options_tls_policy(opts, SANDHI_TLS_POLICY_DEFAULT);
+
+    var headers = sandhi_headers_new_a(arena);
+    var payload = 0;
+    var payload_len = 0;
+    if (body != 0) {
+        sandhi_headers_add_a(arena, headers, "Content-Type", "application/json");
+        var encoded = bayan_json_v_build_a(arena, body);
+        payload = str_data(encoded);
+        payload_len = str_len(encoded);
+    }
+
+    # ⚠ Not `str_cstr`, which copies onto the global heap whatever it is given. A clone is
+    # NUL-terminated, and this one goes back with the exchange.
+    mutex_lock(_mutant_lock);
+    var r = sandhi_http_request_auto_a(arena, method, str_data(str_clone_a(arena, url)), headers, payload,
+      payload_len, opts);
+    mutex_unlock(_mutant_lock);'''
+
+[[mutant]]
+name = "one at a time: spans"
+file = "src/telemetry/otlp.cyr"
+suites = ["tls_burst"]
+old = '''
+fn _agnosai_otlp_post_e(e, doc: Str): i64 {
+    var url = load64(e + AGN_OTE_URL);
+    var a = load64(e + AGN_OTE_ARENA);
+    if (url == 0 || a == 0) { return 0; }
+    reset_via(a);
+    var h = sandhi_headers_new_a(a);
+    if (h != 0) {
+        sandhi_headers_add_a(a, h, "Content-Type", "application/json");
+        _agnosai_otlp_add_env_headers_a(a, h);
+        sandhi_http_post_opts_a(a, url, h, str_data(doc), str_len(doc), load64(e + AGN_OTE_OPTS));'''
+new = '''
+var _mutant_lock = mutex_new();
+fn _agnosai_otlp_post_e(e, doc: Str): i64 {
+    var url = load64(e + AGN_OTE_URL);
+    var a = load64(e + AGN_OTE_ARENA);
+    if (url == 0 || a == 0) { return 0; }
+    reset_via(a);
+    var h = sandhi_headers_new_a(a);
+    if (h != 0) {
+        sandhi_headers_add_a(a, h, "Content-Type", "application/json");
+        _agnosai_otlp_add_env_headers_a(a, h);
+        mutex_lock(_mutant_lock);
+        sandhi_http_post_opts_a(a, url, h, str_data(doc), str_len(doc), load64(e + AGN_OTE_OPTS));
+        mutex_unlock(_mutant_lock);'''
+
+[[mutant]]
+name = "one at a time: load tester"
+file = "src/tools/builtin/load_testing.cyr"
+suites = ["tls_burst"]
+old = '''
+fn _agnosai_lt_get(w, arena): i64 {
+    # Headers and options through the same arena: `sandhi_headers_new()` on the global bump was one
+    # permanent allocation per request, up to 100k a run.
+    var headers = sandhi_headers_new_a(arena);
+    var opts = sandhi_http_options_new_a(arena);
+    if (opts == 0) { return 0; }
+    sandhi_http_options_total_ms(opts, AGNOSAI_LT_REQUEST_TIMEOUT_MS);
+    sandhi_http_options_max_response_bytes(opts, AGNOSAI_LT_MAX_RESPONSE_BYTES);
+    sandhi_http_options_pool(opts, load64(w + AGN_LT_POOL));
+    return sandhi_http_get_opts_a(arena, str_data(load64(w + AGN_LT_URL)), headers, opts);
+}'''
+new = '''
+var _mutant_lock = mutex_new();
+fn _agnosai_lt_get(w, arena): i64 {
+    # Headers and options through the same arena: `sandhi_headers_new()` on the global bump was one
+    # permanent allocation per request, up to 100k a run.
+    var headers = sandhi_headers_new_a(arena);
+    var opts = sandhi_http_options_new_a(arena);
+    if (opts == 0) { return 0; }
+    sandhi_http_options_total_ms(opts, AGNOSAI_LT_REQUEST_TIMEOUT_MS);
+    sandhi_http_options_max_response_bytes(opts, AGNOSAI_LT_MAX_RESPONSE_BYTES);
+    sandhi_http_options_pool(opts, load64(w + AGN_LT_POOL));
+    mutex_lock(_mutant_lock);
+    var r = sandhi_http_get_opts_a(arena, str_data(load64(w + AGN_LT_URL)), headers, opts);
+    mutex_unlock(_mutant_lock);
+    return r;
+}'''

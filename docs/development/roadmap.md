@@ -6,9 +6,9 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.8.7 (2026-12-20).** No release is planned by number. What can ship now is what cyrius 6.7.24 brought
-and agnosai has not taken up ([Start here](#start-here)), then [After that](#after-that). The rest waits on another
-project, or on a decision of the user's.
+**Status as of 2.9.0 (2026-12-24).** No release is planned by number. Nothing agnosai started is left open: what cyrius
+6.7.24 brought is taken up, and so is the label for outside text. What can ship next is under [Start here](#start-here).
+The rest waits on another project, or on a decision of the user's.
 
 **Building and testing.** `cyrius build src/main.cyr build/agnosai`, `cyrius test tests`, `cyrius coverage --min 80`. A
 release goes through `scripts/gate.py`; [the guide to testing](../guides/testing.md) says how to read it, and
@@ -18,7 +18,7 @@ release goes through `scripts/gate.py`; [the guide to testing](../guides/testing
 given a number: it is listed under [*Waiting on another project*](#waiting-on-another-project), with its filed issue,
 and takes the next free release once the fix ships. A pin can move, but it moves here, on purpose. agnostic's roadmap
 leans on the minor lines (2.3 tools, 2.4 approvals and budgets, 2.5 the durable log, 2.6 MCP and A2A), so a line's
-theme does not change without telling it. It leans on nothing in 2.7 or 2.8.
+theme does not change without telling it. It leans on nothing from 2.7 on.
 
 ## What agnosai is
 
@@ -53,87 +53,91 @@ Carried from the Rust line as *goals*, not as comparisons: the Cyrius baseline s
 
 ## Start here
 
-### What cyrius 6.7.24 brought, and agnosai has not taken up yet
+Each of these can ship by itself, and none is needed by another. The first is worth the most.
 
-The pin moved to the last 6.7 release at 2.8.7, and sigil, sandhi and bayan with it. Each row below fixes something
-agnosai reported and still works round. The fixes are in. What is left is agnosai's half, and none of it is broken as it
-stands, but each row deletes code or a bound that no longer has a reason.
+### Have Anthropic keep a tool loop's prompt
 
-**One row, one change, in this order**: the deletions come first, because later rows are easier to measure without them.
-A row is done when its own test passes and its row is gone from here. The section is done when the table is empty and
-`scripts/gate.py` passes.
+A task with tools sends its whole transcript again on every turn, up to 17 times. Anthropic reads a part it has kept at a
+tenth of the price, and charges a quarter more to keep it. hoosh passes a top-level `cache_control` on
+since 2.13.0, to Anthropic and OpenRouter (its ADR 017), and leaves it to the client to ask. agnosai never does.
 
-| What agnosai gains | Fixed in | agnosai's half, and the test that says it is done |
-|---|---|---|
-| **A burst of TLS handshakes all succeeds** | sigil 3.14.0, by removing its crypto lanes | Delete `src/tls_permit.cyr` and the calls to it, which cap outbound https at 64 exchanges (ADR 033): in `src/guarded_fetch.cyr`, `src/llm/hoosh.cyr` (two), `src/telemetry/otlp.cyr`, `src/tools/agnos.cyr`, `src/tools/builtin/load_testing.cyr`, its include in `src/main.cyr` and its line in `cyrius.cyml`, then `tests/tls_permit.tcyr`, three other suites and `benches/orch.bcyr`. **Write the new test first**: more than 64 https exchanges at once, all answered. `tests/server_auth_lane_race.tcyr` does not show it, as it checks signatures on a hundred threads and never opens a TLS connection. The deletion takes public functions away (`agnosai_tls_permits_free` and others, which neither agnostic nor thoth calls), and ADR 033 needs an addendum |
-| **A stream leaves nothing behind when it ends** | cyrius 6.7.22, whose `chan_free` gives a channel back | Call it where a subscription, a topic's subscriber, a queued reply or an approval is done with (`src/server/sse.cyr`, `pubsub`, `inference_queue`, `approval`). None was ever freed. One of 256 places is mapped on its own now, so making it is 0.9 → 2.4 µs |
-| **An HTTP exchange leaves nothing behind** | sandhi 1.14.0 | Tighten the per-exchange bounds to 0: `tests/orch_crew_arena.tcyr`, `tools_agnos`, `tools_gate`, `telemetry_otlp`, `llm_hoosh` |
-| **A kept connection costs what a new one costs, or less** | sandhi 1.14.0 | Drop the load tester's third arena, and lower `_T_SANDHI_BYTES_PER_KEPT_REQUEST` in `tests/tools_builtin_load_testing.tcyr` |
-| **Accept a chunked request body** | sandhi 1.14.0, which hands the handler a decoded body with a `Content-Length` | A test that a chunked crew request is answered. One is, seen on the built server at 2.8.7 |
-| **Verify JWT keys over 4096 bits** | sigil 3.14.0, up to 8192 bits | Raise `AGNOSAI_JWT_MAX_MODULUS` from 512 to 1024 bytes, and the buffers it sizes in `src/server/auth.cyr`. A key that comes in a certificate stays at 4096 bits: sigil's certificate parser still refuses a longer one |
-| **Render a crew's log with bayan's own JSON writer** | bayan 1.11.2 | Drop `_agnosai_crew_log_value_a` and its string and word helpers from `src/crew_log.cyr`, and render with `bayan_json_v_build_a`, once a benchmark says it costs no more; `test_writer_matches_bayan` in `tests/orch_crew_log.tcyr` goes with them |
+- **How.** A field on the inference request (`src/llm/hoosh.cyr`), set for a request that carries tools
+  (`src/tool_loop.cyr`), from the first turn on.
+- **Done when** a test sees the field on every turn of a tool loop and on no request without tools, and the cost of a loop of
+  several turns is written down before and after, against the real provider, which needs the user's key.
 
-Two more, not from a row:
+### Let an agent say how much its model may write
 
-- Drop the `prctl` from `benches/helpers.cyr`'s `_b_level`, as cyrius keeps a thread's stack off huge pages since 6.7.23, and
-  record what crews that start threads cost: about a third less is expected. A server at rest should come under the 100 MB target
-  too: at 2.7.4 it holds 243 MB where huge pages are always on and 4 MB where they are off, all of it thread stacks.
-- Check each report agnosai filed again. One that still holds is for the user to commit in its project; one that is
-  fixed leaves this file.
+Every request asks for 4,096 tokens at most (`AGNOSAI_CREW_MAX_TOKENS`), and a model's thinking counts. Since 2.9.0 a task
+whose model spends them all before it answers fails and says so, and there is no setting that would help it.
 
-## After that
+- **How.** `max_tokens` on an agent, in the library, the crew request and a definition file, held to a sane range, with
+  today's number when it is not set.
+- **Done when** the request carries it, a wrong one is refused as an agent's other fields are (ADR 045), and it survives a
+  crew's log and a manifest.
 
-### Ask before a tool changes something, once outside text was read
+### Read and send MCP's own words for what a tool does
 
-A page or a file an agent reads can carry instructions. agnosai fences what a tool returns and scans it
-([ADR 029](../adr/029-the-tool-loop.md)), and a consumer's gate can refuse any call
-([ADR 025](../adr/025-a-tool-call-passes-a-consumers-gate.md)). But the scan is a guess: attacks written against a known
-detector got past most of twelve published defences more than 90 % of the time
-([study](https://arxiv.org/abs/2510.09023)). And nothing connects "this task has read outside text" with "it now wants
-to send, write or delete", so a gate cannot ask about it. agnosai owns the loop, so it is the one place that knows both.
+MCP tools carry `readOnlyHint` and `openWorldHint`, which say what `agnosai_tool_with_changes` and
+`agnosai_tool_with_outside_text` do ([ADR 048](../adr/048-ask-before-a-tool-changes-something-once-outside-text-was-read.md)).
+`/mcp` could send them with each tool it lists. Reading them from a remote server waits for bote's client, and what a remote
+server says of its own tools is a claim, not a promise.
 
-- **How.** One label per task: *has read outside text*. A tool declares two things about itself: that it returns text
-  from outside, and that it changes something. A tool that declares nothing is taken as doing both. When a task with the
-  label asks for a tool that changes something, the approval gate is asked, and with no gate the call is refused. This
-  is the simple form of a published scheme ([FIDES](https://learn.microsoft.com/en-us/agent-framework/agents/security));
-  [a survey of the patterns](https://arxiv.org/abs/2506.08837) has the reasons. It is coarse on purpose: once a task has
-  read a page, all that follows counts as untrusted.
-- **Where.** The two declarations go beside the other setters in `src/tools/native.cyr`. The label is set in
-  `_agnosai_tool_turn_deliver` and read in `_agnosai_tool_turn_approve` (`src/tool_loop.cyr`). A dependent task that is
-  handed the answer gets the label too (`src/handoff.cyr`, whose header says an answer is as untrusted as what went into
-  it). The crew's log must hold it (ADR 036), or a resumed task starts trusted.
-- **First step.** The declarations, the label and its log line, refusing nothing. That can ship as it is.
-- **Then the refusal, which needs the user's decision and an ADR.** Turned on by default it breaks a consumer whose
-  tools declare nothing, so it is an option, or it waits for a major release.
-- **Done when** a scripted model reads a page that tells it to call a tool that writes, and the call is refused with no
-  gate, asked about with one, and runs if the page was never read; a second task handed the first one's answer behaves
-  the same; a resumed task too; and taking the check out fails the test.
-- Sending the label on to daimon with a call waits for t-ron to have a policy for it (daimon's roadmap has the item).
+### Let a crew's deadline end the call it is waiting for
+
+A crew's `max_duration_secs` is read between calls, so a crew given one minute can wait eleven for a model that is slow (or
+for a gateway whose machine died with the request in hand), and
+one whose last answer comes late has completed. The time left could be the call's own limit (`_agnosai_hoosh_chat_a`, whose
+timeouts are the process's).
+
+- **It changes how a crew ends**, `failed`, `reason: timeout`, where it completed late, so it needs an entry under *Breaking*.
+- **Done when** a crew with one second and a gateway that never answers ends within two, in each mode, and says why.
+
+### Ask again while a gateway restarts
+
+A connection that fails is not tried again, so a crew that runs while hoosh restarts loses every task it starts meanwhile.
+It cannot simply be tried again: sandhi's `CONNECT` is a refused connection and also a gateway that took the whole prompt
+and then closed, which may have been paid for.
+
+- **How.** Tell the two apart, by opening the connection before the prompt is sent, and wait only for the first. No longer
+  than the crew's deadline, or a minute without one, with one log line that says it waits.
+- **Done when** a crew started while its gateway is down completes once it is up, and one whose gateway closes with the
+  prompt in hand is asked once.
 
 ## Waiting on another project
 
 None of this has a release number, and none of it holds a release above. Each takes the next free release once what it
 waits on ships.
 
-### One report still open
+### Reports still open
 
-**⚠ A filing is only visible upstream once it is committed and pushed in that project's repo**, and this one is not
-(looked for on bote's `main` on 2026-12-22): that is the user's to do.
+**⚠ A filing is only visible upstream once it is committed and pushed in that project's repo.** That is the user's to do.
+Checked on 2026-12-24.
 
 | What agnosai would do | Waits on | Issue | agnosai's half, once it ships |
 |---|---|---|---|
 | **Offer a model the tools of a remote MCP server** | bote has no MCP client, **and its roadmap lists one as a non-goal**, so this needs a decision first (*Decisions for the user*) | bote `docs/development/issues/2026-11-07-agnosai-no-mcp-client-to-call-a-hosts-tools.md`, ⚠ **written 2026-11-07, not committed** | Register each remote tool with `agnosai_tool_new`: the registry and the loop need nothing else (ADR 029, rule 4) |
+| **Drop the words that mark a model as no chat model** (ADR 030) | hoosh 3.0.1 compares its own words case-sensitively (`src/lib/catalog.cyr:360-394`), so `Qwen/Qwen3-Embedding-0.6B` is listed with no `kind` | ⚠ **Not filed.** The text is in [`issues/to-file/`](issues/to-file/) | Delete `_agnosai_model_is_chat` and its words |
+| **Give back all a load test used** | sandhi's connection pool has no call that ends it, so three small blocks a simulated user stay after each run | ⚠ **Not filed.** The text is in [`issues/to-file/`](issues/to-file/) | One call where `src/tools/builtin/load_testing.cyr` closes a user's pool |
+
+hoosh also asks a provider four times about a `429` whose code is `insufficient_quota` (`src/lib/types.cyr:386-391`), which no
+second call can change. agnosai asks it once. That is in the same text.
 
 bayan's refusals of block scalars, flow mappings, anchors and tags are deliberate (its ADR 0008), so that is a scope
 request to raise only if a definition file needs one, and it is not owed.
 
-### Send a task's output schema to the provider: waits for hoosh to carry `response_format`
+### Send the label for outside text to daimon
+
+A tool that daimon runs could be told that the task asking has read outside text. That waits for t-ron to have a policy for
+it (daimon's roadmap has the item).
+
+### Send a task's output schema to the provider: waits for hoosh 3.1.0
 
 A task's `output_schema` is written into its prompt (`_agnosai_crew_user_message_a` in
 `src/orchestrator/crew_runner.cyr`) and the answer is checked afterwards, at the top level only: its type and its
 required keys. A bad answer costs up to two more calls (`AGNOSAI_MAX_VALIDATION_RETRIES`). The large providers can hold
-a model to a schema while it writes, but hoosh drops the field on chat requests today. The item is on its side first;
-agnosai is who asks for it.
+a model to a schema while it writes, but hoosh drops the field on chat requests today. `response_format` is planned for its
+3.1.0.
 
 - **agnosai's half.** A schema field on the inference request (`AgnosaiInferenceReqOff` in `src/llm/hoosh.cyr`), set by
   the crew runner from `agnosai_task_output_schema`. Keep the prompt text and the check: a local model may ignore the
@@ -154,7 +158,8 @@ agnosai is who asks for it.
 | Decision | Needed by | Where it stands |
 |---|---|---|
 | **Who owns the MCP client: bote, or agnosai and agnostic?** | Before remote MCP tools | bote's roadmap lists an MCP client as a non-goal (`docs/development/roadmap.md:206`), its own consumer audit lists it as a gap daimon and thoth want (G10), and agnosai and agnostic settled on 2026-10-07 that it is bote's. The bote filing above states all three. Everything but that one line of bote's roadmap agrees, and bote already has the wire types and both transports, so the recommendation is to strike the line |
-| **Require hoosh 2.10.2 or newer?** | Any time | It would drop three workarounds for older gateways. `_agnosai_hoosh_detail_a`'s raw scan of an error body that is not JSON. `_AGN_CAT_REREAD_MS`'s ration on re-reading the catalog, which 2.3.3 also applies to a task with tools on a list where nothing takes them: hoosh 2.10.2 holds the catalog's body, so a GET no longer grows its heap. And `_agnosai_model_is_chat`'s twelve words, which on 2.10.2 only repeat what hoosh already did (ADR 030's addendum). ADR 030's price rule stays either way, for models hoosh has no row for. **Since 2.3.8 the floor would be 2.10.3**: a chat call sends `traceparent`, and a gateway before 2.10.3 takes its parent-id as its own span id, repeating the chat span's in one trace (ADR 023's 2.3.8 addendum). **An agent on Claude 4.7 or later needs hoosh 2.13.1**, the first that leaves out the `temperature` those models refuse; its CHANGELOG says that was not tried against the real API |
+| **Ask before a tool changes something, by default?** | Before a 3.0 | `AGNOSAI_ASK_AFTER_OUTSIDE_TEXT` is off (ADR 048). On, every crew whose tools have not said what they do waits for a reviewer, or has its calls refused, which is every consumer's tools today. It is the safer default, and a breaking one. agnostic would first say of each of its tools whether it reads or changes anything |
+| **Refuse an address by what its name resolves to?** | Any time | The SSRF guard reads the address written in a URL and does not resolve a name, an accepted risk since ADR 025. It weighs more since 2.9.0: an A2A `callback_url` is its sender's to choose, and callbacks go out now. Refusing every private address would also refuse a receiver reached by its service name on a private network, `http://agnostic:8000/…`, so it needs a setting for those. A name that answers differently the second time it is asked would still get past, unless the address that was checked is the one dialled |
 | **Make CI's Lockfile step fail on a drifted lock (`cyrius deps --locked`)?** | Any time | `CLAUDE.md` has CI resolve the lock rather than audit a committed one. Since cyrius 6.7.6 a plain local `cyrius deps` writes the same 8-pin lock CI does, so `--locked` would now catch a tag that moved upstream. Adopting it changes the policy that file states |
 | **Should the server run crews for tenants?** | Before the server takes requests for more than one party | 2.4.1 gave the orchestrator tenants (ADR 033), and agnostic, which has its own, can name one per crew. The server has none: who a request runs for would have to come from its JWT, which says nothing of a tenant today, and a tenant registry would need configuring. Until then, each server's crews share its per-crew budget and its turns |
 | **Note the 2.1.5 exception in the CHANGELOG, or change its policy line?** | Any time | `CHANGELOG.md:6` claims Semantic Versioning, but 2.1.5 shipped a `### Breaking` section under a patch number (*Settled decisions*) and neither says so |
@@ -206,7 +211,7 @@ lives.
   [`adding-wasm-tools.md`](../guides/adding-wasm-tools.md).
 - **No history rewrite for `probe_key_tmp.pem`** (2026-08-10). The deleted test key stays reachable in `bb76e67`. It
   was generated locally for a probe and never a credential; rewriting `main` costs more than it saves. `.gitignore`
-  carries `*.pem` / `*.key`. `state.md`, *Known issues*, item 0.
+  carries `*.pem` / `*.key`. [`traps.md`](traps.md), *Known, and left as it is*.
 - **Trace context is threaded explicitly, not thread-local** (2026-10-03). agnosai passes span contexts down its call
   path and never reads sakshi's process-global trace id: `thread_create` gives each worker a zeroed TLS block,
   agnostic's crews run on a detached thread, and `thread_local_get` faults on a main thread with no block.
@@ -248,6 +253,8 @@ lives.
   agnosai's tool registry; neither agnosai nor agnostic carries its own MCP client. bote is the ecosystem's MCP layer,
   built so that apps stop implementing MCP each for themselves. Recorded in agnostic's `roadmap.md` (*Settled
   decisions*) the same day. ⚠ **bote's roadmap disagrees** (*Decisions for the user*).
+- **The gateway is hoosh 3.0.1 or newer** (2026-12-24, the user: 2.9.0 moves to hoosh 3.0). What older gateways needed is
+  gone. [ADR 047](../adr/047-the-gateway-is-hoosh-3-and-says-what-went-wrong.md).
 - **The roadmap is by release, in plain words, and blocked work never goes first** (2026-11-07, the user). No item
   codes: a release says what it does. A release holds only work that can ship now, and work waiting on another project
   goes under *Waiting on another project* with its filed issue, until the fix ships.
@@ -258,14 +265,23 @@ lives.
   schema is the provider's job, through hoosh (*Waiting on another project*).
 - **An interpreter for plans a model writes**, which keeps data and instructions apart by construction
   ([CaMeL](https://arxiv.org/abs/2503.18813)). It solved 77 % of its benchmark's tasks where the undefended agent solved
-  84 %, and it is a second engine. The label above does the part that matters most.
+  84 %, and it is a second engine. The label for outside text (ADR 048) does the part that matters most.
 
 ## Small corrections to make
 
-- `docs/development/state.md` is 3,716 lines, most of it the history of past releases. It should be a page: version,
-  pins, test counts, open problems. The CHANGELOG has the rest.
-- `docs/development/threat-model.md`, the row on cost runaway, says only `max_duration_secs` is enforced and points at a
-  roadmap item. Token and cost budgets are enforced since 2.4.1 (ADR 033).
+- `agnosai_task_with_agent` says it assigns an agent to a task, and no run reads it: the scorer picks. Either a run honours
+  it, or its comment says it is only kept. The Rust line had the same.
+- `src/telemetry/otlp.cyr` writes JSON strings with helpers of its own (`_agnosai_otlp_putc_a`, `_agnosai_otlp_json_str_a`),
+  whose comment says to delete them once cyrius has `str_builder_putc_a` and `str_builder_add_json_str_a`. It has both since
+  6.7.21. Measure first: the second was two to three times slower than the crew log's.
+- **A stop waits out its 25 s when a reviewer is being waited for**, as the wait does not look at the stop
+  (`src/orchestrator/approval.cyr`). Rejecting at the stop would end the crew in order, and its log could resume it.
+- **A stream that starts between a crew's last event and its end** gets `connected` and then the end, with neither the event nor
+  an error (`src/server/routes/sse.cyr`). It could say how the crew ended, which the registry knows.
+- `agnosai_pubsub_publish` leaves each message, and the parts it splits a topic into, on the heap that never frees. Nothing in
+  the server publishes, so this is a library caller's.
+- The output filter misses a key right after a control character that JSON writes as `\b`, `\f` or `\u0001`, when it is
+  given the JSON as text (`src/server/output_filter.cyr`). `\n`, `\r` and `\t` are known.
 
 ## Out of scope
 
@@ -288,7 +304,7 @@ onto majra.
 
 ## Item codes in older text
 
-Releases before 2.3.2 named items by code, and older comments, ADRs and `state.md` still cite them. This only maps a
+Releases before 2.3.2 named items by code, and older comments and ADRs still cite them. This only maps a
 code to where its work is now. Nothing new gets one.
 
 ⚠ **Three release numbers moved at 2.3.3.** Confinement left *Waiting on another project* when kavach 3.14.7 shipped,
@@ -305,13 +321,13 @@ then, in the CHANGELOG, `state.md` and five benchmark headers, means 2.7.2 where
 | B5 | shipped in 2.7.0, `personality` (ADR 043) |
 | B6 | shipped in 2.4.1, budgets and caps (ADR 033) |
 | B7 | shipped in 2.6.2, the tracing export (ADR 042); its items 8 and 9 in 2.3.0 |
-| B8 | shipped in 2.6.1, server edges (ADR 041); RSA over 4096 bits is a row of *Start here* |
+| B8 | shipped in 2.6.1, server edges (ADR 041); RSA over 4096 bits in 2.9.0 |
 | B9, B32 | shipped in 2.3.5, WASM tools (ADR 019's 2.3.5 addendum) |
 | B10, B11 | shipped in 2.3.7, JSON forms and log fields |
 | B12, B14 | shipped in 2.7.2, tests and benchmarks |
 | B13, B36 | shipped in 2.3.6, network tools |
 | B15 | shipped: `StateStore` in 2.5.0 (ADR 036), the rest in 2.7.4 |
-| B16 | chunked request bodies (a row of *Start here*) |
+| B16 | chunked request bodies, read since 2.8.7 |
 | B18, B20, B27 | shipped in 2.7.3, benchmark levels |
 | B25 | shipped in 2.6.1, server edges |
 | B34 | shipped in 2.7.4 |
@@ -319,7 +335,7 @@ then, in the CHANGELOG, `state.md` and five benchmark headers, means 2.7.2 where
 | B35, B40 | shipped: confinement in 2.3.4 (ADR 031), and B40's WASM half in 2.3.3 with kavach 3.14.7 |
 | B37 | shipped in 2.4.0, the crew lifecycle (ADR 032) |
 | B38 | shipped in 2.5.1, the server's own crews in arenas |
-| B39 | an HTTP exchange leaves nothing behind (a row of *Start here*) |
+| B39 | an HTTP exchange leaves nothing behind, since 2.9.0 |
 | B41 | shipped in 2.3.2 |
 | C | the rows of *Waiting on another project* |
 | D1–D9, F7 | *Settled decisions* and *Decisions for the user*, by their titles |

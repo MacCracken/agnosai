@@ -1,0 +1,282 @@
+# =========================================================================
+# hoosh_error — what a failed chat call says, and how it is read back (ADR 047).
+#
+# **Port-local. No oracle counterpart.** The Rust line's gateway was a library, and its errors were an enum.
+#
+# A chat call answers 0 or an error's text, and that text is what a task's `output` and `error` hold. The retry loop
+# and the model's re-selection both have to know what kind of failure it was, and through 2.8.7 they looked for words
+# and numbers anywhere in it. So a provider's prose decided: a refused request whose message named a model with `500`
+# in its id, or a limit of 4290 tokens, was sent three more times, and could not have worked.
+#
+# hoosh 3.0 says what a failure is: the status is the provider's own where the client can mend it, and every body has
+# a `code`. Both go at the front of the text, in this module's words, and only what stands there is read:
+#
+#   hoosh returned HTTP 429 (rate_limit_exceeded, upstream, retry after 20 s): <what the provider said>
+#
+# `upstream` says a 429 is a provider's, and not hoosh's own limit: the two are asked again differently
+# (`agnosai_hoosh_error_retried`).
+#
+# ⚠ **Nothing after the first `: ` is ever read**, as a provider wrote it. And a code goes in only if it is a plain
+# word (`_agnosai_hoosh_code_ok`), so a body cannot write the rest of the front for us.
+# =========================================================================
+
+# How every answer that is not a 2xx begins. 20 bytes, with the three digits of the status after them.
+var _AGN_HERR_FRONT = "hoosh returned HTTP ";
+var _AGN_HERR_FRONT_LEN = 20;
+
+# The most of a `code` that is kept, in bytes. hoosh's longest is 24.
+var _AGN_HERR_CODE_MAX = 40;
+
+# The most seconds a Retry-After may name, by its digits: 7, as hoosh takes them.
+var _AGN_HERR_RETRY_DIGITS = 7;
+
+# Whether `code` is a word such as hoosh writes: 1 to 40 of `a-z`, `0-9` and `_`.
+fn _agnosai_hoosh_code_ok(code: Str): i64 {
+    var n = str_len(code);
+    if (n == 0 || n > _AGN_HERR_CODE_MAX) { return 0; }
+    var d = str_data(code);
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(d + i);
+        var ok = 0;
+        if (c >= 97 && c <= 122) { ok = 1; }
+        if (c >= 48 && c <= 57) { ok = 1; }
+        if (c == 95) { ok = 1; }
+        if (ok == 0) { return 0; }
+    }
+    return 1;
+}
+
+# The most seconds a Retry-After may name, as a number.
+var _AGN_HERR_RETRY_MAX = 9999999;
+
+# The seconds from `now`, in seconds since 1970, to `v`, a header's date such as `Wed, 21 Oct 2026 07:28:00 GMT`: 0 for
+# one that is past, and -1 for anything else.
+fn _agnosai_hoosh_date_secs(v, now): i64 {
+    if (strlen(v) != 29) { return 0 - 1; }
+    if (memeq(v + 3, ", ", 2) == 0 || memeq(v + 7, " ", 1) == 0 || memeq(v + 25, " GMT", 4) == 0) { return 0 - 1; }
+    var months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    var m = 0;
+    while (m < 12 && memeq(months + m * 3, v + 8, 3) == 0) { m = m + 1; }
+    if (m == 12) { return 0 - 1; }
+    # `21 10 2026 07:28:00`, which chrono reads.
+    var b[24];
+    memcpy(&b, v + 5, 2);
+    store8(&b + 2, 32);
+    store8(&b + 3, 48 + (m + 1) / 10);
+    store8(&b + 4, 48 + (m + 1) % 10);
+    memcpy(&b + 5, v + 11, 14);
+    store8(&b + 19, 0);
+    var at = dt_strptime(&b, "%d %m %Y %H:%M:%S");
+    if (at == 0 - 1) { return 0 - 1; }
+    var left = dt_epoch_secs(at) - now;
+    if (left < 0) { return 0; }
+    if (left > _AGN_HERR_RETRY_MAX) { return _AGN_HERR_RETRY_MAX; }
+    return left;
+}
+
+# The seconds a `Retry-After` header names, a C string, or -1 for none. hoosh passes on a provider's as it came, and it
+# may be a date (2.9.0).
+fn agnosai_hoosh_retry_after_secs(v): i64 {
+    return agnosai_hoosh_retry_after_secs_at(v, clock_epoch_secs());
+}
+
+# `agnosai_hoosh_retry_after_secs` with the time it is, in seconds since 1970.
+fn agnosai_hoosh_retry_after_secs_at(v, now): i64 {
+    if (v == 0) { return 0 - 1; }
+    var dated = _agnosai_hoosh_date_secs(v, now);
+    if (dated >= 0) { return dated; }
+    var n = 0;
+    var secs = 0;
+    while (load8(v + n) != 0) {
+        var c = load8(v + n);
+        if (c < 48 || c > 57) { return 0 - 1; }
+        n = n + 1;
+        if (n > _AGN_HERR_RETRY_DIGITS) { return 0 - 1; }
+        secs = secs * 10 + c - 48;
+    }
+    if (n == 0) { return 0 - 1; }
+    return secs;
+}
+
+# The text of an answer that is not a 2xx, in allocator `a`. `type` and `code` are the body's `error.type` and
+# `error.code`, or 0. `retry_secs` is its Retry-After, or -1. `detail` is the body's `error.message`, or 0.
+fn agnosai_hoosh_error_text_a(a, status, type, code, retry_secs, detail): Str {
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, _AGN_HERR_FRONT);
+    str_builder_add_int_a(a, sb, status);
+    var coded = 0;
+    if (code != 0) { coded = _agnosai_hoosh_code_ok(code); }
+    var upstream = 0;
+    if (status == 429 && coded == 1 && type != 0) { upstream = str_eq_cstr(type, "upstream_error"); }
+    if (coded == 1 || retry_secs >= 0) {
+        str_builder_add_cstr_a(a, sb, " (");
+        if (coded == 1) { str_builder_add_a(a, sb, code); }
+        if (upstream == 1) { str_builder_add_cstr_a(a, sb, ", upstream"); }
+        if (retry_secs >= 0) {
+            if (coded == 1) { str_builder_add_cstr_a(a, sb, ", "); }
+            str_builder_add_cstr_a(a, sb, "retry after ");
+            str_builder_add_int_a(a, sb, retry_secs);
+            str_builder_add_cstr_a(a, sb, " s");
+        }
+        str_builder_add_cstr_a(a, sb, ")");
+    }
+    if (detail != 0) {
+        str_builder_add_cstr_a(a, sb, ": ");
+        str_builder_add_a(a, sb, detail);
+    }
+    return str_builder_build_a(a, sb);
+}
+
+# The HTTP status `err` begins with, or 0 for a text that is not `agnosai_hoosh_error_text_a`'s.
+fn agnosai_hoosh_error_status(err: Str): i64 {
+    if (err == 0) { return 0; }
+    var n = str_len(err);
+    if (n < _AGN_HERR_FRONT_LEN + 3) { return 0; }
+    var d = str_data(err);
+    if (memeq(d, _AGN_HERR_FRONT, _AGN_HERR_FRONT_LEN) == 0) { return 0; }
+    var status = 0;
+    for (var i = _AGN_HERR_FRONT_LEN; i < _AGN_HERR_FRONT_LEN + 3; i = i + 1) {
+        var c = load8(d + i);
+        if (c < 48 || c > 57) { return 0; }
+        status = status * 10 + c - 48;
+    }
+    # What follows is a space, a colon, or nothing: a fourth digit is no status.
+    if (n > _AGN_HERR_FRONT_LEN + 3) {
+        var next = load8(d + _AGN_HERR_FRONT_LEN + 3);
+        if (next != 32 && next != 58) { return 0; }
+    }
+    return status;
+}
+
+# Where the words in the brackets of `err` begin, with how many bytes they are through `out_len`, or 0 when there are
+# none.
+fn _agnosai_hoosh_error_brackets(err: Str, out_len): i64 {
+    store64(out_len, 0);
+    if (agnosai_hoosh_error_status(err) == 0) { return 0; }
+    var d = str_data(err);
+    var n = str_len(err);
+    var at = _AGN_HERR_FRONT_LEN + 3;
+    if (at + 2 > n) { return 0; }
+    if (load8(d + at) != 32 || load8(d + at + 1) != 40) { return 0; }
+    at = at + 2;
+    var end = at;
+    while (end < n && load8(d + end) != 41) { end = end + 1; }
+    if (end >= n) { return 0; }
+    store64(out_len, end - at);
+    return d + at;
+}
+
+# Whether `err` has the code `code`, a C string: `model_not_found`, `rate_limit_exceeded` and the rest of hoosh's.
+fn agnosai_hoosh_error_is(err: Str, code): i64 {
+    var len: i64[1];
+    var p = _agnosai_hoosh_error_brackets(err, &len);
+    if (p == 0) { return 0; }
+    var want = strlen(code);
+    if (load64(&len) < want) { return 0; }
+    if (memeq(p, code, want) == 0) { return 0; }
+    # The whole word: what follows is the end, or `, upstream`, or `, retry after`.
+    if (load64(&len) == want) { return 1; }
+    if (load8(p + want) == 44) { return 1; }
+    return 0;
+}
+
+# Whether `err` has a code at all, which every answer of hoosh 3.0's has, and a proxy's in front of it has not.
+fn agnosai_hoosh_error_coded(err: Str): i64 {
+    var len: i64[1];
+    var p = _agnosai_hoosh_error_brackets(err, &len);
+    if (p == 0) { return 0; }
+    # `retry after` alone has a space in it, where a code has none before its end or its comma.
+    for (var i = 0; i < load64(&len); i = i + 1) {
+        var c = load8(p + i);
+        if (c == 44) { return 1; }
+        if (c == 32) { return 0; }
+    }
+    return 1;
+}
+
+# Whether `err` is a provider's rate, and not hoosh's own limit: 1 or 0.
+fn _agnosai_hoosh_error_upstream(err: Str): i64 {
+    var len: i64[1];
+    var p = _agnosai_hoosh_error_brackets(err, &len);
+    if (p == 0) { return 0; }
+    var words = ", upstream";
+    var wn = strlen(words);
+    for (var i = 0; i + wn <= load64(&len); i = i + 1) {
+        if (load8(p + i) == 44) { return memeq(p + i, words, wn); }
+    }
+    return 0;
+}
+
+# How long `err` says to wait before asking again, in milliseconds, or -1 when it does not say.
+fn agnosai_hoosh_error_retry_after_ms(err: Str): i64 {
+    var len: i64[1];
+    var p = _agnosai_hoosh_error_brackets(err, &len);
+    if (p == 0) { return 0 - 1; }
+    var n = load64(&len);
+    var words = "retry after ";
+    var wn = strlen(words);
+    for (var i = 0; i + wn < n; i = i + 1) {
+        if (memeq(p + i, words, wn) == 1) {
+            var secs = 0;
+            var at = i + wn;
+            while (at < n && load8(p + at) >= 48 && load8(p + at) <= 57) {
+                secs = secs * 10 + load8(p + at) - 48;
+                at = at + 1;
+            }
+            return secs * 1000;
+        }
+    }
+    return 0 - 1;
+}
+
+# Whether asking again could work, for an answer of `agnosai_hoosh_error_text_a`'s: 1 or 0, or -1 for any other text.
+#
+# The status decides, and the code where the status says two things. A 429 is a rate that will pass, or money or a
+# token pool that is used up and will not. A 502 is a provider that is unwell, or hoosh's own key or credit there.
+# Whatever else is a 4xx is about the request, and the same request again is the same answer.
+#
+# ⚠ **A 504 is not repeated.** The provider was given the whole prompt and said nothing for five minutes. hoosh asks
+# such a one once, as every more is paid for again, and that reason is as good here.
+fn agnosai_hoosh_error_retryable(err: Str): i64 {
+    var status = agnosai_hoosh_error_status(err);
+    if (status == 0) { return 0 - 1; }
+    if (status == 429 || status == 502) {
+        if (agnosai_hoosh_error_is(err, "insufficient_quota") == 1) { return 0; }
+        if (agnosai_hoosh_error_is(err, "budget_exceeded") == 1) { return 0; }
+        if (agnosai_hoosh_error_is(err, "upstream_auth_failed") == 1) { return 0; }
+        return 1;
+    }
+    if (status == 408 || status == 500 || status == 503) { return 1; }
+    return 0;
+}
+
+# How many more times a call is made once hoosh has given up on a provider.
+var AGNOSAI_HOOSH_RETRIES = 1;
+
+# Whether hoosh has asked the provider again itself, and given up, before it answered `err`: 1 or 0.
+#
+# It makes four attempts at whatever may pass, so agnosai's own four on top made sixteen of a provider that is down,
+# over twenty seconds. One with a Retry-After too: hoosh waits a provider's out itself, up to half a minute, and hands
+# the header on with what it gave up on.
+#
+# ⚠ **Not its own limit.** A route's `rate_limit` is refused at once, with a Retry-After that says when *one* more call
+# passes. Eight crews that meet it together all come back then and one gets through, so with a single repeat the rest
+# failed: one of eight completed, against four with the config's three.
+fn agnosai_hoosh_error_retried(err: Str): i64 {
+    var status = agnosai_hoosh_error_status(err);
+    if (status == 408 || status == 502) { return 1; }
+    if (status != 429) { return 0; }
+    if (agnosai_hoosh_error_retry_after_ms(err) < 0) { return 1; }
+    return _agnosai_hoosh_error_upstream(err);
+}
+
+# Whether a chat failure says the id does not exist, as opposed to the gateway or the provider being unwell (ADR 030).
+# `err` is what `agnosai_hoosh_chat_in` returned.
+#
+# hoosh answers 404 `model_not_found` both when no route matches the id and when a provider has retired it. Any other
+# 404 is about something else: a base URL with a path hoosh does not serve is `not_found`.
+fn agnosai_hoosh_refused_model(err: Str): i64 {
+    if (agnosai_hoosh_error_status(err) != 404) { return 0; }
+    if (agnosai_hoosh_error_coded(err) == 0) { return 1; }
+    return agnosai_hoosh_error_is(err, "model_not_found");
+}

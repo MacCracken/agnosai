@@ -59,7 +59,7 @@ Regenerate rather than hand-edit — this index read _"No ADRs yet"_ until
 | [030](030-a-model-comes-from-the-gateways-catalog.md) | A model comes from the gateway's catalog, not from a name agnosai carries | Accepted |
 | [031](031-confine-the-process-and-python-tiers-in-agnosais-spawner.md) | Confine the process and Python tiers in agnosai's spawner, with kavach's primitives | Accepted |
 | [032](032-the-crew-lifecycle-is-one-state-machine.md) | The crew lifecycle is one state machine, numbered, with the approval gate in it | Accepted — shipped in 2.4.0; its batches are a sliding window since 2.4.1 (033) |
-| [033](033-budgets-caps-and-crew-concurrency-are-enforced.md) | Budgets, caps and crew concurrency are enforced | Accepted — shipped in 2.4.1 |
+| [033](033-budgets-caps-and-crew-concurrency-are-enforced.md) | Budgets, caps and crew concurrency are enforced | Accepted — shipped in 2.4.1; its cap on outbound TLS is gone since 2.9.0 |
 | [034](034-a-dependent-task-is-handed-its-dependencies-answers.md) | A dependent task is handed its dependencies' answers, as data | Accepted — shipped in 2.4.2 |
 | [035](035-a-manager-assigns-its-workers-and-writes-the-crews-answer.md) | A manager assigns its workers and writes the crew's answer | Accepted — shipped in 2.4.3 |
 | [036](036-a-crew-keeps-a-log-and-resumes-from-it.md) | A crew keeps a log, and resumes from it | Accepted — shipped in 2.5.0 |
@@ -73,6 +73,8 @@ Regenerate rather than hand-edit — this index read _"No ADRs yet"_ until
 | [044](044-a-tasks-hints-rank-its-agents-and-the-model-is-not-shown-them.md) | A task's hints rank its agents, and the model is not shown them | Accepted — shipped in 2.8.0 |
 | [045](045-a-crew-request-is-run-as-it-reads-or-refused.md) | A crew request is run as it reads, or refused | Accepted — shipped in 2.8.4 |
 | [046](046-the-output-filter-replaces-tokens-not-words.md) | The output filter replaces tokens, not the words around them | Accepted — shipped in 2.8.7 |
+| [047](047-the-gateway-is-hoosh-3-and-says-what-went-wrong.md) | The gateway is hoosh 3.0.1 or newer, and agnosai reads what it says | Accepted — shipped in 2.9.0 |
+| [048](048-ask-before-a-tool-changes-something-once-outside-text-was-read.md) | Ask before a tool changes something, once outside text was read | Accepted — shipped in 2.9.0 |
 
 ADRs 001-005 predate the current heading convention (`ADR-00N: Title` rather
 than `00N — Title`). The headings are left as written — renumbering accepted

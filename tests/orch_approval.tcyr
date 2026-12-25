@@ -239,6 +239,42 @@ fn main() {
       "nobody answering rejects when the gate's wait runs out");
     assert_eq(load64(&why), AGNOSAI_APPROVAL_REASON_TIMEOUT, "saying timeout");
 
+    # --- 2.9.0: ending a wait frees its channel, and loses nothing on the way ---
+    # A decision that lands between a wait's last look and its end. A reviewer was told it arrived.
+    var eg = agnosai_approval_gate_with_timeout(0);
+    var ech = agnosai_approval_request(eg, str_from("e-1"));
+    assert_eq(agnosai_approval_submit_decision(eg, str_from("e-1"), AGNOSAI_APPROVAL_APPROVED), 1,
+      "a decision arrives");
+    assert_eq(_agnosai_approval_finish(eg, ech, str_from("e-1")), AGNOSAI_APPROVAL_APPROVED + 1,
+      "and the end of the wait has it");
+    ech = agnosai_approval_request(eg, str_from("e-1"));
+    assert_eq(_agnosai_approval_finish(eg, ech, str_from("e-1")), 0, "with none, it has nothing");
+    assert_eq(agnosai_approval_gate_pending_count(eg), 0, "and the request is withdrawn");
+
+    # Two waits for one task: the first gives up on its own request, not on the one that replaced it.
+    var sg = agnosai_approval_gate_with_timeout(60000);
+    var sold = agnosai_approval_request(sg, str_from("s-1"));
+    var snew = agnosai_approval_request(sg, str_from("s-1"));
+    store64(flag, 1);
+    assert_eq(agnosai_approval_wait_until(sg, sold, str_from("s-1"), flag, 0, &why), AGNOSAI_APPROVAL_REJECTED,
+      "a cancelled crew's wait ends");
+    assert_eq(load64(&why), AGNOSAI_APPROVAL_REASON_CANCELLED, "saying cancelled");
+    assert_eq(agnosai_approval_submit_decision(sg, str_from("s-1"), AGNOSAI_APPROVAL_APPROVED), 1,
+      "and the newer request can still be decided");
+    assert_eq(agnosai_approval_wait_until(sg, snew, str_from("s-1"), 0, 0, &why), AGNOSAI_APPROVAL_APPROVED,
+      "which its own wait reads");
+    store64(flag, 0);
+
+    # The ids listed are the caller's: the gate's own go when their tasks are decided.
+    var lg = agnosai_approval_gate_with_timeout(0);
+    # In poison mode, so that what the gate frees is filled and a borrowed id would read as that.
+    fl_poison_enable();
+    var lch = agnosai_approval_request(lg, str_from("l-1"));
+    var mine: Str = vec_get(agnosai_approval_gate_pending_tasks(lg), 0);
+    agnosai_approval_wait_for_decision(lg, lch, str_from("l-1"));
+    fl_poison_disable();
+    assert(str_eq(mine, str_from("l-1")) == 1, "a listed id outlives its request");
+
     var ar = arena_allocator(4096);
     var areq = agnosai_approval_request_new(str_from("t-a"), str_from("out"), AGNOSAI_RISK_HIGH, str_from("k"));
     var av_before = alloc_used();

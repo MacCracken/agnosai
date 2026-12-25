@@ -57,7 +57,7 @@ byte-for-byte, **verify against hoosh** rather than trusting the enum.
 
 ## Why the gateway seam exists
 
-hoosh is a binary, not a library, so it cannot be `include`d — it is consumed
+hoosh is a server, and is consumed
 over HTTP. That is stated at the top of `src/llm/hoosh.cyr`. The seam is what
 keeps vendor churn out of this repo entirely: agnosai has never needed a change
 to gain a vendor.

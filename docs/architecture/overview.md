@@ -71,6 +71,9 @@ and in `orchestrator/scoring` (ADR 043).
 caller's, and whoever called that reader adds where it was, so `risk is not low, medium or high` becomes `task 3: risk is …`. The crew
 and agent routes put it in their answer and their log.
 
+2.9.0 added `hoosh_error`: what a failed call to the gateway says, written and read in one place. The status, hoosh's own word for it and
+its `Retry-After` go at the front of the text, and only that decides whether a call is made again (ADR 047).
+
 2.8.6 added `task_hint`: the six things a task can ask of its agent, and the one check of each, which the crews route, a `Crew` manifest
 and a library caller all ask. The names and the lookups of a trait and a group were the scorer's, and the scorer uses them from there.
 
@@ -106,8 +109,7 @@ CrewRunner::new(spec), with a budget tracker under its tenant's
     │   ├── score_agent() → rank agents by suitability (5-factor weighted)
     │   ├── pick_best_agent() → assign highest-scoring agent
     │   └── execute_task() → LLM inference via hoosh, each call checked against
-    │       the task's, crew's and tenant's budgets first, and its https exchange
-    │       one of 64 TLS permits (ADR 033)
+    │       the task's, crew's and tenant's budgets first (ADR 033)
     │       ├── model (ADR 030): the agent's own, else the operator's for its
     │       │   tier, else the tier's in hoosh's catalog, else the task fails
     │       └── tool loop (ADR 029): while the model asks for the tools its agent
@@ -193,12 +195,10 @@ surface the explanation on its plan route (`?explain=selection`) when it re-pins
 ### Pub/Sub
 
 - Topic-based with wildcard patterns: `*` (one segment), `#` (zero or more)
-- One bounded channel per subscription pattern. ⚠ Not `tokio::sync::broadcast` —
-  the port has no tokio. majra's relay backs it, and since majra 2.6.5 the
-  capacity a caller asks for is the capacity it gets (it was hardcoded to 256
-  before that). A full ring **drops** rather than blocking the sender, matching
-  `broadcast::send`, which never blocks and reports `Lagged` to a slow receiver.
-- `DashMap` for concurrent subscription management
+- One bounded channel per subscriber, 256 messages deep. A full one **drops** its oldest
+  rather than blocking the publisher (`src/chan_lossy.cyr`).
+- A subscriber leaves with `agnosai_pubsub_unsubscribe`, reads what was still queued, and
+  gives the channel back with `agnosai_pubsub_release` (2.9.0).
 
 ## Configuration
 
@@ -223,18 +223,5 @@ has no tier aliases, and the word would be sent as it stands.
 
 ## Binary Distribution
 
-Single static binary via release profile:
-
-```toml
-[profile.release]
-opt-level = 2
-lto = "fat"
-strip = true
-panic = "abort"
-codegen-units = 1
-```
-
-| Target | Size (est.) | Boot | Memory |
-|--------|-------------|------|--------|
-| `agnosai` (full) | ~15-25 MB | <2s | 50-150 MB |
-| Compare: Agnostic v1 | ~1.5 GB | 15-30s | 300-500 MB |
+One static binary with no libc, built by `cyrius build src/main.cyr build/agnosai`. How large it is and what it takes when idle is in
+[`state.md`](../development/state.md): about 1.5 MB and 44 MB at 2.9.0. A library caller compiles `dist/agnosai.cyr` in instead.

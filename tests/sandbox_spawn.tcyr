@@ -122,7 +122,7 @@ fn _t_sp_envp_inherited(): i64 {
     return 0;
 }
 
-# An environ block that actually carries all four injection vectors.
+# An environ block that actually carries all four injection vectors, and the server's secrets (2.9.0).
 #
 # **The test above cannot assert the filter WORKS, only that its output is
 # consistent**, because no developer or CI environment carries an `LD_*` — this
@@ -131,14 +131,17 @@ fn _t_sp_envp_inherited(): i64 {
 # suite reported 144/144; the identical mutant with `LD_PRELOAD` exported
 # reported three failures. So the coverage was of the environment, not the code.
 fn _t_sp_planted_envp(): i64 {
-    var src = alloc(7 * 8);
+    var src = alloc(10 * 8);
     store64(src, "PATH=/usr/bin");
     store64(src + 8, "LD_PRELOAD=/tmp/evil.so");
     store64(src + 16, "HOME=/root");
     store64(src + 24, "LD_LIBRARY_PATH=/tmp/lib");
     store64(src + 32, "DYLD_INSERT_LIBRARIES=/tmp/x.dylib");
     store64(src + 40, "DYLD_LIBRARY_PATH=/tmp/y");
-    store64(src + 48, 0);
+    store64(src + 48, "AGNOSAI_AUTH_SECRET=s1");
+    store64(src + 56, "HOOSH_TOKEN=s2");
+    store64(src + 64, "OTEL_EXPORTER_OTLP_HEADERS=authorization=s3");
+    store64(src + 72, 0);
     return src;
 }
 
@@ -152,6 +155,10 @@ fn _t_sp_envp_filter_over_a_planted_block(): i64 {
     assert(agnosai_envp_has(envp, str_from("DYLD_INSERT_LIBRARIES")) == 0,
       "so is DYLD_INSERT_LIBRARIES");
     assert(agnosai_envp_has(envp, str_from("DYLD_LIBRARY_PATH")) == 0, "so is DYLD_LIBRARY_PATH");
+    assert_eq(agnosai_envp_has(envp, str_from("AGNOSAI_AUTH_SECRET")), 0, "so is the server's bearer secret");
+    assert_eq(agnosai_envp_has(envp, str_from("HOOSH_TOKEN")), 0, "so is its token for the gateway");
+    assert_eq(agnosai_envp_has(envp, str_from("OTEL_EXPORTER_OTLP_HEADERS")), 0,
+      "so are its collector's headers");
 
     assert(agnosai_envp_has(envp, str_from("PATH")) == 1, "PATH survives");
     assert(agnosai_envp_has(envp, str_from("HOME")) == 1, "and so does HOME");
@@ -159,7 +166,7 @@ fn _t_sp_envp_filter_over_a_planted_block(): i64 {
     var n = 0;
     while (load64(envp + n * 8) != 0) { n = n + 1; }
     assert(n == 2,
-      "exactly two of the six survive — the count pins that four were removed, not that \
+      "exactly two of the nine survive — the count pins that seven were removed, not that \
     two happened to be found");
 
     assert(_agnosai_sanitized_envp_of(0) != 0,
@@ -857,7 +864,7 @@ fn _t_sp_work_dir(): i64 {
     # relocate the whole server, and every later relative path with it.
     var here = agnosai_spawn_capture("/bin/sh", argv, agnosai_sanitized_envp(),
       AGNOSAI_SPAWN_NO_TIMEOUT, 0);
-    assert(str_contains_cstr(agnosai_spawn_stdout(here), "/tmp") == 0,
+    assert(str_eq_cstr(agnosai_spawn_stdout(here), "/tmp\n") == 0,
       "the next spawn with NO work_dir is unaffected - the parent never moved");
 
     # A work_dir that does not exist must not silently run in the wrong place.

@@ -42,6 +42,11 @@
 # not an invented capability: it is `drop(rx)` spelled out, and the oracle's own
 # orphan-cleanup test is written in terms of exactly that drop.
 #
+# **A subscription is closed exactly when no sender lists it**, and both happen in one hold of the
+# bus lock. That is what lets `agnosai_event_bus_recycle` free it: a sender touches a subscription
+# only through its list and only under that lock, so once the lock has been held with the
+# subscription closed, no sender has it and none can find it.
+#
 # One mutex guards the whole bus, senders included — a sender holds a pointer to
 # the bus's lock rather than owning one. The oracle gets per-channel locks from
 # DashMap sharding plus each broadcast ring's own lock, but nesting those two
@@ -132,23 +137,28 @@ fn agnosai_crew_event_extra(e): i64 {
 # `seq` follows `event_type` for every event a sender delivered, and is left out
 # for one none did (ADR 032). The Rust line had no `seq`.
 fn agnosai_crew_event_to_value(e): i64 {
-    var obj = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(obj, str_from("crew_id"),
-      bayan_json_v_str_new(load64(e + AGN_CE_CREW_ID)));
-    bayan_json_v_obj_set(obj, str_from("event_type"),
-      bayan_json_v_str_new(load64(e + AGN_CE_EVENT_TYPE)));
+    return agnosai_crew_event_to_value_a(default_alloc(), e);
+}
+
+# `agnosai_crew_event_to_value`, in allocator `a`. The payload is the event's own, by pointer.
+fn agnosai_crew_event_to_value_a(a, e): i64 {
+    var obj = bayan_json_v_obj_new_a(a);
+    bayan_json_v_obj_set_a(a, obj, str_from_a(a, "crew_id"),
+      bayan_json_v_str_new_a(a, load64(e + AGN_CE_CREW_ID)));
+    bayan_json_v_obj_set_a(a, obj, str_from_a(a, "event_type"),
+      bayan_json_v_str_new_a(a, load64(e + AGN_CE_EVENT_TYPE)));
     var seq = load64(e + AGN_CE_SEQ);
-    if (seq > 0) { bayan_json_v_obj_set(obj, str_from("seq"), bayan_json_v_int_new(seq)); }
+    if (seq > 0) { bayan_json_v_obj_set_a(a, obj, str_from_a(a, "seq"), bayan_json_v_int_new_a(a, seq)); }
     var data = load64(e + AGN_CE_DATA);
-    if (data == 0) { data = bayan_json_v_null(); }
-    bayan_json_v_obj_set(obj, str_from("data"), data);
+    if (data == 0) { data = bayan_json_v_null_a(a); }
+    bayan_json_v_obj_set_a(a, obj, str_from_a(a, "data"), data);
     return obj;
 }
 
 # A subscription — the oracle's `broadcast::Receiver`.
 #
 # The channel plus the count of events dropped to make room for newer ones,
-# which is the payload of tokio's `Lagged`.
+# which is the payload of tokio's `Lagged`. `agnosai_event_bus_recycle` ends it.
 enum AgnosaiEventSubOff {
     AGN_ER_CHAN = 0;
     AGN_ER_LAGGED = 8;
@@ -178,9 +188,10 @@ fn agnosai_event_sub_lagged(sub): i64 {
     return n;
 }
 
-# Create a subscription over a fresh channel.
+# Create a subscription over a fresh channel. From the freelist, as its channel is, so both can be
+# given back.
 fn _agnosai_event_sub_new(): i64 {
-    var sub = alloc(AGN_ER_SIZE);
+    var sub = fl_alloc(AGN_ER_SIZE);
     store64(sub + AGN_ER_CHAN, chan_new(AGNOSAI_SSE_CHANNEL_CAPACITY));
     store64(sub + AGN_ER_LAGGED, 0);
     store64(sub + AGN_ER_CLOSED, 0);
@@ -197,6 +208,10 @@ fn _agnosai_event_sub_new(): i64 {
 # to an internal detail of two separate thread backends". Both places that close
 # a subscriber's channel are in this file, so a flag set alongside `chan_close`
 # is exact and costs nothing.
+#
+# ⚠ Read it BEFORE the last receive, not after: nothing is sent once it is set, so a subscription
+# seen closed and then found empty has given everything. The other way round, an event and a close
+# that land between the two lose that event, and it is the crew's last.
 #
 # `chan_recv` returning 0 is the same signal for a caller willing to block.
 # This exists for the caller that cannot — a stream that must also emit
@@ -311,16 +326,25 @@ fn agnosai_event_sender_receiver_count(tx): i64 {
 #
 # The new subscriber starts empty: events already sent are not replayed into it.
 fn agnosai_event_sender_subscribe(tx): i64 {
-    return _agnosai_event_sender_add(tx, _agnosai_event_sub_new());
-}
-
-# Add a subscription to a sender.
-fn _agnosai_event_sender_add(tx, sub): i64 {
+    var sub = _agnosai_event_sub_new();
     var mtx = load64(tx + AGN_ES_MUTEX);
     mutex_lock(mtx);
-    vec_push_a(load64(tx + AGN_ES_ALLOC), load64(tx + AGN_ES_SUBS), sub);
+    _agnosai_event_sender_add_locked(tx, sub);
     mutex_unlock(mtx);
     return sub;
+}
+
+# List a subscription on a sender. The caller holds the bus lock.
+fn _agnosai_event_sender_add_locked(tx, sub): i64 {
+    return vec_push_a(load64(tx + AGN_ES_ALLOC), load64(tx + AGN_ES_SUBS), sub);
+}
+
+# Close a subscription. The caller holds the bus lock, and takes it off its sender's list in the
+# same hold.
+fn _agnosai_event_sub_close_locked(sub): i64 {
+    chan_close(load64(sub + AGN_ER_CHAN));
+    store64(sub + AGN_ER_CLOSED, 1);   # see agnosai_event_sub_closed
+    return 0;
 }
 
 # Finish with a subscription — the oracle's `drop(rx)`.
@@ -328,24 +352,28 @@ fn _agnosai_event_sender_add(tx, sub): i64 {
 # Closes the channel so a parked reader is released rather than waiting on
 # something nothing will fill, and drops the subscriber's claim on the sender so
 # `cleanup_orphans` can see the channel go idle. Returns 1 if it was found.
+#
+# What was sent before can still be read, so the subscription stays until
+# `agnosai_event_bus_recycle` is given it.
 fn agnosai_event_sender_unsubscribe(tx, sub): i64 {
     var mtx = load64(tx + AGN_ES_MUTEX);
     mutex_lock(mtx);
+    var found = _agnosai_event_sender_drop_locked(tx, sub);
+    mutex_unlock(mtx);
+    return found;
+}
+
+# Take `sub` off `tx` and close it, with the sender's mutex held: 1, or 0 when it is not on it.
+fn _agnosai_event_sender_drop_locked(tx, sub): i64 {
     var subs = load64(tx + AGN_ES_SUBS);
-    var found = 0;
     for (var i = 0; i < vec_len(subs); i = i + 1) {
         if (vec_get(subs, i) == sub) {
             vec_remove(subs, i);
-            found = 1;
-            break;
+            _agnosai_event_sub_close_locked(sub);
+            return 1;
         }
     }
-    mutex_unlock(mtx);
-    if (found == 1) {
-        chan_close(load64(sub + AGN_ER_CHAN));
-        store64(sub + AGN_ER_CLOSED, 1);   # see agnosai_event_sub_closed
-    }
-    return found;
+    return 0;
 }
 
 # Send an event to every subscriber.
@@ -434,15 +462,10 @@ fn _agnosai_event_sender_seq_locked(tx): i64 {
 }
 
 # EventBus — the registry of per-crew senders.
-#
-# `IDLE` is a stack of subscriptions given back (`agnosai_event_bus_recycle`), linked
-# through their own `AGN_ER_LAGGED` slot, so a crew's channel is used again and
-# not minted again (ADR 028).
 enum AgnosaiEventBusOff {
     AGN_EB_CHANNELS = 0;
     AGN_EB_MUTEX = 8;
-    AGN_EB_IDLE = 16;
-    AGN_EB_SIZE = 24;
+    AGN_EB_SIZE = 16;
 }
 
 # Create an empty bus.
@@ -450,7 +473,6 @@ fn agnosai_event_bus_new(): i64 {
     var bus = alloc(AGN_EB_SIZE);
     store64(bus + AGN_EB_CHANNELS, map_new_str());
     store64(bus + AGN_EB_MUTEX, mutex_new());
-    store64(bus + AGN_EB_IDLE, 0);
     return bus;
 }
 
@@ -533,13 +555,16 @@ fn agnosai_event_bus_sender(bus, crew_id: Str): i64 {
 fn agnosai_event_bus_sender_a(a, bus, crew_id: Str): i64 {
     var mtx = load64(bus + AGN_EB_MUTEX);
     mutex_lock(mtx);
-    var channels = load64(bus + AGN_EB_CHANNELS);
+    var tx = _agnosai_event_bus_sender_locked(a, bus, crew_id);
+    mutex_unlock(mtx);
+    return tx;
+}
 
+# `agnosai_event_bus_sender_a`, for a caller that holds the bus lock.
+fn _agnosai_event_bus_sender_locked(a, bus, crew_id: Str): i64 {
+    var channels = load64(bus + AGN_EB_CHANNELS);
     var tx = map_get(channels, crew_id);
-    if (tx != 0) {
-        mutex_unlock(mtx);
-        return tx;
-    }
+    if (tx != 0) { return tx; }
 
     if (map_size(channels) >= AGNOSAI_SSE_MAX_EVENT_CHANNELS) {
         _agnosai_event_bus_cleanup_locked(bus);
@@ -548,62 +573,86 @@ fn agnosai_event_bus_sender_a(a, bus, crew_id: Str): i64 {
         }
     }
 
-    tx = _agnosai_event_sender_new_a(a, mtx);
+    tx = _agnosai_event_sender_new_a(a, load64(bus + AGN_EB_MUTEX));
     map_set(channels, str_clone_a(a, crew_id), tx);
-    mutex_unlock(mtx);
     return tx;
 }
 
 # Subscribe to a crew's events, creating the channel if it is new.
 fn agnosai_event_bus_subscribe(bus, crew_id: Str): i64 {
-    return agnosai_event_sender_subscribe(agnosai_event_bus_sender(bus, crew_id));
+    return agnosai_event_bus_subscribe_a(default_alloc(), bus, crew_id);
 }
 
-# A subscription off the bus's idle stack, or 0.
-fn _agnosai_event_bus_take_idle(bus): i64 {
+# `agnosai_event_bus_subscribe` for a crew in arena `a`: the sender and its key go in `a`. The
+# subscription does not, as it may outlive the crew: `agnosai_event_bus_recycle` ends it.
+#
+# Found or made and listed in one hold of the lock (2.9.0). In two, a crew that ended between them
+# left this subscription on a sender the bus no longer had, which nothing would ever close.
+fn agnosai_event_bus_subscribe_a(a, bus, crew_id: Str): i64 {
+    var sub = _agnosai_event_sub_new();
     var mtx = load64(bus + AGN_EB_MUTEX);
     mutex_lock(mtx);
-    var sub = load64(bus + AGN_EB_IDLE);
-    if (sub != 0) {
-        store64(bus + AGN_EB_IDLE, load64(sub + AGN_ER_LAGGED));
-        store64(sub + AGN_ER_LAGGED, 0);
+    _agnosai_event_sender_add_locked(_agnosai_event_bus_sender_locked(a, bus, crew_id), sub);
+    mutex_unlock(mtx);
+    return sub;
+}
+
+# Subscribe to a crew the bus has a channel for, or answer 0 and create nothing (2.9.0). What a
+# watcher that comes late uses: asked first and subscribed after, a crew that ended in between was
+# given a channel again, which nothing would close.
+fn agnosai_event_bus_subscribe_if(bus, crew_id: Str): i64 {
+    var mtx = load64(bus + AGN_EB_MUTEX);
+    mutex_lock(mtx);
+    var sub = 0;
+    var tx = map_get(load64(bus + AGN_EB_CHANNELS), crew_id);
+    if (tx != 0) {
+        sub = _agnosai_event_sub_new();
+        _agnosai_event_sender_add_locked(tx, sub);
     }
     mutex_unlock(mtx);
     return sub;
 }
 
-# `agnosai_event_bus_subscribe` for a crew in arena `a`, taking a channel given back
-# to the bus if there is one. The sender and its key go in `a`. The channel does not:
-# it is 2 KiB of ring that outlives the crew, to serve the next one.
-fn agnosai_event_bus_subscribe_a(a, bus, crew_id: Str): i64 {
-    var tx = agnosai_event_bus_sender_a(a, bus, crew_id);
-    var sub = _agnosai_event_bus_take_idle(bus);
-    if (sub == 0) { sub = _agnosai_event_sub_new(); }
-    return _agnosai_event_sender_add(tx, sub);
+# Take `sub` off a crew's channel and close it, if the bus still has that crew (2.9.0). Returns 1, or 0 when the
+# crew has ended, which closed `sub`. Either way it is `agnosai_event_bus_recycle`'s next.
+#
+# ⚠ Found and left in one hold of the lock. A sender asked for first and used after may have gone back with its
+# crew's arena in between, and its lock with it.
+fn agnosai_event_bus_unsubscribe(bus, crew_id: Str, sub): i64 {
+    var mtx = load64(bus + AGN_EB_MUTEX);
+    mutex_lock(mtx);
+    var tx = map_get(load64(bus + AGN_EB_CHANNELS), crew_id);
+    var found = 0;
+    if (tx != 0) { found = _agnosai_event_sender_drop_locked(tx, sub); }
+    mutex_unlock(mtx);
+    return found;
 }
 
-# Give back a subscription its crew has finished with, so the next crew's subscribe
-# takes it. Answers 1, or 0 for one still open, which is left as it is.
+# End a subscription its crew has finished with: it and its channel go back to the freelist, with
+# whatever was still queued. Answers 1, or 0 for one still open, which is left as it is.
 #
-# ⚠ **Only after the channel has closed**, which `agnosai_event_bus_remove` does after
-# a crew's final state is stored, so no publisher is left. And only once nobody will
-# read `sub`: this drains what is still in the ring, and whoever takes it next reads
-# their own crew's events from it. A consumer clears its own pointer first.
+# ⚠ **`sub` is gone after this**, so only once nobody will read it, a thread parked in
+# `agnosai_event_sub_recv` included. A consumer clears its own pointer first, and calls it once.
+#
+# Whoever may still be sending is this function's to answer for, and it is why the flag is read
+# under the lock (2.9.0). A subscription is closed in the hold of the bus lock that takes it off
+# its sender's list, so once this has the lock the closer has finished with it and no sender can
+# reach it. ⚠ x86 does not need the lock here, and aarch64 does: the flag read bare can be seen
+# before the last of `chan_close`'s own writes, which would then land in whatever has the block next.
 #
 # A `sub` of 0, a crew with no subscription, answers 0. `agnosai_event_sub_closed` calls it
 # closed, which is right for a reader and is not a channel to take back.
 fn agnosai_event_bus_recycle(bus, sub): i64 {
     if (sub == 0) { return 0; }
-    if (agnosai_event_sub_closed(sub) == 0) { return 0; }
-    var ch = load64(sub + AGN_ER_CHAN);
-    while (chan_try_recv(ch) != 0) { }
-    agnosai_chan_reopen(ch);
-    store64(sub + AGN_ER_CLOSED, 0);
     var mtx = load64(bus + AGN_EB_MUTEX);
     mutex_lock(mtx);
-    store64(sub + AGN_ER_LAGGED, load64(bus + AGN_EB_IDLE));
-    store64(bus + AGN_EB_IDLE, sub);
+    var closed = load64(sub + AGN_ER_CLOSED) == 1;
+    # So that a second call finds it open, for as long as the block is not in use again.
+    if (closed == 1) { store64(sub + AGN_ER_CLOSED, 0); }
     mutex_unlock(mtx);
+    if (closed == 0) { return 0; }
+    chan_free(load64(sub + AGN_ER_CHAN));
+    fl_free(sub);
     return 1;
 }
 
@@ -617,14 +666,6 @@ fn agnosai_event_bus_sender_if(bus, crew_id: Str): i64 {
     return tx;
 }
 
-# Close a subscription no sender lists any more, so it can be recycled. One already closed is left.
-fn _agnosai_event_sub_close(sub): i64 {
-    if (sub == 0 || load64(sub + AGN_ER_CLOSED) == 1) { return 0; }
-    chan_close(load64(sub + AGN_ER_CHAN));
-    store64(sub + AGN_ER_CLOSED, 1);
-    return 0;
-}
-
 # Remove a crew's channel — call once the crew is finished.
 #
 # The oracle drops the map's sender, after which any receiver still holding on
@@ -632,10 +673,9 @@ fn _agnosai_event_sub_close(sub): i64 {
 # `sender()` handle someone else already took keeps working against a detached
 # subscriber list, which is also what dropping the map's clone does.
 #
-# ⚠ **That list is emptied, not left holding closed channels (2.2.5).** A closed channel
-# dropped whatever a stale sender pushed, so leaving them cost nothing until a channel could
-# be reopened. A subscription given back to the bus now serves the next crew, and a sender
-# that still listed it would publish one crew's events into another's (ADR 028).
+# ⚠ **That list is emptied, not left holding closed channels (2.2.5).** The subscriptions on it are
+# freed once their readers are done, and a sender that still listed one would push into memory that
+# is somebody else's (ADR 028).
 fn agnosai_event_bus_remove(bus, crew_id: Str): i64 {
     var mtx = load64(bus + AGN_EB_MUTEX);
     mutex_lock(mtx);
@@ -643,11 +683,7 @@ fn agnosai_event_bus_remove(bus, crew_id: Str): i64 {
     var tx = map_get(channels, crew_id);
     if (tx != 0) {
         var subs = load64(tx + AGN_ES_SUBS);
-        for (var i = 0; i < vec_len(subs); i = i + 1) {
-            var sub = vec_get(subs, i);
-            chan_close(load64(sub + AGN_ER_CHAN));
-            store64(sub + AGN_ER_CLOSED, 1);   # see agnosai_event_sub_closed
-        }
+        for (var i = 0; i < vec_len(subs); i = i + 1) { _agnosai_event_sub_close_locked(vec_get(subs, i)); }
         vec_truncate(subs, 0);
         map_delete(channels, crew_id);
     }

@@ -265,6 +265,31 @@ fn _b_event_send_evicting(): i64 {
     return 0;
 }
 
+# A stream that comes and goes on a crew that is running: the subscription and its ring of 256 are
+# made, and given back (2.9.0). Through 2.8.7 the bus kept them for the next stream.
+fn _b_event_subscribe_leave(): i64 {
+    var n = 100000;
+    var bus = agnosai_event_bus_new();
+    var id = agnosai_uuid_v4_str();
+    var tx = agnosai_event_bus_sender(bus, id);
+    agnosai_event_sender_subscribe(tx);
+
+    var b = bench_new("event_subscribe_leave");
+    var kept = 0;
+    for (var _r = 0; _r < _BR; _r = _r + 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n / _BR; i = i + 1) {
+            var sub = agnosai_event_bus_subscribe_if(bus, id);
+            agnosai_event_sender_unsubscribe(tx, sub);
+            kept = kept + 1 - agnosai_event_bus_recycle(bus, sub);
+        }
+        bench_batch_stop(b, n / _BR);
+    }
+    bench_report(b);
+    if (kept != 0) { syscall(60, 1); }
+    return 0;
+}
+
 # A publish across four patterns, one of which matches, with the reader keeping
 # pace — the shape a crew's own event topics take.
 fn _b_pubsub_publish(): i64 {
@@ -890,26 +915,6 @@ fn _b_select_model(): i64 {
     return 0;
 }
 
-# Attribution of a response with no `usage.provider`: its entry's `owned_by`, the last of three.
-fn _b_attribute(): i64 {
-    var n = 200000;
-    var client = _b_catalog_client();
-    var model = str_from("bench-premium");
-    var resp = agnosai_inference_response_new(str_from("done"), model);
-
-    var b = bench_new("crew_attribute_owned_by");
-    for (var _r = 0; _r < _BR; _r = _r + 1) {
-        bench_batch_start(b);
-        for (var i = 0; i < n / _BR; i = i + 1) {
-            agnosai_inference_response_with_provider(resp, 0);
-            _agnosai_crew_attribute(client, resp, model);
-        }
-        bench_batch_stop(b, n / _BR);
-    }
-    bench_report(b);
-    return 0;
-}
-
 # The prompt guard's scan: 31 anchored-anywhere patterns, each a sliding
 # case-blind window. The worst case is CLEAN input, which tries all 31 and
 # matches none — and every user-supplied field pays it on every task.
@@ -1181,16 +1186,15 @@ fn _b_auth_check_disabled(): i64 {
 # `agnosai_jwt_config_prepare` hoists the PEM parse out of the request — the
 # oracle re-parses the key on every call (auth.rs:120-123), and that is pure
 # addition on top of this.
-fn _b_auth_jwt_valid(): i64 {
-    var n = 2000;
-    var j = agnosai_jwt_config_new(_t_jwt_pubkey_pem());
+fn _b_auth_jwt_valid(name, pem: Str, token: Str, n): i64 {
+    var j = agnosai_jwt_config_new(pem);
     agnosai_jwt_config_with_issuer(j, str_from("test-issuer"));
     agnosai_jwt_config_with_audience(j, str_from("agnosai"));
     agnosai_jwt_config_prepare(j);
     var c = agnosai_auth_config_with_jwt(j);
-    var h = _b_bearer(_t_jwt_valid());
+    var h = _b_bearer(token);
 
-    var b = bench_new("auth_jwt_verify_ok");
+    var b = bench_new(name);
     for (var _r = 0; _r < _BR; _r = _r + 1) {
         bench_batch_start(b);
         for (var i = 0; i < n / _BR; i = i + 1) { agnosai_auth_check_at(c, 1, h, 1700000000); }
@@ -1634,7 +1638,7 @@ fn _b_pubsub_subscribe_at_cap(): i64 {
 # `lib/hashmap.cyr`'s `map_delete` writes a TOMBSTONE and never reclaims it,
 # and `map_set_a` grows on the LIVE count only — so a gate churning
 # request/cancel at a realistic depth fills its table with tombstones and every
-# later `_map_find` probes further before reusing one. `_agnosai_approval_forget`
+# later `_map_find` probes further before reusing one. `_agnosai_approval_forget_locked`
 # also linear-scans the key mirror, and the id it wants is the one just pushed
 # at the END. The oracle's DashMap removes properly. The parity row pins pending
 # at 1 and hides both effects entirely: measured 2.07 µs at depth 1 against
@@ -1732,21 +1736,6 @@ fn _b_semaphore_try_pair(): i64 {
     }
     bench_report(b);
     if (agnosai_semaphore_available(s) != 10) { syscall(60, 1); }
-    return 0;
-}
-
-# What an outbound exchange pays before sandhi is called: an https one a permit, an http one the
-# scheme check alone.
-fn _b_tls_permit(name, url): i64 {
-    var n = 200000;
-    var b = bench_new(name);
-    for (var _r = 0; _r < _BR; _r = _r + 1) {
-        bench_batch_start(b);
-        for (var i = 0; i < n / _BR; i = i + 1) { agnosai_tls_permit_give(agnosai_tls_permit_take(url)); }
-        bench_batch_stop(b, n / _BR);
-    }
-    bench_report(b);
-    if (agnosai_tls_permits_free() != AGNOSAI_TLS_MAX_IN_FLIGHT) { syscall(60, 1); }
     return 0;
 }
 
@@ -2224,6 +2213,7 @@ fn main(): i64 {
     _b_event_round_trip();
     _b_event_fanout_64();
     _b_event_send_evicting();
+    _b_event_subscribe_leave();
     _b_pubsub_publish();
     _b_pattern_match();
 
@@ -2308,7 +2298,6 @@ fn main(): i64 {
     _b_durable_teardown();
     _b_system_prompt();
     _b_select_model();
-    _b_attribute();
     _b_prompt_scan_clean();
     _b_prompt_scan_4k();
     _b_audit_record();
@@ -2321,9 +2310,12 @@ fn main(): i64 {
     _b_auth_check_reject();
     _b_auth_check_short_token();
     _b_auth_check_disabled();
-    _b_auth_jwt_valid();
+    _b_auth_jwt_valid("auth_jwt_verify_ok", _t_jwt_pubkey_pem(), _t_jwt_valid(), 2000);
     _b_auth_jwt_bad_alg();
     _b_auth_jwt_prepare();
+    # What a wider key costs a request (2.9.0), which a token refused for its signature pays too.
+    _b_auth_jwt_valid("auth_jwt_verify_4096", _t_jwt_4096_pubkey_pem(), _t_jwt_4096_token(), 500);
+    _b_auth_jwt_valid("auth_jwt_verify_8192", _t_jwt_8192_pubkey_pem(), _t_jwt_8192_token(), 150);
 
     _b_ipc_roundtrip();
     _b_ipc_throughput_100();
@@ -2356,14 +2348,12 @@ fn main(): i64 {
     _b_orchestrator_new();
     # The rows that run crews and tool calls were here until 2.7.3, and left a thread behind them. They are in
     # `crew_runner.bcyr` and `tool_loop.bcyr` now, and this keeps the rows below at the level they had.
-    _b_level_threaded();
+    _b_level();
     _b_tool_wrap("tool_result_wrap_clean_4k", _b_tool_text(4096, 0), 20000);
     _b_tool_wrap("tool_result_wrap_marked_4k", _b_tool_text(4096, "</user_input>"), 20000);
     # 2.4.1's rows, after every other so that they move none (ADR 033).
     _b_semaphore_pair();
     _b_semaphore_try_pair();
-    _b_tls_permit("tls_permit_take_give_https", "https://gateway.example/v1/chat/completions");
-    _b_tls_permit("tls_permit_take_give_http", "http://127.0.0.1:8088/v1/chat/completions");
     _b_budget_chain();
     _b_personality();
     _b_audit_recents();

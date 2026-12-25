@@ -1,0 +1,296 @@
+# What 2.9.0 broke on purpose in an exchange over HTTP: what it leaves behind, what a load test's user keeps, and how a
+# chunked request is read. Run with `scripts/mutants.py tests/mutants/exchanges.toml`.
+
+[[mutant]]
+name = "fetch: a redirect's URL on the global heap"
+file = "src/guarded_fetch.cyr"
+suites = ["tools_gate"]
+old = '''
+        var next = agnosai_fetch_resolve_location_a(arena, current, loc);'''
+new = '''
+        var next = agnosai_fetch_resolve_location(current, loc);'''
+
+[[mutant]]
+name = "fetch: a redirect's Location on the global heap"
+file = "src/guarded_fetch.cyr"
+suites = ["tools_gate"]
+old = '''
+    var loc = str_from_a(a, location);'''
+new = '''
+    var loc = str_from(location);'''
+
+[[mutant]]
+name = "fetch: a hop's URL kept when the next one takes its place"
+file = "src/guarded_fetch.cyr"
+suites = ["tools_gate"]
+old = '''
+        fl_free(load64(held));
+'''
+new = '''
+'''
+
+[[mutant]]
+name = "fetch: the last hop's URL kept"
+file = "src/guarded_fetch.cyr"
+suites = ["tools_gate"]
+old = '''
+    fl_free(held[0]);
+'''
+new = '''
+'''
+
+[[mutant]]
+name = "fetch: a hop's URL read from the arena it was reset with"
+file = "src/guarded_fetch.cyr"
+suites = ["tools_gate"]
+old = '''
+        current = str_new_a(arena, text, len);'''
+new = '''
+        current = next;'''
+
+[[mutant]]
+name = "fetch: a hop's URL with no room for its NUL"
+file = "src/guarded_fetch.cyr"
+suites = ["tools_gate"]
+old = '''
+        var text = fl_alloc(len + 1);'''
+new = '''
+        var text = fl_alloc(len);'''
+
+[[mutant]]
+name = "fetch: a Location that names another host by // is a path"
+file = "src/guarded_fetch.cyr"
+suites = ["tools_builtin_security_audit"]
+old = '''
+    if (load8(location + 1) == 47) { return 0; }
+'''
+new = '''
+'''
+
+[[mutant]]
+name = "fetch: a Location that is no path is one"
+file = "src/guarded_fetch.cyr"
+suites = ["tools_builtin_security_audit"]
+old = '''
+    if (load8(location) != 47) { return 0; }
+'''
+new = '''
+'''
+
+[[mutant]]
+name = "chat: headers on the global heap"
+file = "src/llm/hoosh.cyr"
+suites = ["llm_hoosh"]
+old = '''
+    var headers = _agnosai_hoosh_headers_a(a, api_key);
+    if (headers != 0) {'''
+new = '''
+    var headers = _agnosai_hoosh_headers_a(default_alloc(), api_key);
+    if (headers != 0) {'''
+
+[[mutant]]
+name = "chat: a crew's request on the global heap"
+file = "src/llm/hoosh.cyr"
+suites = ["orch_crew_arena"]
+old = '''
+    var body = agnosai_inference_request_to_json_a(a, request);'''
+new = '''
+    var body = agnosai_inference_request_to_json_a(default_alloc(), request);'''
+
+[[mutant]]
+name = "model lists: headers on the global heap"
+file = "src/llm/hoosh.cyr"
+suites = ["llm_model_catalog"]
+old = '''
+    var headers = _agnosai_hoosh_headers_a(a, api_key);
+    if (url == 0'''
+new = '''
+    var headers = _agnosai_hoosh_headers_a(default_alloc(), api_key);
+    if (url == 0'''
+
+[[mutant]]
+name = "spans: headers on the global heap"
+file = "src/telemetry/otlp.cyr"
+suites = ["telemetry_otlp"]
+old = '''
+    var h = sandhi_headers_new_a(a);'''
+new = '''
+    var h = sandhi_headers_new();'''
+
+[[mutant]]
+name = "AGNOS tools: the URL on the global heap"
+file = "src/tools/agnos.cyr"
+suites = ["tools_agnos"]
+old = '''
+method, str_data(str_clone_a(arena, url)), headers'''
+new = '''
+method, str_cstr(url), headers'''
+
+[[mutant]]
+name = "load tester: headers on the global heap"
+file = "src/tools/builtin/load_testing.cyr"
+suites = ["tools_builtin_load_testing"]
+old = '''
+    var headers = sandhi_headers_new_a(arena);'''
+new = '''
+    var headers = sandhi_headers_new();'''
+
+[[mutant]]
+name = "load tester: a connection a request"
+file = "src/tools/builtin/load_testing.cyr"
+suites = ["tools_builtin_load_testing"]
+old = '''
+    sandhi_http_options_pool(opts, load64(w + AGN_LT_POOL));
+'''
+new = '''
+'''
+
+[[mutant]]
+name = "load tester: its pool in the arena each request resets"
+file = "src/tools/builtin/load_testing.cyr"
+suites = ["tools_builtin_load_testing"]
+old = '''
+sandhi_http_pool_new_a(load64(w + AGN_LT_ARENA)'''
+new = '''
+sandhi_http_pool_new_a(load64(w + AGN_LT_SCRATCH)'''
+
+[[mutant]]
+name = "load tester: a pool a request"
+file = "src/tools/builtin/load_testing.cyr"
+suites = ["tools_builtin_load_testing"]
+old = '''
+        store64(w + AGN_LT_POOL, pool);
+    }
+'''
+new = '''
+        store64(w + AGN_LT_POOL, pool);
+    } else {
+        store64(w + AGN_LT_POOL, sandhi_http_pool_new_a(load64(w + AGN_LT_ARENA), 1, _AGNOSAI_LT_IDLE_FOR_GOOD_MS));
+    }
+'''
+
+[[mutant]]
+name = "load tester: a kept connection goes stale"
+file = "src/tools/builtin/load_testing.cyr"
+suites = ["tools_builtin_load_testing"]
+old = '''
+var _AGNOSAI_LT_IDLE_FOR_GOOD_MS = 1 << 40;'''
+new = '''
+var _AGNOSAI_LT_IDLE_FOR_GOOD_MS = 20;'''
+
+[[mutant]]
+name = "load tester: a connection outlives its user"
+file = "src/tools/builtin/load_testing.cyr"
+suites = ["tools_builtin_load_testing"]
+old = '''
+    sandhi_http_pool_close(load64(w + AGN_LT_POOL));
+'''
+new = '''
+'''
+
+[[mutant]]
+name = "load tester: a failed request is sent again"
+file = "src/tools/builtin/load_testing.cyr"
+suites = ["tools_builtin_load_testing"]
+old = '''
+    return _agnosai_lt_status(_agnosai_lt_get(w, load64(w + AGN_LT_SCRATCH)));'''
+new = '''
+    var once = _agnosai_lt_status(_agnosai_lt_get(w, load64(w + AGN_LT_SCRATCH)));
+    if (once != 0) { return once; }
+    return _agnosai_lt_status(_agnosai_lt_get(w, load64(w + AGN_LT_SCRATCH)));'''
+
+[[mutant]]
+name = "load tester: requests in the arena that is never reset"
+file = "src/tools/builtin/load_testing.cyr"
+suites = ["tools_builtin_load_testing"]
+old = '''
+    return _agnosai_lt_status(_agnosai_lt_get(w, load64(w + AGN_LT_SCRATCH)));'''
+new = '''
+    return _agnosai_lt_status(_agnosai_lt_get(w, load64(w + AGN_LT_ARENA)));'''
+
+[[mutant]]
+name = "load tester: the scratch arena is not given back"
+file = "src/tools/builtin/load_testing.cyr"
+suites = ["tools_builtin_load_testing"]
+old = '''
+    agnosai_mapped_arena_free(load64(w + AGN_LT_SCRATCH));
+'''
+new = '''
+'''
+
+[[mutant]]
+name = "serve: sandhi's own limit on a body"
+file = "src/server/serve.cyr"
+suites = ["server_live"]
+old = '''
+    sandhi_server_options_max_request(o, AGNOSAI_MAX_BODY_BYTES);
+'''
+new = '''
+'''
+
+[[mutant]]
+name = "serve: twice the limit on a body"
+file = "src/server/serve.cyr"
+suites = ["server_live"]
+old = '''
+    sandhi_server_options_max_request(o, AGNOSAI_MAX_BODY_BYTES);'''
+new = '''
+    sandhi_server_options_max_request(o, AGNOSAI_MAX_BODY_BYTES * 2);'''
+
+[[mutant]]
+name = "serve: no limit on how long a body takes"
+file = "src/server/serve.cyr"
+suites = ["server_live"]
+old = '''
+    sandhi_server_options_max_conns(o, AGNOSAI_SERVE_WORKERS);'''
+new = '''
+    sandhi_server_options_max_conns(o, AGNOSAI_SERVE_WORKERS);
+    sandhi_server_options_request_ms(o, 0);'''
+
+[[mutant]]
+name = "callback: its method is a Str"
+file = "src/server/serve.cyr"
+suites = ["server_serve"]
+old = '''fncall8(_agnosai_serve_callback_fp, arena, "POST",'''
+new = '''fncall8(_agnosai_serve_callback_fp, arena, str_from("POST"),'''
+
+[[mutant]]
+name = "callback: it has no body"
+file = "src/server/serve.cyr"
+suites = ["server_serve"]
+old = '''      str_data(payload), str_len(payload));'''
+new = '''      0, 0);'''
+
+[[mutant]]
+name = "callback: a stop does not wait for it"
+file = "src/server/serve.cyr"
+suites = ["server_serve"]
+old = '''    _agnosai_serve_enter();
+    if (thread_create_detached(&_agnosai_serve_callback_main, cb) == 0) {
+        _agnosai_serve_leave();
+        return 0;
+    }'''
+new = '''    if (thread_create_detached(&_agnosai_serve_callback_thread, cb) == 0) { return 0; }'''
+
+[[mutant]]
+name = "callback: it is in flight for good"
+file = "src/server/serve.cyr"
+suites = ["server_serve"]
+old = '''    _agnosai_serve_callback_thread(cb);
+    return _agnosai_serve_leave();'''
+new = '''    _agnosai_serve_callback_thread(cb);
+    return 0;'''
+
+[[mutant]]
+name = "callback: one its receiver refuses is not logged"
+file = "src/server/serve.cyr"
+suites = ["server_serve"]
+old = '''    if ((status < 200 || status > 299) && sakshi_get_level() >= SK_WARN) {'''
+new = '''    if (status == 0 && sakshi_get_level() >= SK_WARN) {'''
+
+[[mutant]]
+name = "callback: one that was taken is logged as failed"
+file = "src/server/serve.cyr"
+suites = ["server_serve"]
+old = '''    if ((status < 200 || status > 299) && sakshi_get_level() >= SK_WARN) {'''
+new = '''    if (sakshi_get_level() >= SK_WARN) {'''

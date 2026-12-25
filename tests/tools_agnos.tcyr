@@ -200,11 +200,6 @@ fn _t_a_forms_suite(): i64 {
 
 # ── the live transport, on a socket ─────────────────────────────────────────
 # Every suite above stands in for the exchange, so this is what proves the transport itself.
-#
-# sandhi's own cost on the global heap (roadmap: waiting on sandhi) is the bound, so anything of ours shows above
-# it. It is exact, as `str_cstr(url)` is only 40 B: 408 for this response's three headers, where
-# hoosh's nearly nine read 480 at about 40 B a header. Lower it when sandhi moves.
-var _T_SANDHI_BYTES_PER_CALL = 408;
 var _T_LFD = 0;
 var _T_PORT = 0;
 var _T_RESPONSE = 0;
@@ -299,8 +294,7 @@ fn _t_live_suite(): i64 {
       "and says why, in a detail that outlived the exchange");
     reset_via(ar);
 
-    # A service that accepts and never answers is a timeout, however it stops. sandhi checks a total
-    # deadline between reads, so without a read limit this call never came back.
+    # A service that accepts and never answers is a timeout, however it stops.
     _T_SILENT = 1;
     var keep_ms = AGNOSAI_AGNOS_TIMEOUT_MS;
     AGNOSAI_AGNOS_TIMEOUT_MS = 150;
@@ -324,8 +318,7 @@ fn _t_live_suite(): i64 {
         agnosai_agnos_call_a(ar, c, "GET", str_from_a(ar, "/v1/x"), 0, 0);
         reset_via(ar);
     }
-    assert((alloc_used() - before) / 40 <= _T_SANDHI_BYTES_PER_CALL,
-      "a real exchange leaves no more than sandhi's own, and nothing of ours");
+    assert_eq(alloc_used() - before, 0, "a real exchange leaves nothing on the global heap");
 
     # ⚠ This suite's exit ends one thread, so the server has to stop for the process to.
     store64(&_T_STOP, 1);
@@ -431,8 +424,35 @@ fn _t_types(tool, want): i64 {
     return assert(str_eq_cstr(str_builder_build(sb), want) == 1, want);
 }
 
+# What each tool says of itself (ADR 048). All of them read what others wrote.
+fn _t_says(name, reads, changes): i64 {
+    var r = agnosai_tool_registry_new();
+    agnosai_register_synapse_builtins(r);
+    agnosai_register_mneme_builtins(r);
+    agnosai_register_delta_builtins(r);
+    var t = agnosai_tool_registry_get(r, str_from(name));
+    assert(t != 0, name);
+    assert_eq(agnosai_tool_outside_text(t), reads, "returns text from outside");
+    return assert_eq(agnosai_tool_changes(t), changes, name);
+}
+
+fn _t_declarations_suite(): i64 {
+    test_group("what the AGNOS tools say of themselves");
+    _t_says("synapse_infer", 1, 1);
+    _t_says("synapse_list_models", 1, 0);
+    _t_says("synapse_status", 1, 0);
+    _t_says("mneme_search", 1, 0);
+    _t_says("mneme_get_note", 1, 0);
+    _t_says("mneme_create_note", 1, 1);
+    _t_says("delta_list_repos", 1, 0);
+    _t_says("delta_get_pipeline", 1, 0);
+    _t_says("delta_trigger_pipeline", 1, 1);
+    return 0;
+}
+
 fn main() {
     alloc_init();
+    _t_declarations_suite();
     _t_a_forms_suite();
     _t_cost_suite();
     _t_live_suite();
@@ -474,9 +494,13 @@ fn main() {
     assert_eq(agnosai_agnos_segment_ok(str_from("..")), 0, "a bare .. is rejected");
     assert_eq(agnosai_agnos_segment_ok(str_from("a..b")), 0, ".. anywhere is rejected");
     assert_eq(agnosai_agnos_segment_ok(str_from("../etc/passwd")), 0, "traversal is rejected");
-    assert_eq(agnosai_agnos_segment_ok(str_from("%2e%2e")), 1,
-      "an ENCODED traversal passes — the oracle's check is on the raw bytes, and the port must not \
-    be stricter than the thing it mirrors");
+    # Through 2.8.7 these passed, as the Rust line's check is on the raw bytes. `%` goes out as it was written, so a
+    # service that decodes before it routes served the path they spell.
+    assert_eq(agnosai_agnos_segment_ok(str_from("%2e%2e")), 0, "an encoded traversal is one too");
+    assert_eq(agnosai_agnos_segment_ok(str_from("%2E%2E%2Fadmin")), 0, "in either case");
+    assert_eq(agnosai_agnos_segment_ok(str_from("a%2Fb")), 0, "as is an encoded slash");
+    assert_eq(agnosai_agnos_segment_ok(str_from("a%5cb")), 0, "or a backslash, which some take for one");
+    assert_eq(agnosai_agnos_segment_ok(str_from("my%20note")), 1, "an id that is encoded otherwise passes");
     assert_eq(agnosai_agnos_segment_ok(str_from("a.b")), 1, "a single dot is fine");
     assert_eq(agnosai_agnos_segment_ok(str_from("")), 1, "empty passes, as it does in the oracle");
 
@@ -609,6 +633,28 @@ fn main() {
     assert(str_contains(agnosai_tool_output_error(no_prompt), str_from("prompt")) == 1,
       "the error names prompt");
     assert_eq(_T_CALLS, 0, "still no request");
+
+    # ⚠ A call that was turned away did nothing (2.9.0). `unknown` had a resume ask about it, and marked the task that
+    # made it as one that had read outside text (ADR 048), for our own words.
+    var none = AGNOSAI_TOOL_EFFECT_NONE;
+    var empty = agnosai_tool_input_new();
+    assert_eq(agnosai_tool_output_effect(no_model), none, "a call with no model did nothing");
+    assert_eq(agnosai_tool_output_effect(no_prompt), none, "nor one with no prompt");
+    assert_eq(agnosai_tool_output_effect(agnosai_tool_execute(agnosai_mneme_search_tool(sc), empty)), none,
+      "nor a search for nothing");
+    assert_eq(agnosai_tool_output_effect(agnosai_tool_execute(agnosai_mneme_get_note_tool(sc), empty)), none,
+      "nor a note with no id");
+    assert_eq(agnosai_tool_output_effect(agnosai_tool_execute(agnosai_mneme_create_note_tool(sc), empty)), none,
+      "nor one to write with no title");
+    assert_eq(agnosai_tool_output_effect(agnosai_tool_execute(agnosai_mneme_create_note_tool(sc),
+          _t_in1("title", "t"))), none, "or no content");
+    assert_eq(agnosai_tool_output_effect(agnosai_tool_execute(agnosai_delta_trigger_pipeline_tool(sc), empty)), none,
+      "nor a pipeline of nobody's");
+    assert_eq(agnosai_tool_output_effect(agnosai_tool_execute(agnosai_delta_trigger_pipeline_tool(sc),
+          _t_in1("owner", "o"))), none, "or of no repo's");
+    assert_eq(agnosai_tool_output_effect(agnosai_tool_execute(agnosai_mneme_get_note_tool(sc),
+          _t_in1("note_id", "../x"))), none, "nor one whose id is a path");
+    assert_eq(_T_CALLS, 0, "as no request was sent for any");
 
     # --- the minimal inference request ---
     _t_reset(_t_openai_reply("hi there"));
@@ -922,15 +968,6 @@ fn main() {
     assert_eq(agnosai_agnos_http_transport(default_alloc(), agnosai_agnos_client(str_from("http://x.invalid"),
           str_from("p")), "GET", str_from("http://x.invalid/"), 0, &live_detail), 0,
       "the live transport reports an unresolvable host as a transport failure");
-    # An https service takes one of the 64 outbound TLS permits, and gives it back (ADR 033).
-    var tls_before = agnosai_tls_permits_taken();
-    agnosai_agnos_http_transport(default_alloc(), agnosai_agnos_client(str_from("https://127.0.0.1:1"),
-        str_from("p")), "GET", str_from("https://127.0.0.1:1/"), 0, &live_detail);
-    assert_eq(agnosai_tls_permits_taken(), tls_before + 1, "an https call takes a TLS permit");
-    assert_eq(agnosai_tls_permits_free(), AGNOSAI_TLS_MAX_IN_FLIGHT, "and gives it back as it returns");
-    agnosai_agnos_http_transport(default_alloc(), agnosai_agnos_client(str_from("http://127.0.0.1:1"),
-        str_from("p")), "GET", str_from("http://127.0.0.1:1/"), 0, &live_detail);
-    assert_eq(agnosai_tls_permits_taken(), tls_before + 1, "and a plain http one takes none");
 
     # --- the _int overload slot, pinned ---
     # Cyrius routes a call `X(a, ...)` to `X_int` when `a` is a bare
@@ -949,26 +986,13 @@ fn main() {
     assert_eq(bayan_json_v_is_str(agnosai_tool_input_get(inline_probe, str_from("k"))), 1,
       "input_get through a variable returns the raw string value");
 
-    # --- sandhi can hand back SANDHI_OK with a NULL body -------------------
+    # --- an answer its arena cannot hold is an error, and not an empty body ---
     #
-    # ⚠ This is not hypothetical and it is not defensive. `_sandhi_resp_frame_a`
-    # assigns `_sandhi_resp_body_copy_a`'s result into `body_ptr` WITHOUT
-    # checking, and that copy answers 0 when the arena cannot fit `len + 1`. The
-    # framing then reports SANDHI_OK carrying the real `body_len`, so a caller
-    # doing the right thing — checking `err_kind == SANDHI_OK` — goes on to read
-    # from address 0. `bayan_json_v_parse_ctx_a` has no null-buf guard.
-    #
-    # It needs no memory pressure: sandhi allocates its receive buffer EAGERLY at
-    # the full `max_response_bytes` cap before a byte arrives, so agnos's 4 MiB
-    # cap inside a 5 MiB arena leaves ~1 MiB for the body copy. Any AGNOS
-    # response above that took the null path.
-    #
-    # ⚠ **This drives the REAL folded sandhi**, which is `SANDHI_VERSION 1.9.9` —
-    # the version with the defect — so the bad response is produced genuinely
-    # rather than faked. sandhi **1.9.10** fixes it at the root by returning
-    # SANDHI_ERR_INTERNAL, but it reaches agnosai only when cyrius re-folds it.
-    # When that lands, the first assertion below flips to reporting an error
-    # instead of OK; the guard's own assertion is written to hold either way.
+    # Through 1.9.9 sandhi reported SANDHI_OK with the real `body_len` and a body
+    # pointer of 0 when the arena could not take the body's copy, and a caller who
+    # had checked for SANDHI_OK read from address 0. The transport refuses that
+    # shape itself (`body_len > 0` and no body) whatever sandhi does, and this is
+    # what sandhi does.
     var oom_sb = str_builder_new();
     str_builder_add_cstr(oom_sb,
       "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8000\r\n\r\n");
@@ -979,24 +1003,9 @@ fn main() {
     var bad = sandhi_http_response_parse_a(tiny, str_data(oom_raw), str_len(oom_raw));
     assert(bad != 0, "the framing returns a response object at all");
 
-    # The hazard itself: a positive length with no buffer behind it.
-    if (sandhi_http_err_kind(bad) == SANDHI_OK) {
-        assert(sandhi_http_body_len(bad) > 0,
-          "folded sandhi 1.9.9 reports OK with a positive body_len...");
-        assert_eq(sandhi_http_body(bad), 0, "...and a NULL body pointer — the defect");
-    }
+    assert_eq(sandhi_http_err_kind(bad), SANDHI_ERR_INTERNAL, "and it is an error");
 
-    # Whichever way the folded sandhi behaves, the predicate agnos guards on must
-    # refuse this response rather than hand it to the parser.
-    var framing_errored = 0;
-    if (sandhi_http_err_kind(bad) != SANDHI_OK) { framing_errored = 1; }
-    var guard_trips = 0;
-    if (sandhi_http_body_len(bad) > 0 && sandhi_http_body(bad) == 0) { guard_trips = 1; }
-    assert(framing_errored == 1 || guard_trips == 1,
-      "agnos never reaches the parser: either framing errors, or the null-body guard trips");
-
-    # And a response that FITS is still parsed normally, so the guard is not
-    # simply refusing everything.
+    # And a response that fits is still read, so it is not refusing everything.
     var roomy = arena_allocator(65536);
     var good = sandhi_http_response_parse_a(roomy, str_data(oom_raw), str_len(oom_raw));
     assert_eq(sandhi_http_err_kind(good), SANDHI_OK, "a sufficient arena still frames OK");

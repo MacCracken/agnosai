@@ -105,8 +105,6 @@ var _t_status = 200;
 var _t_body = 0;
 var _t_last_path = 0;
 var _t_first_path = 0;
-# A list for `/v1/models` alone, for the fallback.
-var _t_models_body = 0;
 var _t_gw_n = 0;
 # How many threads a read waits to have arrived, and for how long after, so that they all meet at it.
 var _t_arrived = 0;
@@ -126,12 +124,6 @@ fn _t_get(client, a, path: Str, out_body): i64 {
     }
     if (_t_get_ms > 0) { sleep_ms(_t_get_ms); }
     for (var h = 0; h < 60000 && atomic_load(&_t_get_held) == 1; h = h + 1) { sleep_ms(1); }
-    if (_t_models_body != 0) {
-        if (str_eq_cstr(path, "/v1/models") == 1) {
-            store64(out_body, _t_models_body);
-            return 200;
-        }
-    }
     if (_t_status >= 200 && _t_status < 300) { store64(out_body, _t_body); }
     return _t_status;
 }
@@ -144,7 +136,6 @@ fn _t_gw(status, body: Str): i64 {
     _t_body = body;
     _t_first_path = 0;
     _t_last_path = 0;
-    _t_models_body = 0;
     _t_get_ms = 0;
     _t_meet = 0;
     _t_arrived = 0;
@@ -216,26 +207,43 @@ var _T_STOP = 0;
 var _T_ANSWERS = 0;
 var _T_SERVED = 0;
 var _T_FIRST_LINE = 0;
+var _T_REQUEST = 0;
 
 fn _t_server(arg): i64 {
     var buf = alloc(65536);
+    # The server's own, as this process's global heap is what the suite counts. Two halves, so that the
+    # line it read last is still there while a test looks.
+    var a: i64[2];
+    a[0] = arena_allocator(65536);
+    a[1] = arena_allocator(65536);
     while (load64(&_T_STOP) == 0) {
         var at, cfd = sock_accept(_T_LFD);
         if (is_err_result(at) == 0) {
             if (load64(&_T_STOP) == 0) {
+                var ra = a[_T_SERVED & 1];
+                reset_via(ra);
                 var got = 0;
                 while (got < 60000) {
                     var rt, n = sock_recv(cfd, buf + got, 60000 - got);
                     if (is_err_result(rt) == 1 || n <= 0) { break; }
                     got = got + n;
-                    if (str_index_of_cstr(str_new(buf, got), "\r\n\r\n") >= 0) { break; }
+                    if (str_index_of_cstr(str_new_a(ra, buf, got), "\r\n\r\n") >= 0) { break; }
                 }
-                _T_FIRST_LINE = str_clone(str_new(buf, str_index_of_cstr(str_new(buf, got), "\r\n")));
+                var asked = str_new_a(ra, buf, got);
+                _T_FIRST_LINE = str_clone_a(ra, str_new_a(ra, buf, str_index_of_cstr(asked, "\r\n")));
+                _T_REQUEST = str_clone_a(ra, asked);
                 var i = _T_SERVED;
                 if (i >= vec_len(_T_ANSWERS)) { i = vec_len(_T_ANSWERS) - 1; }
                 _T_SERVED = _T_SERVED + 1;
                 var r = vec_get(_T_ANSWERS, i);
                 sock_send_all(cfd, r, strlen(r));
+                # Read to the client's close: one that closes with a request's body unread resets the
+                # connection, and a long answer still on its way goes with it.
+                var more = 1;
+                while (more == 1) {
+                    var dt, dn = sock_recv(cfd, buf, 60000);
+                    if (is_err_result(dt) == 1 || dn <= 0) { more = 0; }
+                }
             }
             sock_close(cfd);
         }
@@ -262,8 +270,14 @@ fn _t_server_start(): i64 {
 
 # `body` as a whole HTTP response, in a cstring.
 fn _t_http(status_line, body: Str): i64 {
+    return _t_http_with(status_line, "", body);
+}
+
+# `_t_http`, with `more` header lines, each starting with its line end.
+fn _t_http_with(status_line, more, body: Str): i64 {
     var sb = str_builder_new();
     str_builder_add_cstr(sb, status_line);
+    str_builder_add_cstr(sb, more);
     str_builder_add_cstr(sb, "\r\nContent-Type: application/json\r\nContent-Length: ");
     str_builder_add_int(sb, str_len(body));
     str_builder_add_cstr(sb, "\r\nConnection: close\r\n\r\n");
@@ -496,44 +510,28 @@ fn test_tiers(): i64 {
     _t_pick(lc, AGNOSAI_TIER_CAPABLE, "llama3.2:1b", "and Capable, not the middle of a tie");
     _t_pick(lc, AGNOSAI_TIER_PREMIUM, "llama3.2:1b", "and Premium, not the end of one");
 
-    # --- `/v1/models`: ids and owners ---
+    # --- a list with ids and owners alone ---
     var old = _t_parse(str_from("{\"object\":\"list\",\"data\":[\
 {\"id\":\"llama3.2:1b\",\"object\":\"model\",\"owned_by\":\"ollama\"},\
 {\"id\":\"claude-sonnet-5-5\",\"object\":\"model\",\"owned_by\":\"anthropic\"}]}"));
-    _t_pick(old, AGNOSAI_TIER_PREMIUM, "llama3.2:1b", "the older list has no tiers to tell apart");
+    _t_pick(old, AGNOSAI_TIER_PREMIUM, "llama3.2:1b", "has no tiers to tell apart");
     assert(str_eq(agnosai_model_entry_owned_by(agnosai_model_catalog_get(old, 1)),
         str_from("anthropic")) == 1, "and still has owners");
 
-    # --- what no chat call can use never stands for a tier ---
+    # --- what no chat call can use never stands for a tier: hoosh says which those are ---
     var xb = str_builder_new();
-    _t_entry(xb, "nomic-embed-text", "ollama", 0, 0, 0);
-    _t_entry(xb, "text-embedding-3-small", "openai", 1, 1, 0);
-    _t_entry(xb, "whisper-1", "whisper", 0, 0, 0);
-    _t_entry(xb, "tts-1", "openai", 1, 1, 0);
-    _t_entry(xb, "gpt-4o-transcribe", "openai", 1, 1, 0);
-    _t_entry(xb, "dall-e-3", "openai", 1, 1, 0);
-    _t_entry(xb, "gpt-image-1", "openai", 1, 1, 0);
-    _t_entry(xb, "omni-moderation-latest", "openai", 1, 1, 0);
-    _t_entry(xb, "gpt-4o-realtime", "openai", 1, 1, 0);
-    _t_entry(xb, "gpt-4o-audio", "openai", 1, 1, 0);
-    _t_entry(xb, "davinci-002", "openai", 1, 1, 0);
-    _t_entry(xb, "babbage-002", "openai", 1, 1, 0);
-    _t_entry(xb, "sora-2", "openai", 1, 1, 0);
-    _t_entry(xb, "Nomic-EMBED-Large", "openai", 1, 1, 0);
+    _t_hentry(xb, "nomic-embed-text", "ollama", 0, 0, 0, "embedding", 0);
+    _t_hentry(xb, "whisper-1", "whisper", 0, 0, 0, "other", 0);
+    _t_hentry(xb, "gpt-image-1", "openai", 1, 1, 0, "other", 0);
     var xc = _t_parse(_t_list(xb));
-    assert_eq(agnosai_model_catalog_count(xc), 14, "all still listed: an agent can name one");
+    assert_eq(agnosai_model_catalog_count(xc), 3, "all still listed: an agent can name one");
     assert_eq(agnosai_model_catalog_pick(xc, AGNOSAI_TIER_FAST), 0,
       "and none stands for a tier, as one embedder costs less than any chat model");
     assert_eq(agnosai_model_catalog_pick(xc, AGNOSAI_TIER_PREMIUM), 0, "at any tier");
-    var chat = str_builder_new();
-    _t_entry(chat, "nomic-embed-text", "ollama", 0, 0, 0);
-    _t_entry(chat, "llama3.2:1b", "ollama", 0, 0, 0);
-    _t_pick(_t_parse(_t_list(chat)), AGNOSAI_TIER_FAST, "llama3.2:1b",
-      "a box with an embedder pulled serves its chat model, first listed or not");
     return 0;
 }
 
-# --- hoosh 2.10.2: tier, kind and tools ------------------------------------
+# --- tier, kind and tools ---------------------------------------------------
 
 # Capabilities as hoosh 2.10.2 writes them: vision, tools, thinking, effort, each only when said.
 var _T_TOOLS_NO = "\"capabilities\":{\"vision\":true,\"tools\":false}";
@@ -620,12 +618,12 @@ fn test_hoosh_fields(): i64 {
     var bge = agnosai_model_catalog_get(pc, 1);
     assert_eq(agnosai_model_entry_kind(bge), AGNOSAI_MODEL_KIND_EMBEDDING, "embedding read");
     assert_eq(agnosai_model_entry_chat(bge), 0,
-      "bge-m3 is no chat model, and holds none of the twelve words: only `kind` could say so");
+      "bge-m3 is no chat model, and nothing in its id says so: only `kind` can");
     assert_eq(agnosai_model_entry_hoosh_tier(bge), AGNOSAI_HOOSH_TIER_UNDECLARED, "no tier: none said");
     assert_eq(agnosai_model_entry_tools(bge), 0 - 1, "no tools bit: -1, nobody said");
     var audio = agnosai_model_catalog_get(pc, 2);
     assert_eq(agnosai_model_entry_chat(audio), 1,
-      "hoosh's `chat` outranks the words: `audio` is one of the twelve, and this one chats");
+      "hoosh's `chat` is the word for it, whatever its id says");
     assert_eq(agnosai_model_entry_tools(audio), 1, "tools: true read as 1");
     assert_eq(agnosai_model_entry_hoosh_tier(audio), AGNOSAI_HOOSH_TIER_STANDARD, "standard read");
     var rerank = agnosai_model_catalog_get(pc, 3);
@@ -640,11 +638,26 @@ fn test_hoosh_fields(): i64 {
       AGNOSAI_HOOSH_TIER_REASONING, "reasoning read");
     var plain = agnosai_model_catalog_get(pc, 6);
     assert_eq(agnosai_model_entry_kind(plain), AGNOSAI_MODEL_KIND_UNDECLARED, "no kind: undeclared");
-    assert_eq(agnosai_model_entry_chat(plain), 1, "and the words take it for chat, as before");
+    assert_eq(agnosai_model_entry_chat(plain), 1, "which is chat, as nothing in its id says otherwise");
     assert_eq(agnosai_model_entry_chat(agnosai_model_catalog_get(pc, 7)), 0,
-      "with no kind the words still keep whisper-1 off, for a gateway older than 2.10.2");
-    assert_eq(agnosai_model_entry_chat(agnosai_model_catalog_get(pc, 8)), 1,
-      "a tier with no kind is still chat by the words");
+      "and whisper-1 is not: with no kind, the words in the id are all there is");
+    assert_eq(agnosai_model_entry_chat(agnosai_model_catalog_get(pc, 8)), 1, "and with a tier too");
+    var ids = vec_new();
+    vec_push(ids, "Qwen/Qwen3-Embedding-0.6B");
+    vec_push(ids, "openai/Whisper-large");
+    vec_push(ids, "TTS-1");
+    vec_push(ids, "gpt-4o-Transcribe");
+    vec_push(ids, "DALL-E-3");
+    vec_push(ids, "gpt-Image-1");
+    vec_push(ids, "omni-Moderation-latest");
+    vec_push(ids, "gpt-Realtime");
+    vec_push(ids, "gpt-Audio");
+    vec_push(ids, "Davinci-002");
+    vec_push(ids, "Babbage-002");
+    vec_push(ids, "Sora-2");
+    for (var w = 0; w < vec_len(ids); w = w + 1) {
+        assert_eq(_agnosai_model_is_chat(str_from(vec_get(ids, w))), 0, vec_get(ids, w));
+    }
 
     # --- the lineup ADR 030 was written against, as hoosh 2.10.2 lists it ---
     var cb = str_builder_new();
@@ -720,7 +733,16 @@ fn test_hoosh_fields(): i64 {
     _t_entry(ewb, "bge-m3:latest", "ollama", 0, 0, 0);
     _t_entry(ewb, "llama3.2:3b", "ollama", 0, 0, 0);
     _t_pick(_t_parse(_t_list(ewb)), AGNOSAI_TIER_FAST, "bge-m3:latest",
-      "which the words alone could not do: with no kind, the embedder is still first");
+      "which its place in the list cannot say: with no kind, the embedder is still first");
+
+    # --- the one hoosh 3.0.1 lets through: a vLLM server's embedder, spelled with a capital ---
+    var vb = str_builder_new();
+    _t_entry(vb, "Qwen/Qwen3-Embedding-0.6B", "vllm", 0, 0, 0);
+    _t_entry(vb, "Qwen/Qwen3-32B", "vllm", 0, 0, 0);
+    var vc = _t_parse(_t_list(vb));
+    _t_pick(vc, AGNOSAI_TIER_FAST, "Qwen/Qwen3-32B", "hoosh compares its words case for case, and this does not");
+    _t_pick(vc, AGNOSAI_TIER_CAPABLE, "Qwen/Qwen3-32B", "so no tier is an embedder");
+    _t_pick(vc, AGNOSAI_TIER_PREMIUM, "Qwen/Qwen3-32B", "listed first or not");
 
     # --- a tier with nothing in it takes the nearest, below before above ---
     var only = str_builder_new();
@@ -851,18 +873,11 @@ fn test_lookup(): i64 {
     assert_eq(agnosai_model_catalog_find(c, str_from("CLAUDE-OPUS-5-5")), 0, "and neither is a fold");
 
     var client = _t_gw(200, _t_claude_body());
-    assert(str_eq(agnosai_model_catalog_owner(client, str_from("claude-opus-5-5")),
-        str_from("anthropic")) == 1, "who owns a listed id");
-    assert_eq(agnosai_model_catalog_owner(client, str_from("gpt-6-sol")), 0, "nobody owns the rest");
     assert_eq(agnosai_model_catalog_listed(client, str_from("claude-opus-5-5")), 1, "listed");
     assert_eq(agnosai_model_catalog_listed(client, str_from("gpt-6-sol")), 0, "not listed");
 
-    var nobody = _t_gw(200, str_from("{\"data\":[{\"id\":\"anon\"}]}"));
-    assert_eq(agnosai_model_catalog_owner(nobody, str_from("anon")), 0, "an entry with no owner");
-
     var down = _t_gw(503, 0);
-    assert_eq(agnosai_model_catalog_owner(down, str_from("x")), 0, "no catalog owns nothing");
-    assert_eq(agnosai_model_catalog_listed(down, str_from("x")), 0, "and lists nothing");
+    assert_eq(agnosai_model_catalog_listed(down, str_from("x")), 0, "no catalog lists nothing");
     return 0;
 }
 
@@ -872,7 +887,6 @@ fn test_reads(): i64 {
     _t_means(once, AGNOSAI_TIER_CAPABLE, "claude-sonnet-5-5", "the first selection reads");
     _t_means(once, AGNOSAI_TIER_PREMIUM, "claude-fable-5-1", "the second is served from it");
     _t_means(once, AGNOSAI_TIER_FAST, "claude-haiku-5-5", "as is every tier");
-    agnosai_model_catalog_owner(once, str_from("claude-opus-5-5"));
     agnosai_model_catalog_listed(once, str_from("claude-opus-5-5"));
     assert_eq(_t_gets, 1, "one GET, however often it is asked");
     assert(str_eq_cstr(_t_first_path, "/v1/models/catalog") == 1, "of the catalog");
@@ -910,31 +924,19 @@ fn test_reads(): i64 {
     _t_means(back, AGNOSAI_TIER_FAST, "claude-haiku-5-5", "and found again after it went");
     assert_eq(_t_gets, 1, "with no second read");
 
-    # --- /v1/models on a 404, and only then ---
-    var fb = _t_gw(404, 0);
-    _t_models_body = str_from("{\"data\":[{\"id\":\"llama3.2:1b\",\"owned_by\":\"ollama\"}]}");
-    _t_means(fb, AGNOSAI_TIER_CAPABLE, "llama3.2:1b", "a gateway with no catalog falls back");
-    assert_eq(_t_gets, 2, "two GETs: the catalog, then the list");
-    assert(str_eq_cstr(_t_first_path, "/v1/models/catalog") == 1, "the catalog first");
-    assert(str_eq_cstr(_t_last_path, "/v1/models") == 1, "and the list after");
-
-    var nofb = _t_gw(503, 0);
-    _t_models_body = str_from("{\"data\":[{\"id\":\"llama3.2:1b\"}]}");
-    _t_refused(nofb, AGNOSAI_TIER_CAPABLE,
-      "no model catalog: hoosh returned HTTP 503; name a model on the agent, or set AGNOSAI_MODEL_CAPABLE",
-      "a 503 is a gateway that has one, and an older list would quietly lose the prices");
-    assert_eq(_t_gets, 1, "so nothing else is asked");
+    # --- a gateway with no catalog is not asked for its plain list (2.9.0) ---
+    var plain = _t_gw(404, 0);
+    _t_refused(plain, AGNOSAI_TIER_CAPABLE,
+      "no model catalog: hoosh returned HTTP 404; name a model on the agent, or set AGNOSAI_MODEL_CAPABLE",
+      "a 404 is no hoosh 3.0, or a base URL that is wrong");
+    assert_eq(_t_gets, 1, "and one GET says so");
+    assert(str_eq_cstr(_t_last_path, "/v1/models/catalog") == 1, "of the catalog");
 
     # --- no catalog: the named error ---
     var t = _t_gw(0 - SANDHI_ERR_CONNECT, 0);
     _t_refused(t, AGNOSAI_TIER_PREMIUM,
       "no model catalog: hoosh transport error: CONNECT; name a model on the agent, or set AGNOSAI_MODEL_PREMIUM",
       "a transport failure says its kind and the tier's variable, and no URL");
-    var both = _t_gw(404, 0);
-    _t_refused(both, AGNOSAI_TIER_FAST,
-      "no model catalog: hoosh returned HTTP 404; name a model on the agent, or set AGNOSAI_MODEL_FAST",
-      "a 404 on the fallback too is a 404");
-    assert_eq(_t_gets, 2, "after trying both");
     _t_refused(_t_gw(200, str_from("<html>")), AGNOSAI_TIER_CAPABLE,
       "no model catalog: hoosh answered with no model list; name a model on the agent, or set AGNOSAI_MODEL_CAPABLE",
       "a 2xx that is no list says so");
@@ -958,7 +960,6 @@ fn test_reads(): i64 {
     # --- a caller with an answer without one reads once ---
     var lazy = _t_gw(503, 0);
     assert_eq(agnosai_model_catalog_of(lazy), 0, "nothing to hold");
-    assert_eq(agnosai_model_catalog_owner(lazy, str_from("x")), 0, "and no owner");
     assert_eq(agnosai_model_catalog_listed(lazy, str_from("x")), 0, "and nothing listed");
     assert_eq(_t_gets, 1, "and none of them keeps asking: only a selection goes back");
 
@@ -996,32 +997,15 @@ fn test_reads(): i64 {
     return 0;
 }
 
-fn test_rationed(): i64 {
-    # --- a re-read costs the gateway memory it never gets back ---
-    agnosai_model_catalog_set_reread_ms(60000);
+fn test_not_rationed(): i64 {
+    # --- a gateway holds its list, so a refusal always asks (2.9.0) ---
     var c = _t_gw(200, _t_claude_body());
     assert(agnosai_model_catalog_of(c) != 0, "a read");
-    for (var i = 0; i < 50; i = i + 1) { agnosai_model_catalog_reread(c); }
-    assert_eq(_t_gets, 1, "fifty refusals inside the interval ask the gateway nothing");
-
-    agnosai_model_catalog_set_reread_ms(1);
-    sleep_ms(3);
     agnosai_model_catalog_reread(c);
-    assert_eq(_t_gets, 2, "and the first one past it does");
+    agnosai_model_catalog_reread(c);
+    assert_eq(_t_gets, 3, "and one more for each refusal, with no minute between them");
 
-    # --- a read that failed counts too: a gateway returning 503 is not asked harder ---
-    # The good read is left to age past the interval, so only the failed one can be what stops this.
-    var hurt = _t_gw(200, _t_claude_body());
-    assert(agnosai_model_catalog_of(hurt) != 0, "held");
-    sleep_ms(300);
-    agnosai_model_catalog_set_reread_ms(0);
-    _t_status = 503;
-    agnosai_model_catalog_reread(hurt);
-    agnosai_model_catalog_set_reread_ms(200);
-    agnosai_model_catalog_reread(hurt);
-    assert_eq(_t_gets, 2, "a failed re-read starts the interval");
-
-    # --- a selection with nothing to pick is not rationed: that is a gateway coming back ---
+    # --- and a gateway coming back is asked at once ---
     var back = _t_gw(503, 0);
     assert(_t_choose(back, AGNOSAI_TIER_CAPABLE) != 0, "down");
     assert(_t_choose(back, AGNOSAI_TIER_CAPABLE) != 0, "still down");
@@ -1029,7 +1013,6 @@ fn test_rationed(): i64 {
     _t_status = 200;
     _t_body = _t_claude_body();
     _t_means(back, AGNOSAI_TIER_CAPABLE, "claude-sonnet-5-5", "and it serves as soon as it is back");
-    agnosai_model_catalog_set_reread_ms(0);
     return 0;
 }
 
@@ -1134,50 +1117,12 @@ fn test_seam(): i64 {
     assert(bad < 0, "a URL that does not parse is one too");
     reset_via(a);
 
-    # --- a chat failure's detail, when hoosh's error body is not JSON ---
-    var ar = arena_allocator_growable(4096);
-    var broken = str_from("{\"error\":{\"message\":\"upstream provider returned HTTP 404: \
-{\"error\": \"model 'x' not found\"}\",\"type\":\"upstream_error\"}}");
-    assert_eq(bayan_json_v_parse_buf_a(ar, str_data(broken), str_len(broken)), 0,
-      "what hoosh writes for a provider's 404 with no message key does not parse");
-    var said = _agnosai_hoosh_detail_a(ar, 0, str_data(broken), str_len(broken));
-    assert(said != 0, "so its words are read off the body");
-    assert_eq(agnosai_hoosh_refused_model(said), 1, "and they say the id does not exist");
-    assert(str_eq_cstr(said, "upstream provider returned HTTP 404") == 1,
-      "those words alone: the rest is a provider's text, and it would reach a task's output");
-    var html = str_from("<html>bad gateway</html>");
-    assert_eq(_agnosai_hoosh_detail_a(ar, 0, str_data(html), str_len(html)), 0,
-      "anything else that does not parse says nothing");
-    assert_eq(_agnosai_hoosh_detail_a(ar, 0, 0, 0), 0, "as does no body");
-    var good = str_from("{\"error\":{\"message\":\"no provider for model\"}}");
-    assert(str_eq_cstr(_agnosai_hoosh_detail_a(ar,
-          bayan_json_v_parse_buf_a(ar, str_data(good), str_len(good)), str_data(good), str_len(good)),
-        "no provider for model") == 1, "and one that parses says what it says");
-    reset_via(ar);
-
     # --- the live pointer, end to end, to nothing ---
     var client = agnosai_hoosh_client_new(str_from("http://127.0.0.1:1"), str_from(""));
     assert_eq(agnosai_hoosh_client_get_fp(client), &_agnosai_hoosh_client_get_live,
       "a client reads live unless a suite says otherwise");
     assert_eq(agnosai_model_catalog_of(client), 0, "and a live read with nothing there is no catalog");
 
-    # --- a chat failure that says the id does not exist ---
-    assert_eq(agnosai_hoosh_refused_model(
-        str_from("hoosh returned HTTP 404: no provider for model")), 1,
-      "hoosh with no route for it");
-    assert_eq(agnosai_hoosh_refused_model(str_from(
-          "hoosh returned HTTP 502: upstream provider returned HTTP 404: model: claude-x")), 1,
-      "and a provider's 404, which hoosh hands back as a 502");
-    assert_eq(agnosai_hoosh_refused_model(str_from(
-          "hoosh returned HTTP 502: upstream provider returned HTTP 529: overloaded")), 0,
-      "a provider that is unwell is not one");
-    assert_eq(agnosai_hoosh_refused_model(str_from("hoosh returned HTTP 502: bad gateway")), 0,
-      "nor a bare 502");
-    assert_eq(agnosai_hoosh_refused_model(str_from("hoosh returned HTTP 500: model gpt-404")), 0,
-      "nor a 404 in a model's name");
-    assert_eq(agnosai_hoosh_refused_model(str_from("hoosh transport error: CONNECT")), 0,
-      "nor a transport failure");
-    assert_eq(agnosai_hoosh_refused_model(0), 0, "and no error is no refusal");
     return 0;
 }
 
@@ -1208,27 +1153,74 @@ fn test_socket(): i64 {
 
     # --- end to end: a live client's selection ---
     var client = agnosai_hoosh_client_new(_t_socket_url(), str_from(""));
+    var pre = alloc_used();
     var err = _t_choose(client, AGNOSAI_TIER_PREMIUM);
     assert_eq(err, 0, "a live client selects");
+    assert(alloc_used() - pre < 262144, "whose first read takes what its answer needs, and not the 2 MiB it may be");
     assert(str_eq(_t_chosen, str_from("claude-fable-5-1")) == 1, "off a catalog read over a socket");
 
-    # --- and the fallback, live, in one read ---
+    # --- a chat hoosh refuses, over the wire: its status, its code and its Retry-After (ADR 047) ---
     _T_ANSWERS = vec_new();
     _T_SERVED = 0;
-    vec_push(_T_ANSWERS, _t_http("HTTP/1.1 404 Not Found", str_from("{\"error\":{\"message\":\"no\"}}")));
-    vec_push(_T_ANSWERS, _t_http("HTTP/1.1 200 OK",
-        str_from("{\"data\":[{\"id\":\"llama3.2:1b\",\"owned_by\":\"ollama\"}]}")));
-    var sb2 = str_builder_new();
-    str_builder_add(sb2, _t_socket_url());
-    str_builder_add_cstr(sb2, "/fallback");
-    var older = agnosai_hoosh_client_new(str_builder_build(sb2), str_from(""));
-    var pre = alloc_used();
-    assert_eq(_t_choose(older, AGNOSAI_TIER_CAPABLE), 0, "a gateway with no catalog");
-    assert(alloc_used() - pre < 3 * 1048576,
-      "reserves one receive buffer for its two exchanges, as sandhi sizes each to the cap up front");
-    assert(str_eq(_t_chosen, str_from("llama3.2:1b")) == 1, "is read through its model list");
-    assert_eq(_T_SERVED, 2, "in two exchanges");
-    assert(str_eq_cstr(_T_FIRST_LINE, "GET /fallback/v1/models HTTP/1.1") == 1, "the second of them this");
+    vec_push(_T_ANSWERS, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 17\r\nContent-Length: 134\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"upstream provider returned HTTP 429: slow \\\"down\\\"\",\"type\":\"upstream_error\",\"code\":\"rate_limit_exceeded\"}, \"x\":1}"); #skip-lint: a response
+    vec_push(_T_ANSWERS, _t_http("HTTP/1.1 502 Bad Gateway", str_from("<html>a proxy</html>")));
+    vec_push(_T_ANSWERS, _t_http("HTTP/1.1 400 Bad Request", str_from("{\"error\":\"a text\"}")));
+    var creq = agnosai_inference_request_new(str_from("m"));
+    var cout: i64[1];
+    var limited = agnosai_hoosh_chat_in(_t_socket_url(), str_from(""), creq, &cout, 0);
+    assert(str_eq_cstr(limited,
+        "hoosh returned HTTP 429 (rate_limit_exceeded, upstream, retry after 17 s): upstream provider returned HTTP 429: slow \"down\"") == 1, #skip-lint
+      "a refusal says all of it, then what the provider said");
+    var proxy = agnosai_hoosh_chat_in(_t_socket_url(), str_from(""), creq, &cout, 0);
+    assert(str_eq_cstr(proxy, "hoosh returned HTTP 502") == 1, "a body that is not JSON says its status alone");
+    var bare = agnosai_hoosh_chat_in(_t_socket_url(), str_from(""), creq, &cout, 0);
+    assert(str_eq_cstr(bare, "hoosh returned HTTP 400") == 1, "as does one whose error is no object");
+
+    # A refusal's text is the request's: a gateway that refuses for a day must not grow the process.
+    _T_ANSWERS = vec_new();
+    _T_SERVED = 0;
+    vec_push(_T_ANSWERS, _t_http("HTTP/1.1 429 Too Many Requests",
+        str_from("{\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit\",\"code\":\"rate_limit_exceeded\"}}")));
+    var turned = arena_allocator_growable(65536);
+    var held = 0;
+    var at = _t_socket_url();
+    for (var tn = 0; tn < 24; tn = tn + 1) {
+        if (tn == 4) { held = alloc_used(); }
+        reset_via(turned);
+        var tq = agnosai_inference_request_new_a(turned, str_from_a(turned, "m"));
+        var said = agnosai_hoosh_chat_in(at, str_from_a(turned, ""), tq, &cout, 0);
+        if (tn == 23) {
+            assert_eq(str_contains_cstr(said, "(rate_limit_exceeded): slow down"), 1, "refused each time");
+        }
+    }
+    assert_eq(alloc_used() - held, 0, "twenty refusals leave nothing on the global heap");
+
+    # --- an answer out of hoosh's cache costs nothing, and one that thought at length arrives ---
+    _T_ANSWERS = vec_new();
+    _T_SERVED = 0;
+    var paid = "{\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"cost_micro_usd\":450,\"provider\":\"p\"}}"; #skip-lint: a response
+    vec_push(_T_ANSWERS, _t_http_with("HTTP/1.1 200 OK", "\r\nX-Hoosh-Cache: MISS", str_from(paid)));
+    vec_push(_T_ANSWERS, _t_http_with("HTTP/1.1 200 OK", "\r\nX-Hoosh-Cache: HIT", str_from(paid)));
+    vec_push(_T_ANSWERS, _t_http_with("HTTP/1.1 200 OK", "\r\nX-Hoosh-Cache: SEMANTIC", str_from(paid)));
+    var long_thought = str_builder_new();
+    str_builder_add_cstr(long_thought, "{\"choices\":[{\"message\":{\"content\":\"short\",\"reasoning_content\":\"");
+    for (var k = 0; k < 200000; k = k + 1) { str_builder_add_cstr(long_thought, "0123456789"); }
+    str_builder_add_cstr(long_thought, "\"}}]}");
+    vec_push(_T_ANSWERS, _t_http("HTTP/1.1 200 OK", str_builder_build(long_thought)));
+    assert_eq(agnosai_hoosh_chat_in(_t_socket_url(), str_from("tok"), creq, &cout, 0), 0, "a chat that works");
+    assert_eq(agnosai_inference_response_cost_micro_usd(load64(&cout)), 450, "a real inference costs what it cost");
+    assert(str_contains_cstr(_T_REQUEST, "\r\nAuthorization: Bearer tok\r\n") == 1, "asked with the gateway's token");
+    agnosai_hoosh_chat_in(_t_socket_url(), str_from(""), creq, &cout, 0);
+    assert_eq(agnosai_inference_response_cost_micro_usd(load64(&cout)), 0, "a HIT costs nothing");
+    assert_eq(agnosai_inference_response_total_tokens(load64(&cout)), 10, "and is as long as it is");
+    assert(str_contains_cstr(_T_REQUEST, "Authorization") == 0, "with no token none is sent");
+    agnosai_hoosh_chat_in(_t_socket_url(), str_from(""), creq, &cout, 0);
+    assert_eq(agnosai_inference_response_cost_micro_usd(load64(&cout)), 0, "nor does a SEMANTIC one");
+    store64(&cout, 0);
+    assert_eq(agnosai_hoosh_chat_in(_t_socket_url(), str_from(""), creq, &cout, 0), 0,
+      "2,000,000 bytes of thinking is an answer, and 300,000 were a transport failure through 2.8.7");
+    assert(load64(&cout) != 0 && str_eq_cstr(agnosai_inference_response_content(load64(&cout)), "short") == 1,
+      "with what it came to");
 
     # --- what a re-read that finds the same bytes costs, on the live path ---
     _T_ANSWERS = vec_new();
@@ -1239,9 +1231,7 @@ fn test_socket(): i64 {
     for (var i = 0; i < 8; i = i + 1) { agnosai_model_catalog_reread(live); }
     var before = alloc_used();
     for (var j = 0; j < 50; j = j + 1) { agnosai_model_catalog_reread(live); }
-    var each = (alloc_used() - before) / 50;
-    # sandhi's own 480 B or so per exchange (roadmap B39), and nothing of the catalog's.
-    assert(each < 1024, "a live re-read keeps no catalog, and leaves only what any exchange does");
+    assert_eq(alloc_used() - before, 0, "a live re-read of the same bytes leaves nothing on the global heap");
 
     # --- what no gateway holds: a cap is a failed read, not a fault ---
     store64(&_T_STOP, 1);
@@ -1257,10 +1247,8 @@ fn main(): i64 {
     test_tiers();
     test_hoosh_fields();
     test_lookup();
-    # A suite re-reads at once to see what a re-read does. `test_rationed` is the interval's own.
-    agnosai_model_catalog_set_reread_ms(0);
     test_reads();
-    test_rationed();
+    test_not_rationed();
     test_override();
     test_concurrent();
     test_read_log();

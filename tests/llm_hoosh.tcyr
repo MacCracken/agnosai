@@ -89,6 +89,16 @@ fn _t_tool_wire_suite(): i64 {
     assert(str_contains_cstr(body, "{\"role\":\"tool\",\"content\":\"ok\",\"tool_call_id\":\"c1\"}") == 1,
       "and its reply names it");
 
+    # A turn of a model that thought first takes its thoughts back with it (ADR 047).
+    assert_eq(str_contains_cstr(body, "reasoning_content"), 0, "one that did not has no such key");
+    var thinks = agnosai_inference_request_new(str_from("m"));
+    agnosai_inference_request_say_tool_turn(thinks, str_from("so"), calls, str_from("first \"this\""));
+    var turn = vec_get(agnosai_inference_request_messages(thinks), 0);
+    _t_assert_str(agnosai_chat_message_reasoning(turn), "first \"this\"", "the turn holds what was thought");
+    assert_eq(agnosai_chat_message_tool_calls(turn), calls, "and the calls it led to");
+    assert(str_contains_cstr(agnosai_inference_request_to_json(thinks), "\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"a\\\":1}\"}}],\"reasoning_content\":\"first \\\"this\\\"\"}") == 1,  #skip-lint: a request
+      "and sends it beside them, under the name hoosh takes it by");
+
     # The shapes a gateway answers with.
     var call = "\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"n\",\"arguments\":\"{\\\"k\\\":2}\"}}]";  #skip-lint: a response
     var sb = str_builder_new();
@@ -103,6 +113,22 @@ fn _t_tool_wire_suite(): i64 {
     _t_assert_str(agnosai_chat_tool_call_name(tc), "n", "the name");
     _t_assert_str(agnosai_chat_tool_call_arguments(tc), "{\"k\":2}", "and the arguments, unescaped");
     _t_assert_str(agnosai_inference_response_finish_reason(r), "tool_calls", "and why it stopped");
+    assert_eq(agnosai_inference_response_reasoning(r), 0, "with no thinking said");
+
+    sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"choices\":[{\"message\":{\"reasoning_content\":\"hm\",\"content\":\"\",");
+    str_builder_add_cstr(sb, call);
+    str_builder_add_cstr(sb, "}}]}");
+    var thought = agnosai_hoosh_response_from_body(str_builder_build(sb));
+    _t_assert_str(agnosai_inference_response_reasoning(thought), "hm", "what a model thought before its calls is read");
+    assert_eq(agnosai_inference_response_reasoning(agnosai_inference_response_clone_a(default_alloc(), thought)), 0,
+      "and is left behind with them when the conversation ends");
+    var answered = agnosai_hoosh_response_from_body(str_from(
+        "{\"choices\":[{\"message\":{\"reasoning_content\":\"hm\",\"content\":\"42\"}}]}"));
+    assert_eq(agnosai_inference_response_reasoning(answered), 0, "a final answer's is not kept: nothing would send it");
+    _t_assert_str(agnosai_inference_response_content(answered), "42", "and is not taken for the answer");
+    assert_eq(agnosai_inference_response_with_reasoning(answered, str_from("x")), answered, "the setter chains");
+    _t_assert_str(agnosai_inference_response_reasoning(answered), "x", "and is read back");
 
     sb = str_builder_new();
     str_builder_add_cstr(sb, "{\"choices\":[{\"message\":{");
@@ -433,18 +459,20 @@ fn main() {
     assert_eq(agnosai_inference_response_cost_micro_usd(rresp), 9, "and the cost");
 
     # (b) Memory. A dead gateway exercises the whole request build and connect.
-    # After the first call grows a pooled arena, a call leaves on the global bump
-    # only sandhi's connect path (~120 B measured; filed with sandhi) and its
-    # error Str — 2.1.5 left ~1.5 KB here, and ~256 KiB against a live gateway.
-    var greq = agnosai_inference_request_new(str_from("m"));
+    # After the first call grows a pooled arena, a call leaves nothing on the global
+    # heap: its error is in the request's allocator — 2.1.5 left ~1.5 KB here, and
+    # ~256 KiB against a live gateway.
+    var gar = arena_allocator(65536);
+    var greq = agnosai_inference_request_new_a(gar, str_from("m"));
+    var gurl = str_from("http://127.0.0.1:1");
+    var gkey = str_from("k");
     var gout: i64[1];
-    agnosai_hoosh_chat_in(str_from("http://127.0.0.1:1"), str_from("k"), greq, &gout, 0);
+    agnosai_hoosh_chat_in(gurl, gkey, greq, &gout, 0);
     var g_before = alloc_used();
     for (var gi = 0; gi < 20; gi = gi + 1) {
-        agnosai_hoosh_chat_in(str_from("http://127.0.0.1:1"), str_from("k"), greq, &gout, 0);
+        assert(agnosai_hoosh_chat_in(gurl, gkey, greq, &gout, 0) != 0, "a dead gateway is an error");
     }
-    var g_per = (alloc_used() - g_before) / 20;
-    assert(g_per < 1024, "a chat call leaves under 1 KiB on the global bump (sandhi's connect path and the error Str)");
+    assert_eq(alloc_used() - g_before, 0, "a chat call leaves nothing on the global heap");
 
     # --- a transport error says what failed, and not where (2.2.4) ---
     # This text becomes a task's `output`, which a consumer serves and stores. Through 2.2.3 it
@@ -506,18 +534,43 @@ fn main() {
         if (is_err_result(st2) == 0) { listening = 1; }
     }
     assert_eq(agnosai_hoosh_set_timeouts(0, 1, 1), 0 - 1, "a timeout of 0 is refused");
+    assert_eq(AGNOSAI_HOOSH_IO_MS, AGNOSAI_HOOSH_TOTAL_MS,
+      "a byte is waited for as long as the whole answer, as hoosh sends none until it has it all");
+    assert(AGNOSAI_HOOSH_IO_MS > 600000, "which is longer than hoosh gives a provider");
+    var unpriced = agnosai_hoosh_response_from_body(str_from("{\"choices\":[{\"message\":{\"content\":\"a\"}}]}"));
+    var was = agnosai_inference_response_cost_micro_usd(unpriced);
+    agnosai_inference_response_with_cache(unpriced, AGNOSAI_HOOSH_CACHE_HIT);
+    assert_eq(agnosai_inference_response_cost_micro_usd(unpriced), was, "a cached answer with no price has none still");
+
+    # --- the gateway's token, as an operator's file or shell gives it (2.9.0) ---
+    assert(str_eq_cstr(agnosai_hoosh_token_from(str_from("t0ken-._~+/=")), "t0ken-._~+/=") == 1, "a token is itself");
+    assert(str_eq_cstr(agnosai_hoosh_token_from(str_from("t0ken\n")), "t0ken") == 1, "without the file's last newline");
+    assert(str_eq_cstr(agnosai_hoosh_token_from(str_from(" \tt0ken\r\n")), "t0ken") == 1, "nor spaces around it");
+    assert_eq(agnosai_hoosh_token_from(str_from("")), 0, "an empty one is none");
+    assert_eq(agnosai_hoosh_token_from(str_from(" \n")), 0, "as is a blank one");
+    assert_eq(agnosai_hoosh_token_from(0), 0, "and none at all");
+    assert_eq(agnosai_hoosh_token_from(str_from("two\nlines")), 0,
+      "one with a line end inside cannot be sent, and sandhi would send no header");
+    assert_eq(agnosai_hoosh_token_from(str_from("two words")), 0, "nor one with a space");
+    assert_eq(agnosai_hoosh_token_from(str_from("t\xc3\xa9")), 0, "nor one that is not ASCII");
     if (listening == 1) {
         var hsb = str_builder_new();
         str_builder_add_cstr(hsb, "http://127.0.0.1:");
         str_builder_add_int(hsb, lport);
         var hbase = str_builder_build(hsb);
-        assert_eq(agnosai_hoosh_set_timeouts(200, 200, 400), 0, "the ceilings can be set");
-        assert_eq(agnosai_hoosh_total_timeout_ms(), 400, "and read back");
-        var h0 = clock_now_ns();
+        # The one for a read and the one for the whole, each by itself: the other is a minute, and the call is
+        # held to half of one.
+        assert_eq(agnosai_hoosh_set_timeouts(200, 200, 60000), 0, "the ceilings can be set");
+        assert_eq(agnosai_hoosh_total_timeout_ms(), 60000, "and read back");
+        var h0 = clock_now_ms();
         var hrc = agnosai_hoosh_chat_in(hbase, str_from(""), greq, &gout, 0);
-        var hung_ms = (clock_now_ns() - h0) / 1000000;
         assert(hrc != 0, "a gateway that never answers is an error");
-        assert(hung_ms < 60000, "after its timeout — not forever, as through 2.1.5");
+        assert(clock_now_ms() - h0 < 30000, "after its limit on a read — not forever, as through 2.1.5");
+        agnosai_hoosh_set_timeouts(200, 60000, 400);
+        h0 = clock_now_ms();
+        hrc = agnosai_hoosh_chat_in(hbase, str_from(""), greq, &gout, 0);
+        assert(hrc != 0, "and is one again");
+        assert(clock_now_ms() - h0 < 30000, "after its limit on the whole exchange, when that is sooner");
         agnosai_hoosh_set_timeouts(AGNOSAI_HOOSH_CONNECT_MS, AGNOSAI_HOOSH_IO_MS, AGNOSAI_HOOSH_TOTAL_MS);
     } else {
         println("llm_hoosh: no loopback port to listen on; the hung-gateway check did not run");
@@ -641,6 +694,8 @@ fn main() {
     var h_empty = agnosai_hoosh_headers(str_from(""));
     assert_eq(sandhi_headers_count(h_empty), 1, "an empty api key means no Authorization header");
 
+    assert_eq(_agnosai_hoosh_headers_a(default_alloc(), str_from("sk-abc\n")), 0,
+      "a key that cannot be sent makes no request, not one without it");
     var h_key = agnosai_hoosh_headers(str_from("sk-abc"));
     assert_eq(sandhi_headers_count(h_key), 2, "an api key adds a second header");
     _t_assert_str(str_from(sandhi_headers_get(h_key, "Authorization")), "Bearer sk-abc",
@@ -648,7 +703,7 @@ fn main() {
 
     # --- B2: the `_a` forms (roadmap B2, `llm` group) --------------------
     #
-    # The two assertions state.md calls the contract for this work: an arena
+    # The two assertions that are the contract for this work: an arena
     # path that grows the global bump by **zero** bytes, and a wire that is
     # byte-identical to the global path. Both are mutation-verified — dropping
     # the allocator from a single call fails them.

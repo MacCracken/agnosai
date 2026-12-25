@@ -1,0 +1,216 @@
+# =========================================================================
+# hoosh_error.tcyr — what a failed chat call says, and how it is read back (ADR 047).
+#
+# The words after the first `: ` are a provider's, so most of this is about what they must not be able to do.
+# =========================================================================
+
+# Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
+
+include "src/hoosh_error.cyr"
+include "tests/test_helpers.cyr"
+
+fn _t_text(status, code, secs, detail): Str {
+    var c = 0;
+    var d = 0;
+    if (code != 0) { c = str_from(code); }
+    if (detail != 0) { d = str_from(detail); }
+    return agnosai_hoosh_error_text_a(default_alloc(), status, 0, c, secs, d);
+}
+
+# A provider's refusal, as hoosh's `error.type` says it is.
+fn _t_upstream(status, code, secs, detail): Str {
+    var c = 0;
+    if (code != 0) { c = str_from(code); }
+    return agnosai_hoosh_error_text_a(default_alloc(), status, str_from("upstream_error"), c, secs, str_from(detail));
+}
+
+fn _t_is(got: Str, want, name): i64 {
+    return assert(str_eq_cstr(got, want) == 1, name);
+}
+
+fn test_text(): i64 {
+    test_group("the text");
+    _t_is(_t_text(429, "rate_limit_exceeded", 20, "slow down"),
+      "hoosh returned HTTP 429 (rate_limit_exceeded, retry after 20 s): slow down", "all of it");
+    _t_is(_t_text(404, "model_not_found", 0 - 1, "no provider for model"),
+      "hoosh returned HTTP 404 (model_not_found): no provider for model", "with no Retry-After");
+    _t_is(_t_text(503, 0, 5, 0), "hoosh returned HTTP 503 (retry after 5 s)", "with that and nothing else");
+    _t_is(_t_text(502, 0, 0 - 1, "bad gateway"), "hoosh returned HTTP 502: bad gateway", "with no code");
+    _t_is(_t_text(500, 0, 0 - 1, 0), "hoosh returned HTTP 500", "and with nothing said at all");
+    _t_is(_t_text(429, "rate_limit_exceeded", 0, 0), "hoosh returned HTTP 429 (rate_limit_exceeded, retry after 0 s)",
+      "0 seconds is an answer");
+
+    # A provider's rate says it is one. hoosh's own limit has another `type`, and for the rest the status is enough.
+    _t_is(_t_upstream(429, "rate_limit_exceeded", 20, "slow down"),
+      "hoosh returned HTTP 429 (rate_limit_exceeded, upstream, retry after 20 s): slow down", "a provider's rate");
+    _t_is(_t_upstream(429, "insufficient_quota", 0 - 1, "x"),
+      "hoosh returned HTTP 429 (insufficient_quota, upstream): x", "with no Retry-After");
+    _t_is(_t_upstream(502, "upstream_error", 3, "x"), "hoosh returned HTTP 502 (upstream_error, retry after 3 s): x",
+      "a 502 is always one");
+    _t_is(_t_upstream(429, 0, 3, "x"), "hoosh returned HTTP 429 (retry after 3 s): x", "and it stands by a code only");
+    _t_is(agnosai_hoosh_error_text_a(default_alloc(), 429, str_from("rate_limit_error"),
+        str_from("rate_limit_exceeded"), 3, str_from("x")),
+      "hoosh returned HTTP 429 (rate_limit_exceeded, retry after 3 s): x", "hoosh's own limit does not");
+
+    # What is not a plain word is not written, so a body cannot finish the brackets for us.
+    _t_is(_t_text(400, "a) (b", 0 - 1, 0), "hoosh returned HTTP 400", "a code with a bracket is no code");
+    _t_is(_t_text(400, "invalid request", 0 - 1, 0), "hoosh returned HTTP 400", "nor one with a space");
+    _t_is(_t_text(400, "Invalid", 0 - 1, 0), "hoosh returned HTTP 400",
+      "nor one with a capital, which hoosh writes none of");
+    _t_is(_t_text(400, "", 0 - 1, 0), "hoosh returned HTTP 400", "nor an empty one");
+    _t_is(_t_text(400, "a23456789012345678901234567890123456789", 0 - 1, 0),
+      "hoosh returned HTTP 400 (a23456789012345678901234567890123456789)", "39 bytes are taken");
+    _t_is(_t_text(400, "a2345678901234567890123456789012345678901", 0 - 1, 0), "hoosh returned HTTP 400",
+      "and 41 are not");
+
+    # In the caller's allocator.
+    var ar = arena_allocator_growable(4096);
+    var code = str_from("upstream_error");
+    var detail = str_from("x");
+    var before = alloc_used();
+    agnosai_hoosh_error_text_a(ar, 502, code, code, 3, detail);
+    assert_eq(alloc_used() - before, 0, "and it is built where it is asked for");
+    return 0;
+}
+
+fn test_status(): i64 {
+    test_group("the status");
+    assert_eq(agnosai_hoosh_error_status(_t_text(429, "rate_limit_exceeded", 20, "x")), 429, "read back");
+    assert_eq(agnosai_hoosh_error_status(str_from("hoosh returned HTTP 502: x")), 502, "with no code");
+    assert_eq(agnosai_hoosh_error_status(str_from("hoosh returned HTTP 502")), 502, "and with nothing after it");
+    assert_eq(agnosai_hoosh_error_status(0), 0, "no error has none");
+    assert_eq(agnosai_hoosh_error_status(str_from("")), 0, "nor has an empty one");
+    assert_eq(agnosai_hoosh_error_status(str_from("hoosh returned HTTP 50")), 0, "nor one cut short");
+    assert_eq(agnosai_hoosh_error_status(str_from("hoosh returned HTTP 5000")), 0, "nor one with a digit too many");
+    assert_eq(agnosai_hoosh_error_status(str_from("hoosh returned HTTP 5x2: x")), 0, "nor one that is no number");
+    assert_eq(agnosai_hoosh_error_status(str_from("hoosh returned a body with no choices[0].message.content")), 0,
+      "nor another sentence that starts the same");
+    assert_eq(agnosai_hoosh_error_status(str_from("it said: hoosh returned HTTP 502: x")), 0,
+      "nor one that is quoted: only the front of a text counts");
+    return 0;
+}
+
+fn test_code(): i64 {
+    test_group("the code");
+    var e = _t_text(429, "rate_limit_exceeded", 20, "insufficient_quota (budget_exceeded)");
+    assert_eq(agnosai_hoosh_error_is(e, "rate_limit_exceeded"), 1, "read back beside a Retry-After");
+    assert_eq(agnosai_hoosh_error_is(e, "rate_limit"), 0, "the whole word, not its start");
+    assert_eq(agnosai_hoosh_error_is(e, "rate_limit_exceeded_x"), 0, "nor more than it");
+    assert_eq(agnosai_hoosh_error_is(e, "insufficient_quota"), 0, "and not a word its provider wrote");
+    assert_eq(agnosai_hoosh_error_is(e, "budget_exceeded"), 0, "in brackets or out of them");
+    assert_eq(agnosai_hoosh_error_is(_t_text(404, "model_not_found", 0 - 1, 0), "model_not_found"), 1,
+      "with nothing after it");
+    assert_eq(agnosai_hoosh_error_is(str_from("hoosh returned HTTP 502: x (model_not_found)"), "model_not_found"), 0,
+      "brackets after the first colon are the provider's");
+    assert_eq(agnosai_hoosh_error_is(str_from("hoosh returned HTTP 502 (model_not_found"), "model_not_found"), 0,
+      "ones that never close are nobody's");
+    assert_eq(agnosai_hoosh_error_is(str_from("hoosh returned HTTP 502"), "x"), 0,
+      "and a text that ends there has none");
+
+    var p = _t_upstream(429, "rate_limit_exceeded", 20, "x");
+    assert_eq(agnosai_hoosh_error_is(p, "rate_limit_exceeded"), 1, "a provider's is read the same");
+    assert_eq(agnosai_hoosh_error_coded(p), 1, "it has one");
+    assert_eq(agnosai_hoosh_error_retry_after_ms(p), 20000, "with its Retry-After");
+    assert_eq(agnosai_hoosh_error_coded(e), 1, "one with a code");
+    assert_eq(agnosai_hoosh_error_coded(_t_text(404, "model_not_found", 0 - 1, 0)), 1, "alone");
+    assert_eq(agnosai_hoosh_error_coded(_t_text(503, 0, 5, 0)), 0, "a Retry-After is no code");
+    assert_eq(agnosai_hoosh_error_coded(_t_text(503, 0, 0 - 1, "x (y)")), 0, "nor is what a provider put in brackets");
+    return 0;
+}
+
+fn test_retry_after(): i64 {
+    test_group("the Retry-After");
+    assert_eq(agnosai_hoosh_retry_after_secs("20"), 20, "seconds");
+    assert_eq(agnosai_hoosh_retry_after_secs("0"), 0, "none of them");
+    assert_eq(agnosai_hoosh_retry_after_secs("9999999"), 9999999, "seven digits");
+    assert_eq(agnosai_hoosh_retry_after_secs("10000000"), 0 - 1, "and not eight");
+    assert_eq(agnosai_hoosh_retry_after_secs(0), 0 - 1, "no header");
+    assert_eq(agnosai_hoosh_retry_after_secs(""), 0 - 1, "an empty one");
+    assert_eq(agnosai_hoosh_retry_after_secs("-5"), 0 - 1, "a negative one");
+    assert_eq(agnosai_hoosh_retry_after_secs("5 "), 0 - 1, "one with more in it");
+
+    # 1792567680 is 2026-10-21T07:28:00Z.
+    var day = "Wed, 21 Oct 2026 07:28:00 GMT";
+    assert_eq(agnosai_hoosh_retry_after_secs_at(day, 1792567680 - 90), 90, "a date is the seconds until it");
+    assert_eq(agnosai_hoosh_retry_after_secs_at(day, 1792567680), 0, "none once it is here");
+    assert_eq(agnosai_hoosh_retry_after_secs_at(day, 1792567680 + 5), 0, "or past");
+    assert_eq(agnosai_hoosh_retry_after_secs_at(day, 0), 9999999, "and no more than a number may say");
+    assert_eq(agnosai_hoosh_retry_after_secs_at("Thu, 01 Jan 1970 00:01:00 GMT", 0), 60, "January is the first month");
+    assert_eq(agnosai_hoosh_retry_after_secs_at("Thu, 31 Dec 1970 00:00:00 GMT", 364 * 86400 - 7), 7,
+      "and December the last");
+    assert_eq(agnosai_hoosh_retry_after_secs_at("Wed, 21 Okt 2026 07:28:00 GMT", 0), 0 - 1, "no month is no date");
+    assert_eq(agnosai_hoosh_retry_after_secs_at("Tue, 31 Feb 2026 07:28:00 GMT", 0), 0 - 1,
+      "nor is a day it does not have");
+    assert_eq(agnosai_hoosh_retry_after_secs_at("Wed, 21 Oct 2026 07:28:00 CET", 0), 0 - 1, "nor another zone's time");
+    assert_eq(agnosai_hoosh_retry_after_secs_at("Wed, 21 Oct 2026 07:28:00", 0), 0 - 1, "nor one with no zone");
+    assert_eq(agnosai_hoosh_retry_after_secs("Fri, 25 Dec 2099 23:59:00 GMT"), 9999999, "the clock is the machine's");
+
+    assert_eq(agnosai_hoosh_error_retry_after_ms(_t_text(429, "rate_limit_exceeded", 20, "retry after 9 s")), 20000,
+      "read back in milliseconds, and not the provider's words");
+    assert_eq(agnosai_hoosh_error_retry_after_ms(_t_text(503, 0, 5, 0)), 5000, "with no code");
+    assert_eq(agnosai_hoosh_error_retry_after_ms(_t_text(429, "x", 0, 0)), 0, "0 is read as 0");
+    assert_eq(agnosai_hoosh_error_retry_after_ms(_t_text(429, "x", 9999999, 0)), 9999999000, "the longest whole");
+    assert_eq(agnosai_hoosh_error_retry_after_ms(_t_text(429, "x", 0 - 1, "(retry after 9 s)")), 0 - 1, "none is none");
+    assert_eq(agnosai_hoosh_error_retry_after_ms(str_from("rate limited (retry after 9 s)")), 0 - 1,
+      "and a text that is not ours says nothing");
+    return 0;
+}
+
+fn test_what_it_means(): i64 {
+    test_group("what it means");
+    assert_eq(agnosai_hoosh_error_retryable(str_from("503 Service Unavailable")), 0 - 1,
+      "a text that is not ours is not judged");
+    assert_eq(agnosai_hoosh_error_retryable(0), 0 - 1, "nor is none");
+    assert_eq(agnosai_hoosh_error_retryable(_t_text(429, "rate_limit_exceeded", 0 - 1, 0)), 1, "a rate");
+    assert_eq(agnosai_hoosh_error_retryable(_t_text(429, "insufficient_quota", 0 - 1, 0)), 0, "money");
+    assert_eq(agnosai_hoosh_error_retryable(_t_text(403, "forbidden", 0 - 1, 0)), 0, "not allowed");
+    assert_eq(agnosai_hoosh_error_retryable(_t_text(501, "not_implemented", 0 - 1, 0)), 0,
+      "nor what hoosh does not do");
+    assert_eq(agnosai_hoosh_error_retryable(_t_text(504, "upstream_timeout", 0 - 1, 0)), 0,
+      "nor a prompt to pay for twice");
+
+    # --- what hoosh has asked again itself ---
+    assert_eq(agnosai_hoosh_error_retried(_t_text(502, "upstream_error", 0 - 1, 0)), 1, "a provider's failure");
+    assert_eq(agnosai_hoosh_error_retried(_t_text(429, "rate_limit_exceeded", 0 - 1, 0)), 1, "its rate");
+    assert_eq(agnosai_hoosh_error_retried(_t_text(408, "upstream_timeout", 0 - 1, 0)), 1, "its timeout");
+    assert_eq(agnosai_hoosh_error_retried(_t_upstream(429, "rate_limit_exceeded", 0, "x")), 1,
+      "and one that said when to come back, which hoosh waited out itself");
+    assert_eq(agnosai_hoosh_error_retried(_t_upstream(502, "upstream_error", 1, "x")), 1, "whatever its status");
+    assert_eq(agnosai_hoosh_error_retried(_t_text(429, "rate_limit_exceeded", 1, "slow down, upstream")), 0,
+      "but not hoosh's own limit, which it refuses at once, and whose message is not read");
+    assert_eq(agnosai_hoosh_error_retried(_t_text(503, "unavailable", 0 - 1, 0)), 0, "nor what hoosh says of itself");
+    assert_eq(agnosai_hoosh_error_retried(str_from("502")), 0, "nor a text that is not ours");
+    assert_eq(agnosai_hoosh_error_retried(0), 0, "nor none");
+
+    # --- a model that is not there (ADR 030) ---
+    assert_eq(agnosai_hoosh_refused_model(_t_text(404, "model_not_found", 0 - 1, "no provider for model")), 1,
+      "hoosh with no route for it");
+    assert_eq(agnosai_hoosh_refused_model(
+        _t_text(404, "model_not_found", 0 - 1, "upstream provider returned HTTP 404: x")), 1,
+      "and a provider that has retired it");
+    assert_eq(agnosai_hoosh_refused_model(_t_text(404, "not_found", 0 - 1, "not found")), 0,
+      "a path hoosh does not serve is not a model");
+    assert_eq(agnosai_hoosh_refused_model(str_from("hoosh returned HTTP 404: no provider for model")), 1,
+      "with no code a 404 is taken for one");
+    assert_eq(agnosai_hoosh_refused_model(str_from(
+          "hoosh returned HTTP 502 (upstream_error): upstream provider returned HTTP 404: model: x")), 0,
+      "and nothing a provider says of a 404 is, as hoosh 3.0 hands one on as it is");
+    assert_eq(agnosai_hoosh_refused_model(str_from("hoosh returned HTTP 500: model gpt-404")), 0, "nor a model's name");
+    assert_eq(agnosai_hoosh_refused_model(str_from("hoosh transport error: CONNECT")), 0, "nor a transport failure");
+    assert_eq(agnosai_hoosh_refused_model(0), 0, "and no error is no refusal");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_text();
+    test_status();
+    test_code();
+    test_retry_after();
+    test_what_it_means();
+    return assert_summary();
+}
+
+var f = main();
+if (f > 0) { f = 1; }
+sys_exit_group(f);

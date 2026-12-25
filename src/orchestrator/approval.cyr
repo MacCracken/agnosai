@@ -28,6 +28,11 @@
 #     polls the channel and sleeps between attempts until its deadline. The poll
 #     interval is a tunable rather than a constant because the deadline is
 #     minutes by default and a tight spin would burn a core for the whole window.
+#
+# **The waiter frees the channel, and nobody else can be in it then.** Whoever decides or cancels
+# touches a channel only with the gate's mutex held, and only while the pending map has it. The
+# waiter's last step takes that mutex and takes the channel out of the map if it is still there, so
+# what it frees is one no other thread has or can find (`_agnosai_approval_finish`).
 # =========================================================================
 
 # One log event, with this module's target and its span (ADR 042).
@@ -129,6 +134,14 @@ fn agnosai_approval_request_agent(r): i64 {
     return load64(r + AGN_AR_AGENT);
 }
 
+# Name on `obj`, an approval event's payload, the id its reviewer decides under (ADR 048): what
+# `POST /api/v1/approvals` takes and `agnosai_approval_submit_decision` is given. The task's own for its
+# answer, and one of its own for a tool call. Returns `obj`.
+fn _agnosai_approval_put_id_a(a, obj, approval_id: Str): i64 {
+    bayan_json_v_obj_set_a(a, obj, str_from_a(a, "approval_id"), bayan_json_v_str_new_a(a, approval_id));
+    return obj;
+}
+
 # Serialise an approval request.
 #
 # `agent` is `Option<String>` with no `skip_serializing_if`, so it emits as null
@@ -157,6 +170,9 @@ fn agnosai_approval_request_to_value_a(a, r): i64 {
 }
 
 # ApprovalGate — pending task id -> its decision channel.
+#
+# `PENDING` and `KEYS` hold the same key for a task, one clone of its id on the freelist, made
+# when it is registered and freed when it is forgotten.
 enum AgnosaiApprovalGateOff {
     AGN_AG_PENDING = 0;
     AGN_AG_KEYS = 8;
@@ -197,7 +213,8 @@ fn agnosai_approval_gate_pending_count(g): i64 {
     return n;
 }
 
-# The task ids currently awaiting a decision, in registration order.
+# The task ids currently awaiting a decision, in registration order: copies in `a`, as the gate's
+# own go when their task is decided.
 fn agnosai_approval_gate_pending_tasks_a(a, g): i64 {
     var mtx = load64(g + AGN_AG_MUTEX);
     mutex_lock(mtx);
@@ -206,38 +223,35 @@ fn agnosai_approval_gate_pending_tasks_a(a, g): i64 {
     var out = vec_new_a(a);
     for (var i = 0; i < vec_len(keys); i = i + 1) {
         var k = vec_get(keys, i);
-        if (map_has(pending, k) == 1) { vec_push_a(a, out, k); }
+        if (map_has(pending, k) == 1) { vec_push_a(a, out, str_clone_a(a, k)); }
     }
     mutex_unlock(mtx);
     return out;
 }
 
 # Global-allocator form of `agnosai_approval_gate_pending_tasks_a`.
-#
-# The vec is the arena's; the ids inside it are the gate's own process-lifetime
-# Strs, borrowed rather than copied — which is why this snapshot costs the
-# request nothing beyond the vec itself.
 fn agnosai_approval_gate_pending_tasks(g): i64 {
     return agnosai_approval_gate_pending_tasks_a(default_alloc(), g);
 }
 
-# Drop a task id from the key mirror. Caller holds the mutex.
-fn _agnosai_approval_forget(g, task_id: Str): i64 {
+# Take a task out of the pending map and the key mirror, and free their key. Caller holds the mutex.
+fn _agnosai_approval_forget_locked(g, task_id: Str): i64 {
+    var pending = load64(g + AGN_AG_PENDING);
     var keys = load64(g + AGN_AG_KEYS);
-    for (var i = 0; i < vec_len(keys); i = i + 1) {
-        if (str_eq(vec_get(keys, i), task_id) == 1) {
-            vec_remove(keys, i);
-            return 0;
-        }
-    }
-    return 0;
+    var key: Str = map_get_key(pending, task_id);
+    if (key == 0) { return 0; }
+    map_delete(pending, task_id);
+    vec_remove(keys, vec_find(keys, key));
+    fl_free(str_data(key));
+    return fl_free(key);
 }
 
-# Log an approval event.
-fn _agnosai_approval_log(level, msg, msg_len, task_id: Str): i64 {
+# Log an approval event. Its id is the task's for a task's answer, and one of its own for a question about calls
+# (ADR 048), which names no task.
+fn _agnosai_approval_log(level, msg, msg_len, approval_id: Str): i64 {
     if (sakshi_get_level() < level) { return 0; }
-    agnosai_log_kv("agnosai::orchestrator::approval", 0, level, msg, msg_len, "task", 4, str_data(task_id),
-      str_len(task_id));
+    agnosai_log_kv("agnosai::orchestrator::approval", 0, level, msg, msg_len, "approval_id", 11, str_data(approval_id),
+      str_len(approval_id));
     return 0;
 }
 
@@ -246,13 +260,16 @@ fn _agnosai_approval_log(level, msg, msg_len, task_id: Str): i64 {
 #
 # A refusal here is not "try again later": the oracle logs
 # "auto-rejecting", and the caller is expected to treat 0 as `Rejected`.
+#
+# ⚠ **The channel is for one wait**, which ends it: `agnosai_approval_wait_for_decision` or
+# `agnosai_approval_wait_until`, called once. One nobody waits on is never freed.
 fn agnosai_approval_request(g, task_id: Str): i64 {
     var mtx = load64(g + AGN_AG_MUTEX);
     mutex_lock(mtx);
     var pending = load64(g + AGN_AG_PENDING);
     if (map_size(pending) >= AGNOSAI_APPROVAL_MAX_PENDING) {
         mutex_unlock(mtx);
-        _agnosai_approval_log(SK_WARN, "approval gate at capacity, auto-rejecting", 40, task_id);
+        _agnosai_approval_log(SK_WARN, "approval gate at capacity, auto-rejecting", 41, task_id);
         return 0;
     }
 
@@ -261,13 +278,15 @@ fn agnosai_approval_request(g, task_id: Str): i64 {
     # A second request for a task still pending REPLACES the first. The earlier
     # waiter sees its channel is no longer the registered one and rejects at
     # once; the id is not pushed to the key mirror twice, which used to list it
-    # twice in `pending_tasks`. `map_set` stores the key pointer it is given, so
-    # the replacement hands it an owned clone as well.
-    var replacing = map_has(pending, task_id);
+    # twice in `pending_tasks`. The replacement goes in under the key the gate
+    # has already, as `map_set` stores the key pointer it is given.
     var ch = chan_new(1);
-    var key = str_clone(task_id);
+    var key = map_get_key(pending, task_id);
+    if (key == 0) {
+        key = str_clone_a(fl_allocator(), task_id);
+        vec_push(load64(g + AGN_AG_KEYS), key);
+    }
     map_set(pending, key, ch);
-    if (replacing == 0) { vec_push(load64(g + AGN_AG_KEYS), key); }
     mutex_unlock(mtx);
     _agnosai_approval_log(SK_DEBUG, "approval requested", 18, task_id);
     return ch;
@@ -297,8 +316,7 @@ fn agnosai_approval_submit_decision(g, task_id: Str, decision): i64 {
     # `+ 1` so an Approved decision is never the 0 that `chan_try_recv` returns
     # for "empty". The waiter subtracts it back.
     var sent = chan_try_send(ch, decision + 1);
-    map_delete(pending, task_id);
-    _agnosai_approval_forget(g, task_id);
+    _agnosai_approval_forget_locked(g, task_id);
     mutex_unlock(mtx);
 
     if (sent != 0) { return 0; }
@@ -311,6 +329,9 @@ fn agnosai_approval_submit_decision(g, task_id: Str, decision): i64 {
 # Returns 1 when something was cancelled. The channel is closed rather than just
 # dropped, so a waiter is released immediately and rejects — the oracle relies on
 # `Sender` drop for the same effect.
+#
+# ⚠ **Closed with the mutex still held (2.9.0).** The waiter leaves as soon as the entry is gone
+# and frees the channel, so a close after the unlock would be a close of freed memory.
 fn agnosai_approval_cancel(g, task_id: Str): i64 {
     var mtx = load64(g + AGN_AG_MUTEX);
     mutex_lock(mtx);
@@ -320,10 +341,9 @@ fn agnosai_approval_cancel(g, task_id: Str): i64 {
         mutex_unlock(mtx);
         return 0;
     }
-    map_delete(pending, task_id);
-    _agnosai_approval_forget(g, task_id);
-    mutex_unlock(mtx);
+    _agnosai_approval_forget_locked(g, task_id);
     chan_close(ch);
+    mutex_unlock(mtx);
     return 1;
 }
 
@@ -335,9 +355,38 @@ fn agnosai_approval_cancel(g, task_id: Str): i64 {
 #
 # On timeout the pending entry is removed, matching the oracle's cleanup, so a
 # decision arriving afterwards is answered "no pending approval" rather than
-# being delivered to nobody.
+# being delivered to nobody. One that was delivered first is the one returned.
+#
+# ⚠ **`ch` is freed by the time this returns (2.9.0)**, whatever ended the wait, so it is waited on
+# once and by one thread.
 fn agnosai_approval_wait_for_decision(g, ch, task_id: Str): i64 {
     return agnosai_approval_wait_until(g, ch, task_id, 0, 0, 0);
+}
+
+# End a wait on `ch`: withdraw its request if it is still registered, take a decision that was
+# delivered meanwhile, and free the channel. Returns that decision as it was sent, or 0.
+#
+# Only `ch`'s own registration, never a newer one's for the same task. The mutex is taken even
+# when the request is known to be gone: whoever took it out did that and their last touch of the
+# channel in one hold, so having it after them is what says they are finished.
+fn _agnosai_approval_finish(g, ch, task_id: Str): i64 {
+    var mtx = load64(g + AGN_AG_MUTEX);
+    mutex_lock(mtx);
+    if (map_get(load64(g + AGN_AG_PENDING), task_id) == ch) { _agnosai_approval_forget_locked(g, task_id); }
+    mutex_unlock(mtx);
+    var last = chan_try_recv(ch);
+    chan_free(ch);
+    return last;
+}
+
+# Whether `ch` is still the channel `task_id` waits on. A cancelled gate removed the entry, and a
+# newer request for the same task replaced it; either way nothing will arrive on `ch`.
+fn _agnosai_approval_is_pending(g, ch, task_id: Str): i64 {
+    var mtx = load64(g + AGN_AG_MUTEX);
+    mutex_lock(mtx);
+    var mine = map_get(load64(g + AGN_AG_PENDING), task_id) == ch;
+    mutex_unlock(mtx);
+    return mine;
 }
 
 # `agnosai_approval_wait_for_decision`, also giving up when the word at `cancelled` turns
@@ -351,65 +400,34 @@ fn agnosai_approval_wait_until(g, ch, task_id: Str, cancelled, deadline_ns, out_
     if (ch == 0) { return AGNOSAI_APPROVAL_REJECTED; }
 
     var deadline = clock_now_ns() + load64(g + AGN_AG_TIMEOUT_MS) * AGNOSAI_NS_PER_MS;
+    var got = 0;
+    var reason = 0;
     while (1 == 1) {
-        var got = chan_try_recv(ch);
-        if (got != 0) {
-            if (out_reason != 0) { store64(out_reason, AGNOSAI_APPROVAL_REASON_REVIEWER); }
-            return got - 1;
-        }
-
-        # The crew stopped wanting this answer. Withdrawn first, and then one last receive,
-        # so a decision that landed in between is the one returned.
-        var stop = 0;
-        if (cancelled != 0 && load64(cancelled) != 0) { stop = 1; }
-        elif (deadline_ns > 0 && clock_now_ns() >= deadline_ns) { stop = 2; }
-        if (stop != 0) {
-            agnosai_approval_cancel(g, task_id);
-            var last = chan_try_recv(ch);
-            if (last != 0) {
-                if (out_reason != 0) { store64(out_reason, AGNOSAI_APPROVAL_REASON_REVIEWER); }
-                return last - 1;
-            }
-            if (out_reason != 0) {
-                if (stop == 1) { store64(out_reason, AGNOSAI_APPROVAL_REASON_CANCELLED); }
-                else { store64(out_reason, AGNOSAI_APPROVAL_REASON_DEADLINE); }
-            }
-            return AGNOSAI_APPROVAL_REJECTED;
-        }
-
-        # Still registered under THIS channel? A cancelled gate removed the
-        # entry, and a newer request for the same task replaced it — either way
-        # nothing will arrive here. One last receive first, so a decision that
-        # was delivered in between is not lost.
-        var mtx = load64(g + AGN_AG_MUTEX);
-        mutex_lock(mtx);
-        var still_mine = 0;
-        if (map_get(load64(g + AGN_AG_PENDING), task_id) == ch) { still_mine = 1; }
-        mutex_unlock(mtx);
-        if (still_mine == 0) {
-            var late = chan_try_recv(ch);
-            if (late != 0) {
-                if (out_reason != 0) { store64(out_reason, AGNOSAI_APPROVAL_REASON_REVIEWER); }
-                return late - 1;
-            }
-            _agnosai_approval_log(SK_WARN, "approval channel dropped, rejecting", 35, task_id);
-            if (out_reason != 0) { store64(out_reason, AGNOSAI_APPROVAL_REASON_CANCELLED); }
-            return AGNOSAI_APPROVAL_REJECTED;
-        }
-
-        if (clock_now_ns() >= deadline) {
-            mutex_lock(mtx);
-            # Only this waiter's own registration — never a newer one's.
-            if (map_get(load64(g + AGN_AG_PENDING), task_id) == ch) {
-                map_delete(load64(g + AGN_AG_PENDING), task_id);
-                _agnosai_approval_forget(g, task_id);
-            }
-            mutex_unlock(mtx);
-            _agnosai_approval_log(SK_WARN, "approval timed out, rejecting", 29, task_id);
-            if (out_reason != 0) { store64(out_reason, AGNOSAI_APPROVAL_REASON_TIMEOUT); }
-            return AGNOSAI_APPROVAL_REJECTED;
-        }
+        got = chan_try_recv(ch);
+        if (got != 0) { break; }
+        # The crew stopped wanting this answer.
+        if (cancelled != 0 && load64(cancelled) != 0) { reason = AGNOSAI_APPROVAL_REASON_CANCELLED; break; }
+        if (deadline_ns > 0 && clock_now_ns() >= deadline_ns) { reason = AGNOSAI_APPROVAL_REASON_DEADLINE; break; }
+        if (_agnosai_approval_is_pending(g, ch, task_id) == 0) { break; }
+        if (clock_now_ns() >= deadline) { reason = AGNOSAI_APPROVAL_REASON_TIMEOUT; break; }
         sleep_ms(AGNOSAI_APPROVAL_POLL_MS);
     }
+
+    # Every way out goes through here, so a decision a reviewer was told had been delivered is the
+    # one returned, however close it ran to the end of the wait. Through 2.8.7 a timeout dropped it.
+    var last = _agnosai_approval_finish(g, ch, task_id);
+    if (got == 0) { got = last; }
+    if (got != 0) {
+        if (out_reason != 0) { store64(out_reason, AGNOSAI_APPROVAL_REASON_REVIEWER); }
+        return got - 1;
+    }
+    if (reason == 0) {
+        _agnosai_approval_log(SK_WARN, "approval channel dropped, rejecting", 35, task_id);
+        reason = AGNOSAI_APPROVAL_REASON_CANCELLED;
+    }
+    elif (reason == AGNOSAI_APPROVAL_REASON_TIMEOUT) {
+        _agnosai_approval_log(SK_WARN, "approval timed out, rejecting", 29, task_id);
+    }
+    if (out_reason != 0) { store64(out_reason, reason); }
     return AGNOSAI_APPROVAL_REJECTED;
 }

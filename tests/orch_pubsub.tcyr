@@ -277,6 +277,24 @@ fn main() {
     agnosai_pubsub_publish(ps4, done, payload);
     assert(str_eq(_t_next_topic(back), done) == 1, "and can be subscribed to again");
 
+    # --- a channel is given back by its subscriber, once the hub has closed it (2.9.0) ---
+    var ps5 = agnosai_pubsub_new();
+    var r1 = agnosai_pubsub_subscribe(ps5, done);
+    var r2 = agnosai_pubsub_subscribe(ps5, done);
+    var r3 = agnosai_pubsub_subscribe(ps5, str_from("build.*"));
+    assert_eq(agnosai_pubsub_release(ps5, r1), 0, "one still subscribed is not given back");
+    agnosai_pubsub_publish(ps5, done, payload);
+    assert(str_eq(_t_next_topic(r1), done) == 1, "and still gets what is published");
+    agnosai_pubsub_unsubscribe(ps5, done, r1);
+    assert_eq(agnosai_pubsub_release(ps5, r1), 1, "one that has left is");
+    assert_eq(agnosai_pubsub_release(ps5, r1), 0, "once");
+    agnosai_pubsub_unsubscribe_all(ps5, done);
+    assert(str_eq(_t_next_topic(r2), done) == 1, "one whose pattern was ended still has what was queued");
+    assert_eq(agnosai_pubsub_release(ps5, r2), 1, "until it is given back too");
+    assert_eq(agnosai_pubsub_release(ps5, r3), 0, "the other pattern's is not");
+    assert_eq(agnosai_pubsub_release(ps5, chan_new(1)), 0, "nor one that is no hub's");
+    assert_eq(agnosai_pubsub_pattern_count(ps5), 1, "with the other pattern still there");
+
     # --- resubscribing to an existing pattern reuses it ---
     # A fresh hub: `rx` above is subscribed to `task.*`, which has been matching
     # every `task.done` publish in this suite, so it carries a backlog.

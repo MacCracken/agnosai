@@ -30,15 +30,23 @@
 #    shape `telemetry/otlp`'s exporter thread uses and for the same reason.
 #
 # 3. **The reply is a 1-slot channel, not a `oneshot`.** `chan_new(1)` is a
-#    oneshot that does not consume itself; the caller reads it with `chan_recv`.
+#    oneshot that does not consume itself; the caller reads it with `chan_recv`,
+#    and gives it back with `agnosai_inference_queue_release`.
+#
+# ## Who holds a queued request
+#
+# Two threads do, and either may finish first: the caller, who reads the reply or
+# gives up on it, and whoever runs the item, who sends the reply. So the channel,
+# the record and the result inside it are one thing with two holds on it. Each side
+# lets its own go under the queue's `AGN_IQ_HOLDS` mutex when it will touch them no
+# more, and the second to do so frees them. Through 2.8.7 none was ever freed.
 #
 # ## `enqueue` held a mutex the oracle does not need — REMOVED (cyrius 6.5.19)
 #
-# The queue is 8 bytes and `enqueue` takes no lock of its own, which matches the
-# oracle. From this module's introduction until 6.5.19 it carried an
-# `AGN_IQ_MUTEX` at offset 8, held across `queue_item_new` and `cpq_enqueue`.
-# Recorded here because the reason was real and should not be re-derived — nor
-# re-introduced.
+# From this module's introduction until 6.5.19 the queue carried an
+# `AGN_IQ_MUTEX`, held across `queue_item_new` and `cpq_enqueue`. That is not the
+# mutex it has now, which is for the holds above. Recorded here because the reason
+# was real and should not be re-derived — nor re-introduced.
 #
 # **Why it existed.** majra's `queue_item_new` allocates with `fl_alloc`, and
 # `fl_alloc` was **not thread-safe**: `lib/freelist.cyr` popped the global
@@ -84,20 +92,21 @@ enum AgnosaiInferenceResultOff {
     AGN_IRES_SIZE = 16;
 }
 
+# Fill a result in place. Returns it.
+fn _agnosai_inference_result_fill(r, response, message): i64 {
+    store64(r + AGN_IRES_RESPONSE, response);
+    store64(r + AGN_IRES_ERROR, message);
+    return r;
+}
+
 # The `Ok` arm.
 fn agnosai_inference_result_ok(response): i64 {
-    var r = alloc(AGN_IRES_SIZE);
-    store64(r + AGN_IRES_RESPONSE, response);
-    store64(r + AGN_IRES_ERROR, 0);
-    return r;
+    return _agnosai_inference_result_fill(alloc(AGN_IRES_SIZE), response, 0);
 }
 
 # The `Err` arm, carrying the message `e.to_string()` would have produced.
 fn agnosai_inference_result_err(message: Str): i64 {
-    var r = alloc(AGN_IRES_SIZE);
-    store64(r + AGN_IRES_RESPONSE, 0);
-    store64(r + AGN_IRES_ERROR, message);
-    return r;
+    return _agnosai_inference_result_fill(alloc(AGN_IRES_SIZE), 0, message);
 }
 
 # The response, or 0 on the `Err` arm.
@@ -121,12 +130,22 @@ fn agnosai_inference_result_is_ok(r): i64 {
     return 0;
 }
 
-# QueuedInference — the payload the priority queue carries. 24 bytes.
+# QueuedInference — the payload the priority queue carries, on the freelist. The result it is
+# answered with is inside it, so one block goes when both sides have finished.
 enum AgnosaiQueuedInferenceOff {
     AGN_QI_REQUEST = 0;
     AGN_QI_REPLY = 8;
     AGN_QI_LABEL = 16;
-    AGN_QI_SIZE = 24;
+    AGN_QI_QUEUE = 24;
+    AGN_QI_HOLDS = 32;
+    AGN_QI_RESULT = 40;
+    AGN_QI_SIZE = 56;
+}
+
+# Who still holds one, as bits of `AGN_QI_HOLDS`.
+enum AgnosaiQueuedInferenceHold {
+    AGN_QI_CALLER = 1;
+    AGN_QI_WORKER = 2;
 }
 
 # The request to execute.
@@ -144,21 +163,21 @@ fn agnosai_queued_inference_label(q): i64 {
     return load64(q + AGN_QI_LABEL);
 }
 
-# InferenceQueue — 8 bytes.
-#
-# ⚠ It was 16, carrying an `AGN_IQ_MUTEX` at offset 8, from the module's
-# introduction until cyrius 6.5.19. See the header: that mutex existed only to
-# serialise majra's `queue_item_new` while `fl_alloc` was not thread-safe, and
-# nothing else ever read the field.
+# InferenceQueue. `REPLIES` is reply channel -> the queued request, for every reply its caller has
+# not released; `HOLDS` is the mutex over it and over each request's own holds.
 enum AgnosaiInferenceQueueOff {
     AGN_IQ_CPQ = 0;
-    AGN_IQ_SIZE = 8;
+    AGN_IQ_HOLDS = 8;
+    AGN_IQ_REPLIES = 16;
+    AGN_IQ_SIZE = 24;
 }
 
 # Create an empty inference queue — the oracle's `new()` and its `Default`.
 fn agnosai_inference_queue_new(): i64 {
     var q = alloc(AGN_IQ_SIZE);
     store64(q + AGN_IQ_CPQ, cpq_new());
+    store64(q + AGN_IQ_HOLDS, mutex_new());
+    store64(q + AGN_IQ_REPLIES, map_u64_new());
     return q;
 }
 
@@ -221,24 +240,67 @@ fn _agnosai_inference_queue_log_enqueued(label: Str, priority): i64 {
 # Enqueue a request at an explicit majra priority, returning the reply channel.
 #
 # The channel holds one value — the oracle's `oneshot::Receiver`. Read it with
-# `chan_recv`; it yields an `AgnosaiInferenceResult`.
+# `chan_recv`; it yields an `AgnosaiInferenceResult`. ⚠ **Then give it to
+# `agnosai_inference_queue_release`**, which is also how to give up on one: it and
+# the result stay until then.
 fn agnosai_inference_queue_enqueue(q, request, priority, label: Str): i64 {
     var reply = chan_new(1);
 
-    var queued = alloc(AGN_QI_SIZE);
+    var queued = fl_alloc(AGN_QI_SIZE);
     store64(queued + AGN_QI_REQUEST, request);
     store64(queued + AGN_QI_REPLY, reply);
     store64(queued + AGN_QI_LABEL, label);
+    store64(queued + AGN_QI_QUEUE, q);
+    store64(queued + AGN_QI_HOLDS, AGN_QI_CALLER | AGN_QI_WORKER);
+    _agnosai_inference_result_fill(queued + AGN_QI_RESULT, 0, 0);
+
+    var mtx = load64(q + AGN_IQ_HOLDS);
+    mutex_lock(mtx);
+    map_u64_set(load64(q + AGN_IQ_REPLIES), reply, queued);
+    mutex_unlock(mtx);
 
     _agnosai_inference_queue_log_enqueued(label, priority);
 
-    # No lock. `cpq_enqueue` takes majra's own mutex, `alloc` above has a
-    # process-wide spinlock, and since cyrius 6.5.19 so does the `fl_alloc`
-    # inside `queue_item_new` — see the header for the mutex this used to hold
+    # Not under that lock: `cpq_enqueue` takes majra's own mutex, and the
+    # allocators have theirs — see the header for the mutex this used to hold
     # and why it was never a complete fix.
     cpq_enqueue(load64(q + AGN_IQ_CPQ), queue_item_new(priority, queued));
 
     return reply;
+}
+
+# Let go of one side's hold on a queued request, and free it and its channel if the other's has
+# gone. The caller holds the queue's mutex and this releases it, so the free is outside it.
+fn _agnosai_inference_let_go_locked(queued, hold): i64 {
+    var left = load64(queued + AGN_QI_HOLDS) & ~hold;
+    store64(queued + AGN_QI_HOLDS, left);
+    mutex_unlock(load64(load64(queued + AGN_QI_QUEUE) + AGN_IQ_HOLDS));
+    if (left != 0) { return 0; }
+    chan_free(load64(queued + AGN_QI_REPLY));
+    return fl_free(queued);
+}
+
+# Finish with a reply channel (2.9.0): once its result has been read, or to give up on one that has
+# not come. Returns 1, or 0 when `reply` is not one this queue is still holding for a caller, which
+# leaves it as it is.
+#
+# ⚠ **Called once.** A second call is refused only until the block is in use again, and it is the next
+# caller's as likely as not: after that it would give up theirs.
+#
+# ⚠ **The channel and the result go with it**, now or when the worker has sent, so read what is
+# wanted from the result first. The response inside it is not touched. Giving up does not take the
+# request out of the queue: it still runs, and its answer goes nowhere.
+fn agnosai_inference_queue_release(q, reply): i64 {
+    var mtx = load64(q + AGN_IQ_HOLDS);
+    mutex_lock(mtx);
+    var queued = map_u64_get(load64(q + AGN_IQ_REPLIES), reply);
+    if (queued == 0) {
+        mutex_unlock(mtx);
+        return 0;
+    }
+    map_u64_delete(load64(q + AGN_IQ_REPLIES), reply);
+    _agnosai_inference_let_go_locked(queued, AGN_QI_CALLER);
+    return 1;
 }
 
 # Enqueue at normal priority — the oracle's `enqueue_normal`.
@@ -330,10 +392,17 @@ fn _agnosai_inference_queue_log_started(): i64 {
 # ⚠ The send is `let _ = queued.reply.send(result)` upstream — a dropped receiver
 # is not an error. `chan_send` returns -1 on a closed channel and that return is
 # deliberately discarded here for the same reason.
+#
+# ⚠ **`queued` is not this thread's after it**, and neither is the result returned: both go when the
+# caller releases the reply, which may be at once. So this is called once for a request, and only a
+# thread that is the caller as well may look at what it returns.
 fn agnosai_inference_queue_settle(queued, chat_rc, response): i64 {
-    var result = agnosai_inference_result_ok(response);
-    if (chat_rc != 0) { result = agnosai_inference_result_err(chat_rc); }
+    var result = queued + AGN_QI_RESULT;
+    if (chat_rc != 0) { _agnosai_inference_result_fill(result, 0, chat_rc); }
+    else { _agnosai_inference_result_fill(result, response, 0); }
     chan_send(load64(queued + AGN_QI_REPLY), result);
+    mutex_lock(load64(load64(queued + AGN_QI_QUEUE) + AGN_IQ_HOLDS));
+    _agnosai_inference_let_go_locked(queued, AGN_QI_WORKER);
     return result;
 }
 
@@ -371,7 +440,8 @@ fn agnosai_inference_queue_run_item_with(item, client, chat_fp): i64 {
     return agnosai_inference_queue_settle(queued, rc, load64(&response));
 }
 
-# Execute one dequeued item — the body of the oracle's `if let Some`.
+# Execute one dequeued item — the body of the oracle's `if let Some`. The item stays the caller's, to
+# give to `queue_item_free`; the result it returns is `agnosai_inference_queue_settle`'s.
 fn agnosai_inference_queue_run_item(item, client): i64 {
     return agnosai_inference_queue_run_item_with(item, client,
       &_agnosai_inference_chat_live);
@@ -388,6 +458,7 @@ fn agnosai_inference_queue_drain(q, client): i64 {
     var item = cpq_dequeue(load64(q + AGN_IQ_CPQ));
     while (item != 0) {
         agnosai_inference_queue_run_item(item, client);
+        queue_item_free(item);
         ran = ran + 1;
         item = cpq_dequeue(load64(q + AGN_IQ_CPQ));
     }
@@ -409,6 +480,7 @@ fn _agnosai_inference_queue_worker(w): i64 {
         var item = cpq_dequeue(load64(q + AGN_IQ_CPQ));
         if (item != 0) {
             agnosai_inference_queue_run_item(item, client);
+            queue_item_free(item);
         } else {
             var interval = load64(w + AGN_IQW_POLL_MS);
             var slept = 0;

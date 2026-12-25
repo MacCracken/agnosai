@@ -1,0 +1,346 @@
+# =========================================================================
+# tls_burst.tcyr — more outbound https exchanges at once than sigil had lanes, and every one answered
+#
+# WHAT THIS PINS. Through 3.13.15 sigil verified a certificate on one of 64 lanes, and refused a verify
+# that found them all taken, which reads as a bad signature. agnosai held its own https exchanges to 64
+# at once for that (ADR 033), until sigil 3.14.0 had no lanes. So: 102 exchanges, 17 from each way
+# agnosai has out, all of them verifying the server's certificate at one moment, and all answered.
+#
+# HOW THEY MEET. The time a certificate is judged at is read once a handshake, just before its chain is
+# verified, and `tls_native_set_transport` lets a program answer it. The answer here waits until all 102
+# are asking. A cap anywhere on the way out keeps them from ever meeting, and shows as the count that did.
+#
+# VERIFICATION IS ON, as agnosai's own clients have it: they trust the system's authorities, and the suite
+# puts its own in that place before the first connection. One of the same name with another key is put
+# there first, and the same exchange is refused.
+#
+# The server is sandhi's, over TLS, in this process: nothing outside it is needed.
+#
+# Stdlib is auto-prepended from cyrius.cyml — do NOT include stdlib modules.
+# =========================================================================
+
+include "src/units.cyr"
+include "src/id.cyr"
+include "src/arena_pool.cyr"
+include "src/telemetry/mod.cyr"
+include "src/order.cyr"
+include "src/core/error.cyr"
+include "src/core/json.cyr"
+include "src/strcase.cyr"
+include "src/llm/retry.cyr"
+include "src/llm/hoosh.cyr"
+include "src/server/ssrf.cyr"
+include "src/guarded_fetch.cyr"
+include "src/tools/native.cyr"
+include "src/tools/registry.cyr"
+include "src/tool_call.cyr"
+include "src/tools/agnos.cyr"
+include "src/tools/builtin/load_testing.cyr"
+include "tests/test_helpers.cyr"
+include "tests/tls_vectors.cyr"
+
+# The ways out, and how many exchanges each makes.
+enum TBurstWay {
+    _T_WAY_CHAT = 0;
+    _T_WAY_LISTS = 1;
+    _T_WAY_FETCH = 2;
+    _T_WAY_AGNOS = 3;
+    _T_WAY_SPANS = 4;
+    _T_WAY_LOAD = 5;
+    _T_WAYS = 6;
+}
+var _T_EACH = 17;
+
+# Every limit an exchange has. Long, so that a busy machine is not a failure: all 102 handshakes share it.
+var _T_LONG_MS = 180000;
+
+# ── the server ───────────────────────────────────────────────────────────
+
+var _T_PORT = 0;
+var _T_STOP = 0;
+var _T_OPTS = 0;
+var _T_SERVED: i64[8];
+
+# One answer for every way: a chat completion, which is JSON for the others too.
+var _T_BODY = "{\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"pong\"}}]}";
+
+# Which way a request came, from its path. The load tester's is the one with none of its own.
+fn _t_way_of(buf, blen): i64 {
+    var head = str_new_a(sandhi_server_request_arena(), buf, blen);
+    if (str_index_of_cstr(head, " /v1/chat/completions ") > 0) { return _T_WAY_CHAT; }
+    if (str_index_of_cstr(head, " /v1/models ") > 0) { return _T_WAY_LISTS; }
+    if (str_index_of_cstr(head, " /fetch ") > 0) { return _T_WAY_FETCH; }
+    if (str_index_of_cstr(head, " /agnos ") > 0) { return _T_WAY_AGNOS; }
+    if (str_index_of_cstr(head, " /v1/traces ") > 0) { return _T_WAY_SPANS; }
+    return _T_WAY_LOAD;
+}
+
+fn _t_handle(ctx, conn, buf, blen): i64 {
+    atomic_fetch_add(&_T_SERVED + _t_way_of(buf, blen) * 8, 1);
+    sandhi_server_send_response_c_a(sandhi_server_request_arena(), conn, 200, "OK", "application/json",
+      _T_BODY, strlen(_T_BODY), 0);
+    return 0;
+}
+
+fn _t_serve(arg): i64 {
+    sandhi_server_run_pooled_tls(INADDR_LOOPBACK(), _T_PORT, &_t_handle, 0, _T_OPTS);
+    return 0;
+}
+
+# A free loopback port from [lo, hi), found by binding it, or 0.
+fn _t_free_port(lo, hi): i64 {
+    var p = lo;
+    while (p < hi) {
+        var st, fd = tcp_socket();
+        sock_reuse(fd);
+        var bt, bv = sock_bind(fd, INADDR_LOOPBACK(), p);
+        sock_close(fd);
+        if (is_err_result(bt) == 0) { return p; }
+        p = p + 1;
+    }
+    return 0;
+}
+
+# Whether something answers a connection to the server's port.
+fn _t_listening(): i64 {
+    var st, fd = tcp_socket();
+    var ct, cv = sock_connect(fd, INADDR_LOOPBACK(), _T_PORT);
+    sock_close(fd);
+    if (is_err_result(ct) == 1) { return 0; }
+    return 1;
+}
+
+# A worker for each connection of the burst, and some over.
+fn _t_server_start(): i64 {
+    _T_PORT = _t_free_port(47861, 47893);
+    if (_T_PORT == 0) { return 0; }
+    var cert_len = 0;
+    var cert = _t_tls_bytes(_t_tls_cert_hex(), &cert_len);
+    var key_len = 0;
+    var key = _t_tls_bytes(_t_tls_key_hex(), &key_len);
+    var o = sandhi_server_options_new();
+    sandhi_server_options_tls(o, cert, cert_len, key, key_len);
+    sandhi_server_options_max_conns(o, _T_WAYS * _T_EACH + 8);
+    sandhi_server_options_backlog(o, 256);
+    sandhi_server_options_max_request(o, 65536);
+    sandhi_server_options_req_arena(o, 65536);
+    sandhi_server_options_idle_ms(o, _T_LONG_MS);
+    sandhi_server_options_request_ms(o, _T_LONG_MS);
+    sandhi_server_options_stop_flag(o, &_T_STOP);
+    _T_OPTS = o;
+    thread_create_detached(&_t_serve, 0);
+    for (var i = 0; i < 30000 && _t_listening() == 0; i = i + 1) { sleep_ms(1); }
+    return _t_listening();
+}
+
+# ── what the clients trust ───────────────────────────────────────────────
+
+# Put the one authority `hex` spells where the system's are kept, as the first connection would have
+# filled it from the system's file. ⚠ These are the stdlib's own names (`_tn_ca_load_into` in
+# `lib/tls_native_hs12.cyr`), as it has no way to say this from outside.
+fn _t_trust(hex): i64 {
+    var len = 0;
+    var der = _t_tls_bytes(hex, &len);
+    var skipped = 0;
+    var set = _tn_ca_parse_set(0, 0, der, len, 1, &skipped);
+    _tn_ca_buf = der;
+    _tn_ca_len = len;
+    _tn_ca_sys_set = set;
+    _tn_ca_sys_skipped = 0;
+    _tn_ca_sys_pol = 0;
+    atomic_store(&_tn_ca_state, 2);
+    if (set <= 0) { return 0; }
+    return load64(set);
+}
+
+# ── where the handshakes meet ────────────────────────────────────────────
+
+# Whether handshakes are to wait for each other, how many are here, and whether they may go on.
+var _t_meet = 0;
+var _t_here = 0;
+var _t_go = 0;
+
+# The wall clock, for a certificate's dates, once every handshake of the burst is asking for it.
+fn _t_now(): i64 {
+    if (atomic_load(&_t_meet) == 1) {
+        atomic_fetch_add(&_t_here, 1);
+        while (atomic_load(&_t_go) == 0) { sleep_ms(1); }
+    }
+    return clock_epoch_secs();
+}
+
+# ── the ways out ─────────────────────────────────────────────────────────
+
+var _T_ANSWERED: i64[8];
+# Exchanges that are over, answered or not.
+var _t_over = 0;
+
+fn _t_url(path): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "https://127.0.0.1:");
+    str_builder_add_int(sb, _T_PORT);
+    str_builder_add_cstr(sb, path);
+    return str_builder_build(sb);
+}
+
+# A model call, as a crew's task makes it.
+fn _t_chat(): i64 {
+    var req = agnosai_inference_request_new(str_from("m"));
+    agnosai_inference_request_say(req, AGNOSAI_ROLE_USER, str_from("ping"));
+    var resp: i64[1];
+    if (agnosai_hoosh_chat(_t_url(""), str_from(""), req, &resp) != 0) { return 0; }
+    return str_eq_cstr(agnosai_inference_response_content(load64(&resp)), "pong");
+}
+
+# A read of the gateway's model list.
+fn _t_lists(): i64 {
+    var a = arena_allocator_growable(4096);
+    var body: i64[1];
+    var status = agnosai_hoosh_get_a(a, _t_url(""), str_from(""), str_from("/v1/models"), &body);
+    if (status != 200) { return 0; }
+    return 1;
+}
+
+# A fetch of a URL a caller gave.
+fn _t_fetch(): i64 {
+    var a = arena_allocator_growable(4096);
+    var opts = sandhi_http_options_new_a(a);
+    var r = agnosai_guarded_fetch(a, "GET", _t_url("/fetch"), sandhi_headers_new(), opts, _T_LONG_MS);
+    if (r == 0 || r == AGNOSAI_FETCH_BLOCKED) { return 0; }
+    if (sandhi_http_status(r) != 200) { return 0; }
+    return 1;
+}
+
+# An AGNOS service.
+fn _t_agnos(): i64 {
+    var a = arena_allocator_growable(4096);
+    var detail = 0;
+    var got = agnosai_agnos_http_transport(a, 0, "GET", _t_url("/agnos"), 0, &detail);
+    if (got == 0 || got == AGNOSAI_AGNOS_BAD_JSON) { return 0; }
+    return 1;
+}
+
+# A batch of spans, whose answer nobody reads: the server says it came (`_T_SERVED`).
+fn _t_spans(): i64 {
+    var e = agnosai_otlp_exporter_new(_t_url(""), str_from("agnosai"), 1000);
+    agnosai_otlp_exporter_with_timeouts(e, _T_LONG_MS, _T_LONG_MS, _T_LONG_MS);
+    agnosai_otlp_ring_enqueue(agnosai_otlp_exporter_ring(e), agnosai_genai_tool_span(str_from("echo"), 0, 0),
+      agnosai_otlp_ctx_new(1, 2, 3, 1000, 2000, AGNOSAI_OTLP_STATUS_OK));
+    return agnosai_otlp_exporter_flush(e);
+}
+
+# One simulated user of the load tester, with one request to make.
+fn _t_load(): i64 {
+    var w = agnosai_lt_worker_new(_t_url("/"), clock_now_ns() + _T_LONG_MS * 1000000, 1,
+      &agnosai_lt_http_executor, 0);
+    agnosai_lt_worker_run(w);
+    var ok = agnosai_lt_status_count(agnosai_lt_worker_status_counts(w), 200);
+    agnosai_lt_worker_release(w);
+    return ok;
+}
+
+fn _t_go_out(way): i64 {
+    if (way == _T_WAY_CHAT) { return _t_chat(); }
+    if (way == _T_WAY_LISTS) { return _t_lists(); }
+    if (way == _T_WAY_FETCH) { return _t_fetch(); }
+    if (way == _T_WAY_AGNOS) { return _t_agnos(); }
+    if (way == _T_WAY_SPANS) { return _t_spans(); }
+    return _t_load();
+}
+
+fn _t_client(way): i64 {
+    if (_t_go_out(way) == 1) { atomic_fetch_add(&_T_ANSWERED + way * 8, 1); }
+    atomic_fetch_add(&_t_over, 1);
+    return 0;
+}
+
+# ── the checks ───────────────────────────────────────────────────────────
+
+fn _t_burst(): i64 {
+    test_group("102 https exchanges at once, all answered");
+    for (var k = 0; k < _T_WAYS; k = k + 1) {
+        atomic_store(&_T_SERVED + k * 8, 0);
+        atomic_store(&_T_ANSWERED + k * 8, 0);
+    }
+    var all = _T_WAYS * _T_EACH;
+    atomic_store(&_t_meet, 1);
+    var threads = vec_new();
+    for (var i = 0; i < all; i = i + 1) { vec_push(threads, thread_create(&_t_client, i % _T_WAYS)); }
+    # Until each is here, or refused before it was. A minute is for a busy machine, and only a cap uses it up.
+    for (var ms = 0; ms < 60000 && atomic_load(&_t_here) + atomic_load(&_t_over) < all; ms = ms + 1) {
+        sleep_ms(1);
+    }
+    var met = atomic_load(&_t_here);
+    atomic_store(&_t_go, 1);
+    for (var j = 0; j < all; j = j + 1) { thread_join(vec_get(threads, j)); }
+    atomic_store(&_t_meet, 0);
+
+    assert_eq(met, all, "every handshake is verifying the certificate at one moment");
+    assert_eq(atomic_load(&_T_ANSWERED + _T_WAY_CHAT * 8), _T_EACH, "every model call is answered");
+    assert_eq(atomic_load(&_T_ANSWERED + _T_WAY_LISTS * 8), _T_EACH, "every read of the model list");
+    assert_eq(atomic_load(&_T_ANSWERED + _T_WAY_FETCH * 8), _T_EACH, "every guarded fetch");
+    assert_eq(atomic_load(&_T_ANSWERED + _T_WAY_AGNOS * 8), _T_EACH, "every AGNOS call");
+    assert_eq(atomic_load(&_T_ANSWERED + _T_WAY_LOAD * 8), _T_EACH, "every user of the load tester");
+    for (var w = 0; w < _T_WAYS; w = w + 1) {
+        assert_eq(atomic_load(&_T_SERVED + w * 8), _T_EACH, "and the server saw each once, the spans among them");
+    }
+    return 0;
+}
+
+# The handshake is refused when the certificate's signature is not the trusted authority's.
+fn _t_verified(): i64 {
+    test_group("the certificate is verified");
+    assert_eq(_t_trust(_t_tls_other_ca_hex()), 1, "an authority with the right name and another key is trusted");
+    var a = arena_allocator_growable(4096);
+    var body: i64[1];
+    var kind = agnosai_hoosh_get_a(a, _t_url(""), str_from(""), str_from("/v1/models"), &body);
+    assert_eq(kind, 0 - SANDHI_ERR_TLS, "and the server's certificate is refused");
+    assert_eq(_t_trust(_t_tls_ca_hex()), 1, "the one that signed it is trusted");
+    assert_eq(_t_lists(), 1, "and the same exchange is answered");
+    return 0;
+}
+
+# What an exchange over TLS leaves on the global heap, the server's side of it included: a handshake's own
+# memory was about 175 KB of it once.
+fn _t_leaves(): i64 {
+    test_group("an https exchange leaves nothing on the global heap");
+    var a = arena_allocator_growable(65536);
+    var url = _t_url("/fetch");
+    var headers = sandhi_headers_new();
+    var opts = sandhi_http_options_new();
+    var answered = 0;
+    var before = 0;
+    for (var i = 0; i < 40; i = i + 1) {
+        if (i == 20) { before = alloc_used(); }
+        var r = agnosai_guarded_fetch(a, "GET", url, headers, opts, _T_LONG_MS);
+        if (r != 0 && r != AGNOSAI_FETCH_BLOCKED) { answered = answered + (sandhi_http_status(r) == 200); }
+        reset_via(a);
+    }
+    var left = alloc_used() - before;
+    assert_eq(answered, 40, "40 exchanges, each on a connection of its own");
+    assert_eq(left, 0, "and the last 20 left nothing");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    sakshi_set_level(SK_FATAL);
+    AGNOSAI_AGNOS_TIMEOUT_MS = _T_LONG_MS;
+    AGNOSAI_LT_REQUEST_TIMEOUT_MS = _T_LONG_MS;
+    agnosai_hoosh_set_timeouts(_T_LONG_MS, _T_LONG_MS, _T_LONG_MS);
+    sandhi_http_options_connect_ms(_AGNOSAI_HOOSH_GET_OPTS, _T_LONG_MS);
+    sandhi_http_options_read_ms(_AGNOSAI_HOOSH_GET_OPTS, _T_LONG_MS);
+    sandhi_http_options_write_ms(_AGNOSAI_HOOSH_GET_OPTS, _T_LONG_MS);
+    sandhi_http_options_total_ms(_AGNOSAI_HOOSH_GET_OPTS, _T_LONG_MS);
+    tls_native_set_transport(0, 0, &_t_now);
+    assert_eq(_t_server_start(), 1, "a TLS server listens on loopback");
+    _t_verified();
+    _t_burst();
+    _t_leaves();
+    atomic_store(&_T_STOP, 1);
+    return assert_summary();
+}
+
+var f = main();
+if (f > 0) { f = 1; }
+sys_exit_group(f);

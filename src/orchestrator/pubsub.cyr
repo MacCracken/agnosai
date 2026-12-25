@@ -29,6 +29,12 @@
 # subscriber because `TopicMessage` owns its `String` and `Value`; here the
 # struct is immutable after construction and nothing mutates it, so one
 # allocation is handed to every matching channel.
+#
+# **A channel has three owners in turn.** While it is listed the hub may push into it, and only
+# with the mutex held. Unsubscribing takes it off its list and closes it in one hold of the
+# mutex, and from then on it is the subscriber's alone, to read what was queued. Then the
+# subscriber gives it back with `agnosai_pubsub_release`. The oracle's receiver is freed when it
+# is dropped, which Cyrius cannot see, so that last step is a call.
 # =========================================================================
 
 # One log event, with this module's target and its span (ADR 042).
@@ -141,10 +147,15 @@ fn agnosai_matches_pattern(pattern: Str, topic: Str): i64 {
 }
 
 # PubSub — pattern -> vec of per-subscriber channels.
+#
+# `ENDED` holds the channels the hub has closed and not been given back. It is what lets a release
+# refuse a channel that is still subscribed, one given back whose block nobody has yet, and one that
+# was never the hub's: a bare channel cannot say which it is, and freeing the wrong one is a use after free.
 enum AgnosaiPubSubOff {
     AGN_PS_SUBS = 0;
     AGN_PS_MUTEX = 8;
-    AGN_PS_SIZE = 16;
+    AGN_PS_ENDED = 16;
+    AGN_PS_SIZE = 24;
 }
 
 # Create an empty pub/sub hub.
@@ -156,6 +167,7 @@ fn agnosai_pubsub_new(): i64 {
     var ps = alloc(AGN_PS_SIZE);
     store64(ps + AGN_PS_SUBS, map_new_str());
     store64(ps + AGN_PS_MUTEX, mutex_new());
+    store64(ps + AGN_PS_ENDED, vec_new());
     return ps;
 }
 
@@ -173,6 +185,9 @@ fn agnosai_pubsub_pattern_count(ps): i64 {
 #
 # An existing pattern never hits the cap, matching the oracle's early return:
 # the limit bounds distinct patterns, not subscribers to one.
+#
+# A pattern's key and list are on the freelist, as its channels are, and go when its last
+# subscriber does.
 fn agnosai_pubsub_subscribe(ps, pattern: Str): i64 {
     var mtx = load64(ps + AGN_PS_MUTEX);
     mutex_lock(mtx);
@@ -185,12 +200,12 @@ fn agnosai_pubsub_subscribe(ps, pattern: Str): i64 {
             _agnosai_pubsub_log_reject(pattern);
             return 0;
         }
-        list = vec_new();
-        map_set(subs, str_clone(pattern), list);
+        list = vec_new_a(fl_allocator());
+        map_set(subs, str_clone_a(fl_allocator(), pattern), list);
     }
 
     var ch = chan_new(AGNOSAI_PUBSUB_CHANNEL_CAPACITY);
-    vec_push(list, ch);
+    vec_push_a(fl_allocator(), list, ch);
     mutex_unlock(mtx);
     return ch;
 }
@@ -222,11 +237,30 @@ fn agnosai_pubsub_publish(ps, topic: Str, payload): i64 {
     return 0;
 }
 
+# Close a channel its list no longer has, and remember that it is the subscriber's to give back.
+# The caller holds the mutex, so a publish already walking the list has finished with it.
+fn _agnosai_pubsub_end_locked(ps, ch): i64 {
+    chan_close(ch);
+    return vec_push(load64(ps + AGN_PS_ENDED), ch);
+}
+
+# Forget a pattern, and free its key and its list, whose channels have gone. The caller holds the
+# mutex.
+fn _agnosai_pubsub_forget_locked(ps, pattern: Str, list): i64 {
+    var subs = load64(ps + AGN_PS_SUBS);
+    var key: Str = map_get_key(subs, pattern);
+    map_delete(subs, pattern);
+    vec_free_a(fl_allocator(), list);
+    fl_free(str_data(key));
+    return fl_free(key);
+}
+
 # Detach one subscriber: the channel `agnosai_pubsub_subscribe` answered for this pattern.
 #
 # It is closed, so a reader parked on it is released, and one that is not may still take what was
-# queued. The pattern goes with its last subscriber, as the cap counts patterns. Returns 1, or 0
-# when `ch` is not a subscriber of `pattern`, which leaves it open: it may be another pattern's.
+# queued. It stays until `agnosai_pubsub_release` is given it. The pattern goes with its last
+# subscriber, as the cap counts patterns. Returns 1, or 0 when `ch` is not a subscriber of
+# `pattern`, which leaves it open: it may be another pattern's.
 #
 # The oracle's receiver detaches by being dropped. Through 2.7.3 a subscriber here could only be
 # removed with every other of its pattern, so one that had stopped reading was published to for good.
@@ -239,9 +273,8 @@ fn agnosai_pubsub_unsubscribe(ps, pattern: Str, ch): i64 {
     if (list != 0) { at = vec_find(list, ch); }
     if (at >= 0) {
         vec_remove(list, at);
-        if (vec_len(list) == 0) { map_delete(subs, pattern); }
-        # Under the mutex, so a publish already walking the list has finished with it.
-        chan_close(ch);
+        if (vec_len(list) == 0) { _agnosai_pubsub_forget_locked(ps, pattern, list); }
+        _agnosai_pubsub_end_locked(ps, ch);
     }
     mutex_unlock(mtx);
     return at >= 0;
@@ -252,17 +285,41 @@ fn agnosai_pubsub_unsubscribe(ps, pattern: Str, ch): i64 {
 # The oracle drops the sender, after which existing receivers see
 # `RecvError::Closed`. `chan_close` is the equivalent, so a parked reader is
 # released rather than left waiting on a channel nothing will ever fill.
+# Each channel stays until its own subscriber gives it to `agnosai_pubsub_release`.
 fn agnosai_pubsub_unsubscribe_all(ps, pattern: Str): i64 {
     var mtx = load64(ps + AGN_PS_MUTEX);
     mutex_lock(mtx);
     var subs = load64(ps + AGN_PS_SUBS);
     var list = map_get(subs, pattern);
     if (list != 0) {
-        for (var i = 0; i < vec_len(list); i = i + 1) { chan_close(vec_get(list, i)); }
-        map_delete(subs, pattern);
+        for (var i = 0; i < vec_len(list); i = i + 1) { _agnosai_pubsub_end_locked(ps, vec_get(list, i)); }
+        _agnosai_pubsub_forget_locked(ps, pattern, list);
     }
     mutex_unlock(mtx);
     return 0;
+}
+
+# Give back a channel this hub has closed, with whatever was still queued (2.9.0): what its
+# subscriber calls last, after either unsubscribe. Returns 1, or 0 when `ch` is not one, which
+# leaves it as it is: it is still subscribed, or is not this hub's.
+#
+# ⚠ **Called once.** A second call is refused only until the block is in use again, and it is the next
+# subscriber's as likely as not: after that it would end theirs.
+#
+# ⚠ **`ch` is gone after this**, so only once nobody will read it, a thread parked in `chan_recv`
+# included: that thread is released by the close, and is the one to call this. No publisher is
+# left by then, as one pushes with the mutex held and only to a channel that is listed. A channel
+# never given back stays for good, as every one did through 2.8.7.
+fn agnosai_pubsub_release(ps, ch): i64 {
+    var mtx = load64(ps + AGN_PS_MUTEX);
+    mutex_lock(mtx);
+    var ended = load64(ps + AGN_PS_ENDED);
+    var at = vec_find(ended, ch);
+    if (at >= 0) { vec_remove(ended, at); }
+    mutex_unlock(mtx);
+    if (at < 0) { return 0; }
+    chan_free(ch);
+    return 1;
 }
 
 # The oracle's `warn!` when a subscription is refused at the pattern cap.

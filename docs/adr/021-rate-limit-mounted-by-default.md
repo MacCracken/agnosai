@@ -149,3 +149,30 @@ numbers and this ADR is where that is recorded.
   wants: the probes read no state and touch no crypto.
 - If the oracle ever installs its own middleware, revisit against whatever rate
   Rust picks and narrow the divergence to whatever remains.
+
+## Addendum (2.9.0): what a refused token costs depends on the key
+
+Keys of up to 8192 bits are taken since 2.9.0, where 4096 were the most. The verification this limit is there to bound
+costs about four times as much for each doubling of the key:
+
+| Key | One verification | A core's verifications a second | One client at 100 a second |
+|---|---|---|---|
+| 2048 bits | 0.6 ms | 1,700 | 6 % of a core |
+| 4096 bits | 2.2 ms | 450 | 22 % |
+| 6144 bits | 5.0 ms | 200 | 50 % |
+| 8192 bits | 8.9 ms | 110 | 89 % |
+
+(The 1.202 ms above was sigil's at the time. These are sigil 3.14.9's, on a Ryzen 7 5800H: the best of many runs on an
+idle core. On a busy machine, which is what a flood makes of one, allow about twice as much.)
+
+- ⚠ **None of it holds for a client that names itself.** The limit's key is `X-Forwarded-For` as it came, so a client that
+  sends another on each request is never limited, whatever the rate: 60 bad tokens with 60 names were 60 verifications at a
+  limit of 1 a second. The limit bounds the cost only behind a proxy that overwrites the header. Without one, use a narrower
+  key or limit upstream.
+
+- **The default stays at 100 a second.** It was chosen against a 2048-bit key, which is what almost every issuer signs
+  with, and lowering it for all would punish them for a key few use. An operator with a key over 4096 bits should set
+  `AGNOSAI_RATE_LIMIT` lower, and the guide and the threat model say so.
+- **A token can cost no more than one verification.** Its header, claims and signature each have a limit, and an
+  `Authorization` header longer than the three allow, 8,203 bytes with its `Bearer `, is refused before it is read.
+  Through 2.8.7 one as long as a request may be, 10 MiB, was scanned and hashed first, about 50 ms on a busy machine.

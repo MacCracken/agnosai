@@ -133,11 +133,29 @@ fn agnosai_relay_broadcast(r, topic: Str, payload): i64 {
 
 # Subscribe to inbound messages. Returns a channel.
 #
-# ⚠ Every subscriber gets its own channel and majra fans out to all of them, so
-# a subscriber that never drains will fill and block that fan-out — majra sends
-# with the relay lock released, so it blocks the sender rather than the relay.
+# ⚠ Every subscriber gets its own channel and majra fans out to all of them. One
+# that never drains fills, and misses what is sent while it is full: majra tries
+# the send, under the relay's lock, and never waits.
 fn agnosai_relay_subscribe(r): i64 {
     return relay_subscribe(load64(r + AGN_RLY_INNER));
+}
+
+# End a subscription (2.9.0): `ch` is taken off the relay, the messages still in it are released, and
+# it is freed. Returns 1, or 0 when the relay does not have it, which leaves it as it is.
+#
+# ⚠ **`ch` is gone after this**, so only once nobody will read it, a thread parked in `chan_recv`
+# included. No sender is left in it: majra fans out with the relay's lock held, and takes the
+# channel off its list under the same lock. Do not `chan_close` it first — majra drops a closed
+# channel at the next send, and this then answers 0 and frees nothing.
+fn agnosai_relay_unsubscribe(r, ch): i64 {
+    if (relay_unsubscribe(load64(r + AGN_RLY_INNER), ch) == 0) { return 0; }
+    var m = chan_try_recv(ch);
+    while (m != 0) {
+        relay_msg_release(m);
+        m = chan_try_recv(ch);
+    }
+    chan_free(ch);
+    return 1;
 }
 
 # --- receiving -----------------------------------------------------------

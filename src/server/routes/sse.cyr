@@ -61,6 +61,9 @@ include "src/log.cyr"
 
 include "src/shutdown.cyr"
 
+# The arena an event's frame is built in.
+include "src/arena_pool.cyr"
+
 # Poll interval for the stream loop, in milliseconds.
 #
 # The floor on how fast an event reaches the client, and the granularity of the
@@ -119,13 +122,39 @@ fn _agnosai_sse_frame_seq(a, cfd, name: Str, payload: Str, seq): i64 {
 # reachable analogue of `serde_json::to_string` failing. The oracle does not
 # drop the frame there — it logs and emits a reduced body
 # (`routes/sse.rs:63-70`) — so neither does this. `fallback` is that body.
+#
+# All of it in `a`. Through 2.8.7 the event's value was built on the global heap, for good, and one
+# was built for every event of every stream.
 fn _agnosai_sse_event_json(a, e, fallback: Str): Str {
-    var v = agnosai_crew_event_to_value(e);
+    var v = agnosai_crew_event_to_value_a(a, e);
     if (v == 0) { return fallback; }
     var s = bayan_json_v_build_a(a, v);
     if (s == 0) { return fallback; }
     if (str_len(s) == 0) { return fallback; }
     return s;
+}
+
+# Arenas for the frames, one while a frame is built and written. ⚠ Not sandhi's arena for the request, which
+# the rest of a stream uses: that is 64 KiB, a frame takes about four times its event as it is built, and what did
+# not fit went onto the heap that never frees. A task's answer of 16 KB did, for each client (through 2.8.7).
+var _AGNOSAI_SSE_POOL = agnosai_arena_pool_new(4, 8192);
+
+# Write `e` to `cfd` as its frame. Answers the write's result, as `_agnosai_sse_frame` does.
+fn _agnosai_sse_send_event(cfd, e): i64 {
+    var ra = agnosai_arena_pool_acquire(_AGNOSAI_SSE_POOL);
+    var etype = agnosai_crew_event_event_type(e);
+    var j = _agnosai_sse_event_json(ra, e, str_from_a(ra, ""));
+    if (str_len(j) == 0) {
+        _agnosai_sse_warn("SSE: failed to serialize event", 30, "event_type", 10, etype);
+        var fb = str_builder_new_a(ra);
+        str_builder_add_cstr_a(ra, fb, "{\"event_type\":\"");
+        str_builder_add_a(ra, fb, etype);
+        str_builder_add_cstr_a(ra, fb, "\",\"error\":\"serialization failed\"}");
+        j = str_builder_build_a(ra, fb);
+    }
+    var w = _agnosai_sse_frame_seq(ra, cfd, etype, j, agnosai_crew_event_seq(e));
+    agnosai_arena_pool_release(_AGNOSAI_SSE_POOL, ra);
+    return w;
 }
 
 # Emit a warning carrying one string field, level-gated like the rest of `src/`.
@@ -150,8 +179,8 @@ fn _agnosai_sse_warn(msg, msg_len, key, key_len, val: Str): i64 {
 # **`id_raw` is canonicalised before anything else touches it.** The oracle
 # extracts `Path<Uuid>` and immediately does `id.to_string()`
 # (`routes/sse.rs:21`), so its `crew_id` is always lowercase-hyphenated, and its
-# bus is keyed by `Uuid` — case-insensitive by construction. `agnosai_uuid_parse`
-# accepts uppercase hex while crew ids are minted lowercase, so without this an
+# bus is keyed by `Uuid` — case-insensitive by construction. A route takes
+# uppercase hex while crew ids are minted lowercase, so without this an
 # uppercase id would pass the route's validity gate, then miss the bus, and the
 # client would get "crew not found" for a crew that is running.
 fn agnosai_sse_crew_stream(state, cfd, id_raw: Str): i64 {
@@ -164,15 +193,21 @@ fn agnosai_sse_crew_stream_in(state, cfd, id_raw: Str, sc): i64 {
     var bus = agnosai_app_state_events(state);
     var o = agnosai_app_state_orchestrator(state);
 
+    # `_a` builders fault on a 0 allocator, so fall back to the global bump when
+    # there is no worker arena — the `.tcyr` harness and the non-pooled serve
+    # loops both hit that.
+    var fa = a;
+    if (fa == 0) { fa = default_alloc(); }
+
     # **On this stack, not the global bump** (2.5.1): the frame loop rewinds `a` after every frame,
     # and this is referenced by all of them, so through 2.5.0 it was cloned onto the global heap, a
     # few dozen bytes a stream for good. An id is a UUID's 36 bytes; one longer is cut to the 64 the
     # buffer holds, and then names no crew.
     # The transport validates before calling (see `src/server/serve.cyr`), so
-    # this is defence in depth — but `agnosai_uuid_canonical` answers 0 on a
-    # malformed id, which is too sharp an edge to leave resting on one caller
-    # doing the right thing.
-    var canon = agnosai_uuid_canonical(id_raw);
+    # this is defence in depth — but the lowercase form is 0 for a malformed
+    # id, which is too sharp an edge to leave resting on one caller doing the
+    # right thing.
+    var canon = _agnosai_uuid_key_a(fa, id_raw);
     if (canon == 0) { canon = id_raw; }
     var idbuf[64];
     var idlen = str_len(canon);
@@ -191,15 +226,13 @@ fn agnosai_sse_crew_stream_in(state, cfd, id_raw: Str, sc): i64 {
     store64(&hold, 0);
     if (o != 0) { agnosai_orchestrator_hold_crew(o, crew_id, &hold); }
 
-    # Ask whether the crew exists FIRST: `subscribe` creates the channel as a side effect and would
-    # make every id look live. ⚠ **A crew that does not exist is not subscribed to (2.5.1).** Through
-    # 2.5.0 it was, and its channel then removed, which minted a sender for nothing and removed the
-    # channel of a crew that registered in between. A subscription is the bus's to reuse
-    # (`agnosai_event_bus_recycle`), where through 2.5.0 each stream minted one, about 2.4 KiB for
-    # good.
-    var crew_exists = agnosai_event_bus_has(bus, crew_id);
-    var sub = 0;
-    if (crew_exists == 1) { sub = agnosai_event_bus_subscribe_a(default_alloc(), bus, crew_id); }
+    # Subscribe if the crew exists, in one step: the other subscribes create the channel as a side
+    # effect and would make every id look live. ⚠ **A crew that does not exist is not subscribed to
+    # (2.5.1).** Through 2.5.0 it was, and its channel then removed, which minted a sender for nothing
+    # and removed the channel of a crew that registered in between. Through 2.8.7 it was asked first
+    # and subscribed after, so a crew that ended in between got a channel again, which nothing closed:
+    # the stream ran until its client left, and the channel stayed on the bus for good.
+    var sub = agnosai_event_bus_subscribe_if(bus, crew_id);
 
     # A write that fails says the client is gone: below 0 from here on means nothing more is sent.
     var w = 0;
@@ -211,13 +244,7 @@ fn agnosai_sse_crew_stream_in(state, cfd, id_raw: Str, sc): i64 {
           "Cache-Control: no-cache\r\n");
     }
 
-    # `_a` builders fault on a 0 allocator, so fall back to the global bump when
-    # there is no worker arena — the `.tcyr` harness and the non-pooled serve
-    # loops both hit that.
-    var fa = a;
-    if (fa == 0) { fa = default_alloc(); }
-
-    if (crew_exists == 0) {
+    if (sub == 0) {
         # `{"message": "crew not found", "crew_id": crew_id}` — the oracle's
         # `unwrap_or_default()` here means an empty body on failure, with no
         # warning, which is the one of the three serialisation paths that does
@@ -279,30 +306,17 @@ fn agnosai_sse_crew_stream_in(state, cfd, id_raw: Str, sc): i64 {
             break;
         }
 
+        # Read before the receive: seen closed and then empty, the stream has every event. Through
+        # 2.8.7 it was read after, and a crew that ended between the two lost its last one.
+        var closed = agnosai_event_sub_closed(sub);
         var e = agnosai_event_sub_try_recv(sub);
         if (e != 0) {
-            var etype = agnosai_crew_event_event_type(e);
-            # **`str_from_a`, not `str_from`.** This runs once per streamed
-            # event on a connection that may live for the whole crew, so a bare
-            # `str_from` here mints 16 bytes on the no-free global bump per
-            # event — the one site in this loop where that compounds without
-            # bound. The arena is reset at the top of each iteration.
-            var j = _agnosai_sse_event_json(fa, e, str_from_a(fa, ""));
-            if (str_len(j) == 0) {
-                _agnosai_sse_warn("SSE: failed to serialize event", 30,
-                  "event_type", 10, etype);
-                var fb = str_builder_new_a(fa);
-                str_builder_add_cstr_a(fa, fb, "{\"event_type\":\"");
-                str_builder_add_a(fa, fb, etype);
-                str_builder_add_cstr_a(fa, fb, "\",\"error\":\"serialization failed\"}");
-                j = str_builder_build_a(fa, fb);
-            }
-            w = _agnosai_sse_frame_seq(fa, cfd, etype, j, agnosai_crew_event_seq(e));
+            w = _agnosai_sse_send_event(cfd, e);
             last_ping = clock_epoch_secs();
         } else {
             # Empty. `chan_try_recv` cannot tell empty from closed, so the
             # subscription's own flag is the `Closed` signal.
-            if (agnosai_event_sub_closed(sub) == 1) { break; }
+            if (closed == 1) { break; }
             var now = clock_epoch_secs();
             if (now - last_ping >= AGNOSAI_SSE_KEEPALIVE_SECS) {
                 w = sandhi_server_send_chunk(cfd, AGNOSAI_SSE_KEEPALIVE_FRAME, 7);
@@ -324,11 +338,11 @@ fn agnosai_sse_crew_stream_in(state, cfd, id_raw: Str, sc): i64 {
           str_data(crew_id), str_len(crew_id));
     }
 
-    # The subscription goes back to the bus once it is closed, and the crew is let go last, as its
-    # events were in the subscription until now.
-    var tx = agnosai_event_bus_sender_if(bus, crew_id);
-    if (tx != 0) { agnosai_event_sender_unsubscribe(tx, sub); }
-    else { _agnosai_event_sub_close(sub); }
+    # The subscription ends here, whoever ended the stream. If the crew's channel is still on the bus
+    # it lists this one, and leaving it closes it; if not, the crew's end closed it. `sub` is this
+    # thread's alone, so nothing reads it after. The crew is let go last, as its events were in the
+    # subscription until now.
+    agnosai_event_bus_unsubscribe(bus, crew_id, sub);
     agnosai_event_bus_recycle(bus, sub);
     if (w >= 0) { sandhi_server_send_chunked_end(cfd); }
     if (o != 0) { agnosai_orchestrator_let_go(o, load64(&hold)); }

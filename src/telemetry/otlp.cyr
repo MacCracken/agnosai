@@ -45,8 +45,6 @@
 # format testable byte-for-byte without a collector.
 # =========================================================================
 
-# The 64 outbound TLS permits (ADR 033).
-include "src/tls_permit.cyr"
 # The span record of everything but the four GenAI operations, and the span kinds.
 include "src/telemetry/opspan.cyr"
 
@@ -1111,7 +1109,8 @@ fn agnosai_otlp_ring_drain(r, service_name: Str): i64 {
 # and one options block: the collector's answer is capped at
 # `AGNOSAI_OTLP_RESPONSE_MAX` (it is ignored anyway) and the exchange at
 # `AGNOSAI_OTLP_CONNECT_MS` / `_IO_MS` / `_TOTAL_MS`. The arena's chunks are
-# kept across resets, so it settles at the largest batch and stops growing.
+# kept across resets, so it settles at the largest batch and stops growing. A
+# POST leaves nothing on the global heap since sandhi 1.14.0, answered or not.
 #
 # ## ⚠ One flush at a time (2.1.6)
 #
@@ -1375,9 +1374,7 @@ fn _agnosai_otlp_post_e(e, doc: Str): i64 {
     if (h != 0) {
         sandhi_headers_add_a(a, h, "Content-Type", "application/json");
         _agnosai_otlp_add_env_headers_a(a, h);
-        var tls = agnosai_tls_permit_take(url);
         sandhi_http_post_opts_a(a, url, h, str_data(doc), str_len(doc), load64(e + AGN_OTE_OPTS));
-        agnosai_tls_permit_give(tls);
     }
     reset_via(a);
     return 0;

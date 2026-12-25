@@ -54,6 +54,10 @@ route; since 2.1.7). A path not in it is 404.
 stands as it is. A parameter that decodes to invalid UTF-8 is **400**, after auth. Through 2.6.0 a parameter was
 the segment as it arrived.
 
+**A request body may be chunked** (`Transfer-Encoding: chunked`, since 2.8.7; it was **501** before). It is answered
+as the same body with a `Content-Length` is. A malformed one is **400**, one past the 10 MiB limit, chunk sizes
+counted, is **413**, and one that has not ended after 60 s is **408**.
+
 ## Rate limiting
 
 ⚠ **Mounted by DEFAULT** at **100 req/s per client key, burst 200**
@@ -75,6 +79,26 @@ it. Over the limit a route answers **429**.
 - `/health`, `/ready` and `/metrics` are **exempt**, so a flood cannot push a
   liveness probe into 429 and get the process killed.
 
+## The gateway
+
+agnosai needs hoosh 3.0.1 or newer ([ADR 047](../adr/047-the-gateway-is-hoosh-3-and-says-what-went-wrong.md)).
+
+| variable | effect |
+|---|---|
+| `HOOSH_URL` | where it is |
+| `HOOSH_TOKEN` | the bearer token sent with every request to it, when its `[auth]` names one. Never logged (2.9.0) |
+
+hoosh 3.0 does not start on an address other machines can reach without a token, or `tokens = []` in its `[auth]` to say
+that it is open on purpose. A proxy on the same machine, in front of one with no token, has to send `Host: localhost`.
+
+**What it refuses is in the task's `output`**, with hoosh's own code:
+`LLM error: hoosh returned HTTP 429 (rate_limit_exceeded, upstream, retry after 20 s): <its words>`. `upstream` says the
+limit is a provider's, and not one of hoosh's own routes'. A fault that may pass is asked again: a `500`, a `503` or
+hoosh's own limit up to three times, and a `408`, a `502` or a provider's `429` once, as hoosh has already asked the
+provider four times. One that says when to come back is asked after that long, up to 30 seconds in all, if the crew's deadline allows. A quota that
+is used up, a key the provider refuses, a failed connection, a `504` and an answer that did not come within 660 seconds are
+not asked again.
+
 ## Model selection
 
 An agent with no `llm_model` gets a model from hoosh's `GET /v1/models/catalog`, read once per process and again when a
@@ -90,22 +114,19 @@ and `medium` are Capable, `high` is Premium.
 An empty variable is none. Fast is reachable from the library's router and not from a crew today.
 
 - ⚠ **With no catalog a crew that names no model fails**, before any request, and the task's `output` reads
-  `LLM error: no model catalog: <why>; name a model on the agent, or set AGNOSAI_MODEL_CAPABLE`. A gateway with no
-  `/v1/models/catalog` is read through `/v1/models`, where every tier is the first chat model listed.
-- A selection the gateway refuses reads the catalog again, at most once a minute, and selects once more, unless a tool has
-  already run.
-- **On hoosh 2.10.2 or newer, hoosh's `tier` decides**: Capable is the first `standard` model listed, and Premium the
+  `LLM error: no model catalog: <why>; name a model on the agent, or set AGNOSAI_MODEL_CAPABLE`.
+- A selection the gateway refuses reads the catalog again, and selects once more, unless a tool has already run.
+- **hoosh's `tier` decides**: Capable is the first `standard` model listed, and Premium the
   first `premium` one, then `reasoning`. A tier with nothing in it takes the nearest tier below, then the nearest above.
   On hoosh's table today Premium is `claude-fable-5-1`, at $10/$50 per million tokens. Set `AGNOSAI_MODEL_PREMIUM` to
   hold a crew's `high` agents to less. A model hoosh's `kind` calls anything but `chat` is never chosen.
-- **An agent with tools is never given a model hoosh says takes none.** On an OpenAI route, a `complexity: high` agent
-  with tools gets `gpt-5.6-sol`, and one without gets `gpt-6-astra`, which takes no tools on Chat Completions. Where
-  nothing listed takes tools, the task fails before any request with
-  `LLM error: no model catalog: hoosh lists no chat model that takes tools; …`, and the list is read again at most once a
-  minute. The agent's own `llm_model` and the `AGNOSAI_MODEL_*` overrides are sent as written.
-- ⚠ **A gateway older than hoosh 2.10.2 writes none of this.** There Premium is the dearest model that declares the most
-  reasoning, selection cannot see tools, and only twelve words in a model's id keep an embedder off a tier. See ADR 030
-  for what that gets wrong.
+- **An agent with tools is never given a model hoosh says takes none.** ⚠ hoosh says `gpt-6-astra` takes them since
+  2.14.1, so on an OpenAI route a `complexity: high` agent with tools now gets that one, at $10/$50 per million
+  tokens. Where nothing listed takes tools, the task fails before any request with
+  `LLM error: no model catalog: hoosh lists no chat model that takes tools; …`. The agent's own `llm_model` and the
+  `AGNOSAI_MODEL_*` overrides are sent as written.
+- A model hoosh has no row for is placed by what it declares and costs, and one whose id holds a word like `embed` is not
+  taken for a chat model. See ADR 030.
 
 ## Tool sandboxes
 
@@ -157,7 +178,7 @@ honoured). The spans follow the OTel GenAI semantic conventions, pinned at
 They form one trace ([ADR 042](../adr/042-every-request-is-a-span-and-a-log-line-names-it.md)): a crew is the child of
 the request that started it, each task and each pick of an agent the crew's, each inference and tool call its task's,
 and a sandbox run its tool's. Since 2.3.8 each `chat` call sends `traceparent` to the gateway, naming its own span, so
-hoosh 2.10.3 and later record theirs as its child and the trace runs on to the provider.
+hoosh records its own as that one's child and the trace runs on to the provider.
 
 **A request gets a span once it is routed and authorized, on a route a credential guards.** The probes, the Agent Card,
 a 404, a 401 and a 429 get none. The span is named by the route's pattern, `GET /api/v1/crews/{id}`. A 5xx marks it an
@@ -457,6 +478,25 @@ gains the same list as `tool_calls`, one entry per call in the order the model m
 `result` or `error`, with `flagged`, `held_back` or `asked_for` when they apply ([ADR 029](../adr/029-the-tool-loop.md)).
 `metadata.tool_calls_dropped` counts calls past the limit of a turn, when there were any.
 
+**`metadata.outside_text` says whether the task had read text from outside** (2.9.0,
+[ADR 048](../adr/048-ask-before-a-tool-changes-something-once-outside-text-was-read.md)): a page, a file, another
+system's answer, or the answer of a task that had. It is on every task with tools, and on any other when it is `true`. A
+call that changes something and came after such text has `after_outside_text: true` in `metadata.tool_calls`, and in the
+audit chain. With `AGNOSAI_ASK_AFTER_OUTSIDE_TEXT=true` (or `1`, `yes`, `on`; off when unset) such a call **waits for a
+reviewer first**, under an `approval_id` of its own. Refused, or unanswered for five minutes, the call does not run, the
+model is told, and the task goes on. A crew cancelled or out of time meanwhile runs neither it nor the turn's other calls.
+⚠ With `AGNOSAI_OUTPUT_REDACT=true` the question shows a mail address or a key in a call's arguments as `[REDACTED]` and says
+that something is hidden, and an approved call runs with what is.
+
+**To decide**, send `POST /api/v1/approvals` the `approval_id` of the `approval_requested` event, or of the crew's snapshot:
+
+```json
+{"approval_id": "0f8e…", "decision": "approved"}
+```
+
+`decision` is `approved` or `rejected`. A `task_id` in place of the `approval_id` decides that task's answer, as before
+2.9.0; give one of the two. The answer is 200 either way, and its `delivered` says whether anything was waiting.
+
 **A hierarchical crew** (2.4.3, [ADR 035](../adr/035-a-manager-assigns-its-workers-and-writes-the-crews-answer.md))
 assigns each task to the best of its workers, every agent but its `manager`, and runs them in order, each handed the
 answers of the dependencies listed before it. Each worker's entry in `results` carries its own key as `agent` and, as
@@ -466,8 +506,10 @@ Then the manager writes the crew's answer from every worker's, offered no tool: 
 whose worker failed, or that was stopped, has no manager's answer and does not complete.
 
 An LLM-answered task's result `metadata` carries `model`, `tokens`, `task_duration_ms`, `provider`
-(the gateway's `usage.provider`, else the catalog's `owned_by` for the model, and omitted when neither
-says), and `cost_micro_usd` (when the gateway reports a cost). Every result's carries `agent`, the key of the
+(the gateway's `usage.provider`), `cost_micro_usd` (when the gateway reports a cost), `finish_reason` (why the model
+stopped, when the gateway says: `length` is an answer that was cut), and `cache`, `"hit"` or `"semantic"`, when the
+answer came out of hoosh's cache, which costs 0 (2.9.0). ⚠ An answer with no text that stopped for `length` or
+`content_filter` fails its task (2.9.0): through 2.8.7 it completed with an empty `output`. Every result's carries `agent`, the key of the
 agent that had the task (2.8.5; through 2.8.4 only one the model answered did). The profile's `agent_cost_usd` is
 broken down by it, and an agent whose tasks cost nothing is not in it.
 
@@ -510,8 +552,8 @@ had reached. The stream's own `connected` and `error` frames have no `seq` and n
 | `tool_call_started` | a tool call is about to run | `task_id`, `call_id`, `tool` |
 | `tool_call_completed` | a tool call's result is delivered | `task_id`, `call_id`, `tool`, `status` (`ok`, `error`, `refused`), `asked` for a tool the agent does not hold |
 | `token` | an LLM-answered task succeeds — one per task, in every process mode | `task_id`, `token` (the whole output), `complete: true` |
-| `approval_requested` | the task's answer waits for a reviewer, or, with `resume: true`, a resumed task waits to run again over calls whose effect may stand (2.5.0) | `task_id`, `output`, `risk`, `agent`, `resume` |
-| `approval_decided` | the wait ends | `task_id`, `decision` (`approved`, `rejected`), `reason` (`reviewer`, `timeout`, `cancelled`, `deadline`, `capacity`, `no_gate`) |
+| `approval_requested` | the task's answer waits for a reviewer, or, with `resume: true`, a resumed task waits to run again over calls whose effect may stand (2.5.0), or, with `tool_calls`, calls it wants to make do (2.9.0) | `task_id`, `approval_id`, `output`, `risk`, `agent`, `resume`, `tool_calls` (`[{id, tool, arguments}]`) |
+| `approval_decided` | the wait ends, for the answer or for the calls its `approval_id` was given to | `task_id`, `approval_id`, `decision` (`approved`, `rejected`), `reason` (`reviewer`, `timeout`, `cancelled`, `deadline`, `capacity`, `no_gate`) |
 | `task_completed` | the task finishes | `task_id`, `status` |
 | `crew_completed` | the run ends — the last event, on every exit | `status`, `reason` (unless `completed`), `task_count`, `wall_ms` |
 
@@ -546,18 +588,18 @@ before `seq` is missing from it, and none after is in it.
 ```json
 {
   "crew_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
-  "status": "running",
+  "status": "awaiting_approval",
   "seq": 7,
   "tasks": [
     {"task_id": "…", "status": "completed", "agent": "scanner"},
-    {"task_id": "…", "status": "running", "agent": "reporter"},
+    {"task_id": "…", "status": "awaiting_approval", "agent": "reporter", "approval_id": "…"},
     {"task_id": "…", "status": "pending"}
   ]
 }
 ```
 
 `status` is the crew's: `pending` before `crew_started`, `running`, `awaiting_approval` while a task waits on a
-reviewer, then its end with `crew_completed`. A task has an `agent`, its agent's key, once it has started (2.8.5). The tasks are the crew's in order, then a hierarchical crew's manager
+reviewer, then its end with `crew_completed`. A task that waits has the `approval_id` it is decided under (2.9.0). A task has an `agent`, its agent's key, once it has started (2.8.5). The tasks are the crew's in order, then a hierarchical crew's manager
 task once it has one. A crew put back from its log after a restart has no events in this process and reads its state,
 at `seq` 0. 404 for a crew the registry does not hold, 422 for an id that is not a UUID.
 
@@ -690,7 +732,8 @@ A SIGTERM or SIGINT stops the server accepting, and then it **drains** (2.6.1,
 [ADR 041](../adr/041-a-stream-ends-when-its-client-or-the-server-does.md)): every request in flight is answered,
 for `AGNOSAI_SHUTDOWN_GRACE_SECS` at most (25 by default, so a Kubernetes pod's default 30-second grace period sees
 it finish), and every open stream ends whole within 50 ms, for its client to reconnect to a server that is not
-stopping. A second signal stops the wait. The log says how many requests were still in flight if the grace ran out.
+stopping. An A2A callback on its way counts as a request does (2.9.0). A second signal stops the wait. The log says how
+many were still in flight if the grace ran out.
 `AGNOSAI_SHUTDOWN_GRACE_SECS=0` waits for nothing.
 
 A crew running on its own, one `returnImmediately` or the `delegate` tool started, is not a request and is not

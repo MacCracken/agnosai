@@ -6,7 +6,8 @@
 # everything between one answer and the next request is here, one turn at a time:
 #
 #   prepare   each call against the agent's grant, its arguments parsed
-#   approve   the turn's calls as a set, by every gate that holds one of them
+#   approve   the turn's calls as a set, by every gate that holds one of them, and the ones that change
+#             something by a reviewer, once outside text was read and its crew asks for that (ADR 048)
 #   journal   each call, before anything in the turn runs
 #   run       the calls that are left, at once
 #   deliver   each result, checked, in the order the model asked, and the record kept
@@ -15,6 +16,16 @@
 # anything here.** A task's grant is fixed before the first call, and the limits are the
 # process's. A tool's output reaches the model as data and reaches nothing else: no branch below
 # reads it, except the scan, whose answer is a label.
+#
+# ## Once outside text was read (ADR 048)
+#
+# A task carries one mark: its model has read text from outside. It is set as such a result is
+# delivered, and never taken off, or the task starts with it, handed an answer that came from some.
+# From then on a call to a tool that changes something is marked: in the log, the audit chain and the
+# record, for a gate to read, and for the loop's own `ask_fp` to decide. ⚠ **What the text says is not
+# looked at.** The scan guesses, and an attack written against it gets past it. That the model has
+# read a page is not a guess. Calls of one turn were all asked for before any of them ran, so a page and
+# a write in one turn do not mark each other.
 #
 # ## Why a turn has its own arena
 #
@@ -46,41 +57,40 @@
 # One log event, with this module's target and its span (ADR 042).
 include "src/log.cyr"
 
+include "src/log_fields.cyr"
 include "src/done_word.cyr"
 
 # How many turns of tool calls a task may take. A turn is one answer that asked for tools.
 var AGNOSAI_TOOL_MAX_STEPS = 16;
 
 # How many calls a turn may make. Past this a model's calls are dropped and it is told, so one
-# answer cannot add more messages than hoosh's 256 allow across a whole task:
-# 16 turns of 1 + 8 messages is 144.
+# answer cannot start work without end: 16 turns of 8 calls is 128 in a task.
 var AGNOSAI_TOOL_MAX_CALLS_PER_TURN = 8;
 
 # The most of one result a model reads, in bytes.
 var AGNOSAI_TOOL_RESULT_MAX_BYTES = 32768;
 
-# The most of all a task's results a model reads, in bytes. hoosh refuses a body over 1 MiB, and a
-# JSON string can take twice the bytes of its text, once `_agnosai_tool_clean_a` has taken out what
-# would take six, so this leaves it room beside the prompts. Past this the model is told what it
+# The most of all a task's results a model reads, in bytes, with what it wrote and thought on the way.
+# Every later request carries all of it and is paid for again. Past this the model is told what it
 # cannot read, and can still answer from what it has.
 var AGNOSAI_TOOL_TRANSCRIPT_MAX_BYTES = 262144;
 
-# What a limit may not pass: hoosh's 256 messages, less a task's own and its retries, and the budget
-# that fits its 1 MiB at twice the text. `agnosai_tool_loop_set_limits` refuses a limit past them.
-var _AGNOSAI_TOOL_MESSAGES_CEILING = 240;
-var _AGNOSAI_TOOL_TRANSCRIPT_CEILING = 409600;
+# What that budget may not pass: 3 MiB. hoosh refuses a body over 8 MiB unless its operator says
+# otherwise, and a JSON string can take twice the bytes of its text, once `_agnosai_tool_clean_a` has
+# taken out what would take six, so this leaves room beside the prompts. Through 2.8.7 it was 400 KiB,
+# as hoosh's was 1 MiB, and the turns and calls were held to hoosh's 256 messages, which 3.0.1 lifted.
+var _AGNOSAI_TOOL_TRANSCRIPT_CEILING = 3145728;
 
 # Below this share of the transcript budget a result is withheld whole, rather than cut to a stub
 # that would read as the whole answer.
 var _AGNOSAI_TOOL_RESULT_MIN_BYTES = 256;
 
 # Set the loop's limits. Process-wide. ⚠ **Call at start-up, before any crew runs**: they are read
-# without a lock. Returns 0, or -1 for a value of 0 or less, or a limit hoosh would refuse.
+# without a lock. Returns 0, or -1 for a value of 0 or less, or a budget hoosh would refuse.
 fn agnosai_tool_loop_set_limits(max_steps, max_calls, result_bytes, transcript_bytes): i64 {
     if (max_steps <= 0 || max_calls <= 0 || result_bytes <= 0 || transcript_bytes <= 0) {
         return 0 - 1;
     }
-    if (max_steps * (1 + max_calls) > _AGNOSAI_TOOL_MESSAGES_CEILING) { return 0 - 1; }
     if (transcript_bytes > _AGNOSAI_TOOL_TRANSCRIPT_CEILING) { return 0 - 1; }
     AGNOSAI_TOOL_MAX_STEPS = max_steps;
     AGNOSAI_TOOL_MAX_CALLS_PER_TURN = max_calls;
@@ -184,7 +194,11 @@ enum AgnosaiToolLoopOff {
     AGN_TL_MAX_CALLS = 64;
     AGN_TL_RESULT_BYTES = 72;
     AGN_TL_TRANSCRIPT_BYTES = 80;
-    AGN_TL_SIZE = 88;
+    # Who is asked about a call that changes something once its task has read outside text (ADR 048):
+    # `fn(ctx, calls): Str`, or 0 to ask nobody.
+    AGN_TL_ASK_FP = 88;
+    AGN_TL_ASK_CTX = 96;
+    AGN_TL_SIZE = 104;
 }
 
 # Create a crew's view of its tools. `journal` and `audit` may each be 0. Its limits are the
@@ -203,6 +217,22 @@ fn agnosai_tool_loop_new_a(a, registry, journal, audit, cancelled, deadline_ns, 
     store64(l + AGN_TL_MAX_CALLS, 0);
     store64(l + AGN_TL_RESULT_BYTES, 0);
     store64(l + AGN_TL_TRANSCRIPT_BYTES, 0);
+    store64(l + AGN_TL_ASK_FP, 0);
+    store64(l + AGN_TL_ASK_CTX, 0);
+    return l;
+}
+
+# Have `ask_fp` decide each turn's calls to tools that change something, once their task has read
+# outside text (ADR 048), or nobody with 0, which is how a loop starts. Returns the loop.
+#
+# `ask_fp` is `fn(ctx, calls): Str`, as a gate's `batch_fp` is, asked once a turn after every gate's
+# `batch_fp` has let the turn through. A gate's own check of one call, and the journal, come as that call
+# runs, so after this. It answers 0 to let the calls it is given run, or the reason to refuse them.
+# The turn's other calls run either way. A crew's runner sets its own, which asks the crew's reviewer
+# (`agnosai_crew_runner_with_outside_text_approval`).
+fn agnosai_tool_loop_with_ask(l, ask_fp, ctx): i64 {
+    store64(l + AGN_TL_ASK_FP, ask_fp);
+    store64(l + AGN_TL_ASK_CTX, ctx);
     return l;
 }
 
@@ -278,7 +308,9 @@ enum AgnosaiToolTaskOff {
     AGN_TT_EVENT_TX = 112;
     # The task's budget tracker, or 0, for a tool that hands work on (2.4.3, ADR 035).
     AGN_TT_BUDGET = 120;
-    AGN_TT_SIZE = 128;
+    # 1 once this task's model has read text from outside (ADR 048).
+    AGN_TT_OUTSIDE_TEXT = 128;
+    AGN_TT_SIZE = 136;
 }
 
 # One call of one turn. `ST` is its task. The fields a callback reads have accessors below.
@@ -297,11 +329,13 @@ enum AgnosaiToolCallOff {
     AGN_TC_ASKED = 72;
     # The arena this call's tool answers in, while it holds one. See the banner.
     AGN_TC_ARENA = 80;
-    AGN_TC_SIZE = 88;
+    # 1 when the task had read outside text as the model asked for this call (ADR 048).
+    AGN_TC_OUTSIDE_TEXT = 88;
+    AGN_TC_SIZE = 96;
 }
 
-# The id this call carries in the conversation, unique within its task. hoosh restarts its own at
-# `call_0` on every response from some providers, so a journal keys on this and the task's id.
+# The id this call carries in the conversation, unique within its task, whatever the gateway sent. A
+# journal keys on this and the task's id.
 fn agnosai_tool_call_id(c): i64 {
     return load64(c + AGN_TC_ID);
 }
@@ -334,6 +368,22 @@ fn agnosai_tool_call_effect(c): i64 {
     var out = load64(c + AGN_TC_OUTPUT);
     if (out == 0) { return AGNOSAI_TOOL_EFFECT_UNKNOWN; }
     return agnosai_tool_output_effect(out);
+}
+
+# Whether the task had read text from outside as its model asked for this call (ADR 048). What a
+# gate's `batch_fp` or a journal asks.
+fn agnosai_tool_call_outside_text(c): i64 {
+    return load64(c + AGN_TC_OUTSIDE_TEXT);
+}
+
+# Whether this call is one to ask about (ADR 048): to a tool that changes something, by a task that had
+# read outside text. A call to a tool the agent does not hold is neither.
+fn agnosai_tool_call_changes_after_outside_text(c): i64 {
+    if (load64(c + AGN_TC_OUTSIDE_TEXT) == 0) { return 0; }
+    var t = load64(c + AGN_TC_TOOL);
+    if (t == 0) { return 0; }
+    if (agnosai_tool_changes(t) == 0) { return 0; }
+    return 1;
 }
 
 # The task this call serves.
@@ -491,6 +541,7 @@ fn _agnosai_tool_task_new_a(a, ra, loop, task, agent, parent_sc, out_err): i64 {
     store64(st + AGN_TT_SEEN, vec_new_a(ra));
     store64(st + AGN_TT_EVENT_TX, 0);
     store64(st + AGN_TT_BUDGET, 0);
+    store64(st + AGN_TT_OUTSIDE_TEXT, agnosai_task_outside_text(task));
     return st;
 }
 
@@ -558,9 +609,11 @@ fn _agnosai_tool_task_stopped(st): i64 {
 
 # Put what the task's calls left on its result. Returns `r`. `metadata.tool_calls` is every call in
 # the order the model made them, and `metadata.tool_calls_dropped` is how many it asked for past
-# the limit of a turn, when any.
+# the limit of a turn, when any. `metadata.outside_text` is always there: a task that could have read
+# outside text says whether it did (ADR 048).
 fn _agnosai_tool_task_finish_a(st, r): i64 {
     var a = load64(st + AGN_TT_ALLOC);
+    agnosai_task_result_with_outside_text_a(a, r, load64(st + AGN_TT_OUTSIDE_TEXT));
     var records = load64(st + AGN_TT_RECORDS);
     if (records != 0) {
         agnosai_task_result_with_metadata_a(a, r, str_from_a(a, "tool_calls"), records);
@@ -879,6 +932,9 @@ fn _agnosai_tool_audit(st, c, event, level): i64 {
     bayan_json_v_obj_set_a(s, md, str_from_a(s, "call_id"), bayan_json_v_str_new_a(s, load64(c + AGN_TC_ID)));
     bayan_json_v_obj_set_a(s, md, str_from_a(s, "effect"), bayan_json_v_str_new_a(s,
         str_from_a(s, agnosai_tool_effect_to_wire(agnosai_tool_call_effect(c)))));
+    if (agnosai_tool_call_changes_after_outside_text(c) == 1) {
+        bayan_json_v_obj_set_a(s, md, str_from_a(s, "after_outside_text"), bayan_json_v_bool_new_a(s, 1));
+    }
     agnosai_audit_record_a(s, chain, str_from_a(s, event), str_from_a(s, level),
       load64(c + AGN_TC_NAME), 0, 0, md);
     if (scratch != 0) { _agnosai_tool_arena_release(scratch); }
@@ -935,10 +991,10 @@ fn _agnosai_tool_id_usable(st, id): i64 {
 
 # The id call `i` of this turn answers to: the model's, or a minted one.
 #
-# ⚠ **Unique across the task, not the turn.** A reply only has to match its own turn, but hoosh
-# restarts at `call_0` on each response from Ollama and Gemini, so a journal keyed on the id would
-# take the second turn's intent as settled by the first turn's result, which is the one thing it
-# must not do after a crash.
+# ⚠ **Unique across the task, not the turn.** A reply only has to match its own turn, and a gateway may
+# number each response's calls from `call_0`, as hoosh did for some providers before 3.0. A journal
+# keyed on the id would then take the second turn's intent as settled by the first turn's result, which
+# is the one thing it must not do after a crash.
 fn _agnosai_tool_call_id_a(st, asked, i): i64 {
     var ra = load64(st + AGN_TT_RA);
     var id = agnosai_chat_tool_call_id(asked);
@@ -985,6 +1041,7 @@ fn _agnosai_tool_call_prepare_a(st, asked, i): i64 {
     store64(c + AGN_TC_DONE, 0);
     store64(c + AGN_TC_ASKED, 0);
     store64(c + AGN_TC_ARENA, 0);
+    store64(c + AGN_TC_OUTSIDE_TEXT, load64(st + AGN_TT_OUTSIDE_TEXT));
 
     var name = agnosai_chat_tool_call_name(asked);
     var t = _agnosai_tool_granted(st, name);
@@ -1025,22 +1082,91 @@ fn _agnosai_tool_call_prepare_a(st, asked, i): i64 {
     agnosai_tool_input_with_call(input, load64(c + AGN_TC_ID), agnosai_agent_name(agent),
       agnosai_task_id(task), args, capture);
     agnosai_tool_input_with_caller(input, agent, load64(st + AGN_TT_BUDGET));
+    agnosai_tool_input_with_outside_text(input, load64(c + AGN_TC_OUTSIDE_TEXT));
     store64(c + AGN_TC_INPUT, input);
     return c;
 }
 
-# Ask every gate that holds one of these calls about all of them, once each. The first refusal
-# stops every call in the turn: two calls that each pass alone can leak together, so a set is
-# approved whole or not at all, and a gate cannot tell a model which half it objected to.
-fn _agnosai_tool_turn_approve(st, calls): i64 {
-    var ra = load64(st + AGN_TT_RA);
-    var set = vec_new_a(ra);
+# Refuse every call in `set`, the model reading `lead` and then `reason`.
+fn _agnosai_tool_set_refuse_a(ra, set, lead, reason: Str): i64 {
+    var sb = str_builder_new_a(ra);
+    str_builder_add_cstr_a(ra, sb, lead);
+    str_builder_add_a(ra, sb, reason);
+    var text = str_builder_build_a(ra, sb);
+    for (var i = 0; i < vec_len(set); i = i + 1) { _agnosai_tool_call_refuse_a(ra, vec_get(set, i), text); }
+    return 0;
+}
+
+# Those of `calls` nothing has refused yet, in `ra`.
+fn _agnosai_tool_turn_left_a(ra, calls): i64 {
+    var left = vec_new_a(ra);
     for (var i = 0; i < vec_len(calls); i = i + 1) {
         var c = vec_get(calls, i);
-        if (load64(c + AGN_TC_REFUSED) == 0) { vec_push_a(ra, set, c); }
+        if (load64(c + AGN_TC_REFUSED) == 0) { vec_push_a(ra, left, c); }
     }
-    if (vec_len(set) == 0) { return 0; }
+    return left;
+}
 
+# Decide which of the turn's calls may run: every gate that holds one of them and decides on whole turns, then,
+# for the calls that change something once outside text was read, whoever the loop asks (ADR 048).
+#
+# ⚠ **A reviewer may take minutes, so the crew's cancel and its deadline are read again after.** Until then an
+# approval that came as the crew was cancelled ran its call in a crew already said to be cancelled, and so did
+# the turn's other calls. What is left is refused, and the turn's end stops the task.
+fn _agnosai_tool_turn_approve(st, calls): i64 {
+    var ra = load64(st + AGN_TT_RA);
+    var set = _agnosai_tool_turn_left_a(ra, calls);
+    if (vec_len(set) == 0) { return 0; }
+    if (_agnosai_tool_turn_gates(st, set) == 1) { return 0; }
+    _agnosai_tool_turn_ask(st, set);
+    var halt = _agnosai_tool_task_halt(st);
+    if (halt == 0) { return 0; }
+    return _agnosai_tool_set_refuse_a(ra, _agnosai_tool_turn_left_a(ra, calls), "tool call refused: ", halt);
+}
+
+# Info: a task that has read outside text calls a tool that changes something. The arguments stay out:
+# the model wrote them after reading what somebody else did, and this is the operator's log.
+fn _agnosai_tool_log_change(st, c): i64 {
+    if (sakshi_get_level() < SK_INFO) { return 0; }
+    var f[AGNOSAI_LOG_FIELDS_BYTES];
+    var n = agnosai_log_fields_start(&f, load64(c + AGN_TC_NAME));
+    n = agnosai_log_field_str(&f, n, "call_id", load64(c + AGN_TC_ID));
+    n = agnosai_log_field_str(&f, n, "task_id", agnosai_task_id(load64(st + AGN_TT_TASK)));
+    agnosai_log_kv("agnosai::tool_loop", load64(st + AGN_TT_SPAN_CTX), SK_INFO,
+      "a tool that changes something was called after outside text was read", 68, "tool", 4, &f, n);
+    return 0;
+}
+
+# Ask about the calls in `set` that change something, when the task has read outside text (ADR 048), and
+# refuse them if the answer is a reason. The rest of the turn is not touched: reading more is what a task
+# that has read a page may still do. With nobody to ask, each is logged and runs.
+fn _agnosai_tool_turn_ask(st, set): i64 {
+    if (load64(st + AGN_TT_OUTSIDE_TEXT) == 0) { return 0; }
+    var ra = load64(st + AGN_TT_RA);
+    var changing = vec_new_a(ra);
+    for (var i = 0; i < vec_len(set); i = i + 1) {
+        var c = vec_get(set, i);
+        if (agnosai_tool_call_changes_after_outside_text(c) == 1) {
+            vec_push_a(ra, changing, c);
+            _agnosai_tool_log_change(st, c);
+        }
+    }
+    if (vec_len(changing) == 0) { return 0; }
+    var loop = load64(st + AGN_TT_LOOP);
+    var fp = load64(loop + AGN_TL_ASK_FP);
+    if (fp == 0) { return 0; }
+    var reason = callptr(fp, load64(loop + AGN_TL_ASK_CTX), changing);
+    if (reason == 0) { return 0; }
+    return _agnosai_tool_set_refuse_a(ra, changing,
+      "tool call refused: it changes something, and this task has read text from outside: ", reason);
+}
+
+# Ask every gate that holds one of these calls about all of them, once each. The first refusal
+# stops every call in the turn: two calls that each pass alone can leak together, so a set is
+# approved whole or not at all, and a gate cannot tell a model which half it objected to. Returns 1
+# when the set was refused.
+fn _agnosai_tool_turn_gates(st, set): i64 {
+    var ra = load64(st + AGN_TT_RA);
     var asked = vec_new_a(ra);
     for (var j = 0; j < vec_len(set); j = j + 1) {
         var g = agnosai_tool_gate(load64(vec_get(set, j) + AGN_TC_TOOL));
@@ -1050,14 +1176,8 @@ fn _agnosai_tool_turn_approve(st, calls): i64 {
                 vec_push_a(ra, asked, g);
                 var reason = callptr(fp, agnosai_tool_gate_ctx(g), set);
                 if (reason != 0) {
-                    var sb = str_builder_new_a(ra);
-                    str_builder_add_cstr_a(ra, sb, "tool call refused: ");
-                    str_builder_add_a(ra, sb, reason);
-                    var text = str_builder_build_a(ra, sb);
-                    for (var k = 0; k < vec_len(set); k = k + 1) {
-                        _agnosai_tool_call_refuse_a(ra, vec_get(set, k), text);
-                    }
-                    return 0;
+                    _agnosai_tool_set_refuse_a(ra, set, "tool call refused: ", reason);
+                    return 1;
                 }
             }
         }
@@ -1186,6 +1306,9 @@ fn _agnosai_tool_call_record_a(st, c, finding, held): i64 {
     if (held != 0) {
         bayan_json_v_obj_set_a(a, v, str_from_a(a, "held_back"), bayan_json_v_bool_new_a(a, 1));
     }
+    if (agnosai_tool_call_changes_after_outside_text(c) == 1) {
+        bayan_json_v_obj_set_a(a, v, str_from_a(a, "after_outside_text"), bayan_json_v_bool_new_a(a, 1));
+    }
 
     var records = load64(st + AGN_TT_RECORDS);
     if (records == 0) {
@@ -1193,6 +1316,20 @@ fn _agnosai_tool_call_record_a(st, c, finding, held): i64 {
         store64(st + AGN_TT_RECORDS, records);
     }
     bayan_json_v_arr_push_a(a, records, v);
+    return 0;
+}
+
+# Mark the task as having read outside text, from here on (ADR 048), and say which tool's it was the
+# first time.
+fn _agnosai_tool_task_read_outside(st, c): i64 {
+    if (load64(st + AGN_TT_OUTSIDE_TEXT) == 1) { return 0; }
+    store64(st + AGN_TT_OUTSIDE_TEXT, 1);
+    if (sakshi_get_level() < SK_DEBUG) { return 0; }
+    var f[AGNOSAI_LOG_FIELDS_BYTES];
+    var n = agnosai_log_fields_start(&f, load64(c + AGN_TC_NAME));
+    n = agnosai_log_field_str(&f, n, "task_id", agnosai_task_id(load64(st + AGN_TT_TASK)));
+    agnosai_log_kv("agnosai::tool_loop", load64(st + AGN_TT_SPAN_CTX), SK_DEBUG,
+      "the task has read text from outside", 35, "tool", 4, &f, n);
     return 0;
 }
 
@@ -1234,6 +1371,11 @@ fn _agnosai_tool_turn_deliver(st, request, calls): i64 {
                 if (finding != AGNOSAI_SCAN_CLEAN) { _agnosai_tool_log_finding_a(ra, c, finding); }
                 held = _agnosai_tool_held_back(c, finding);
                 if (held != 0) { text = held; }
+                # ⚠ **What a gate gives in its place counts too**: it may be the page itself, shortened or
+                # cleaned, and nothing here can tell that from words of the consumer's own.
+                if (agnosai_tool_outside_text(load64(c + AGN_TC_TOOL)) != 0) {
+                    _agnosai_tool_task_read_outside(st, c);
+                }
             }
         }
 
@@ -1288,9 +1430,9 @@ fn _agnosai_tool_steps_spent_a(ra, steps): i64 {
 # half-run nor unanswered: the head is checked before anything runs, and the tail after everything
 # has been delivered and recorded.
 #
-# ⚠ **Past the limit a turn's calls are dropped, not refused one by one.** Each reply is a message,
-# and hoosh counts them. Dropped calls were never echoed, so the transcript stays whole, and the
-# note says what happened, in our voice, as the model cannot tell from the replies.
+# ⚠ **Past the limit a turn's calls are dropped, not refused one by one.** Each refusal would be a
+# message on every later request. Dropped calls were never echoed, so the transcript stays whole, and
+# the note says what happened, in our voice, as the model cannot tell from the replies.
 fn _agnosai_tool_turn_a(st, request, response): i64 {
     var ra = load64(st + AGN_TT_RA);
     var halt = _agnosai_tool_task_halt(st);
@@ -1312,6 +1454,8 @@ fn _agnosai_tool_turn_a(st, request, response): i64 {
     var calls = vec_new_a(ra);
     var echo = vec_new_a(ra);
     var said = str_len(agnosai_inference_response_content(response));
+    var thought = agnosai_inference_response_reasoning(response);
+    if (thought != 0) { said = said + str_len(thought); }
     for (var i = 0; i < kept; i = i + 1) {
         var c = _agnosai_tool_call_prepare_a(st, vec_get(asked, i), i);
         vec_push_a(ra, calls, c);
@@ -1319,8 +1463,8 @@ fn _agnosai_tool_turn_a(st, request, response): i64 {
             load64(c + AGN_TC_NAME), load64(c + AGN_TC_ARGUMENTS)));
         said = said + str_len(load64(c + AGN_TC_ARGUMENTS));
     }
-    agnosai_inference_request_say_tool_calls(request, agnosai_inference_response_content(response),
-      echo);
+    agnosai_inference_request_say_tool_turn(request, agnosai_inference_response_content(response),
+      echo, thought);
     # What a model wrote goes back on every later request too, so it counts.
     store64(st + AGN_TT_SPENT, load64(st + AGN_TT_SPENT) + said);
 

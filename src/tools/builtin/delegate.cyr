@@ -122,11 +122,11 @@ fn _agnosai_delegate_execute(ctx, input): i64 {
     var a = agnosai_tool_input_alloc(input);
     var agent_v = agnosai_tool_input_get(input, str_from_a(a, "agent"));
     if (agent_v == 0 || bayan_json_v_is_str(agent_v) == 0) {
-        return agnosai_tool_output_err_a(a, str_from_a(a, "missing required parameter: agent"));
+        return agnosai_tool_output_refused_a(a, 0, str_from_a(a, "missing required parameter: agent"));
     }
     var task_v = agnosai_tool_input_get(input, str_from_a(a, "task"));
     if (task_v == 0 || bayan_json_v_is_str(task_v) == 0) {
-        return agnosai_tool_output_err_a(a, str_from_a(a, "missing required parameter: task"));
+        return agnosai_tool_output_refused_a(a, 0, str_from_a(a, "missing required parameter: task"));
     }
     var agent_name = bayan_json_v_str(agent_v);
 
@@ -135,7 +135,7 @@ fn _agnosai_delegate_execute(ctx, input): i64 {
     # discover a mistake it could have been told about synchronously.
     var def = agnosai_app_state_definition_get(ctx, agent_name);
     if (def == 0) {
-        return agnosai_tool_output_err_a(a, str_cat_a(a, str_from_a(a, "no such agent definition: "),
+        return agnosai_tool_output_refused_a(a, 0, str_cat_a(a, str_from_a(a, "no such agent definition: "),
             agent_name));
     }
 
@@ -150,7 +150,12 @@ fn _agnosai_delegate_execute(ctx, input): i64 {
       agnosai_tool_input_agent(input), agnosai_tool_input_budget(input), &held, sc);
     if (spec == 0) {
         agnosai_crew_arena_give_back(ca);
-        return agnosai_tool_output_err_a(a, str_from_a(a, "the delegating task has no budget left to hand on"));
+        return agnosai_tool_output_refused_a(a, 0, str_from_a(a, "the delegating task has no budget left to hand on"));
+    }
+    # What the model writes after reading a page may be the page's, so the task it writes starts marked as
+    # its own did (ADR 048).
+    if (agnosai_tool_input_outside_text(input) == 1) {
+        agnosai_task_with_outside_text(vec_get(agnosai_crew_tasks(spec), 0), 1);
     }
 
     # The crew stays in the trace of the call that started it. It runs past this call's return,
@@ -189,10 +194,13 @@ fn _agnosai_delegate_execute(ctx, input): i64 {
 
 # The delegate tool, bound to an app state.
 fn agnosai_delegate_tool(state): i64 {
-    return agnosai_tool_new(str_from("delegate"),
+    var t = agnosai_tool_new(str_from("delegate"),
       str_from("Delegate a task to an agnosai agent. Returns a crew_id immediately; \
     poll GET /api/v1/crews/{crew_id} for status and results."),
       &_agnosai_delegate_schema, &_agnosai_delegate_execute, state);
+    # Its answer is an id and a status, ours both (ADR 048). It starts work, so it does change something.
+    agnosai_tool_with_outside_text(t, 0);
+    return t;
 }
 
 # Opt in to model-driven delegation.

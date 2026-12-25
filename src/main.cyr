@@ -87,7 +87,6 @@ include "src/refusal.cyr"
 include "src/http_headers.cyr"
 include "src/shutdown.cyr"
 include "src/jcs.cyr"
-include "src/tls_permit.cyr"
 # telemetry — depends on nothing in `src/` (sakshi, chrono and io only), so it
 # sits first and is available to every module below for the JSON log formatter.
 include "src/telemetry/mod.cyr"
@@ -190,6 +189,21 @@ fn _agnosai_main_output_redact_enabled(): i64 {
     return _agnosai_main_env_truthy(v);
 }
 
+# Whether `AGNOSAI_ASK_AFTER_OUTSIDE_TEXT` asks for a reviewer before a tool changes something for a task that
+# has read outside text (ADR 048). Unset, empty and a plain no are false.
+#
+# ⚠ **Any other value is on**, said at WARN: an operator who sets this wants the question asked, so a misspelled
+# yes must not leave it unasked.
+fn _agnosai_main_ask_after_outside_text(): i64 {
+    var v = getenv("AGNOSAI_ASK_AFTER_OUTSIDE_TEXT");
+    if (v == 0) { return 0; }
+    var ask = agnosai_ask_after_outside_text_from(str_from(v));
+    if (ask >= 0) { return ask; }
+    _agnosai_main_log_kv(SK_WARN, "AGNOSAI_ASK_AFTER_OUTSIDE_TEXT is not a yes or a no; asking", 59, "value", 5,
+      str_from(v));
+    return 1;
+}
+
 # Whether `AGNOSAI_OTEL_CAPTURE_TOOL_CONTENT` asks for a tool call's arguments and result on its
 # span. Unset is false: the semantic conventions make both Opt-In, as either can hold what the tool
 # was pointed at (ADR 029).
@@ -283,6 +297,25 @@ fn _agnosai_main_hoosh_url(): i64 {
     var v = getenv("HOOSH_URL");
     if (v == 0) { return agnosai_hoosh_default_url(); }
     return str_from(v);
+}
+
+# The bearer token hoosh is asked with, from `HOOSH_TOKEN`, the name hoosh's own docs give it. Unset or empty,
+# none is sent.
+#
+# A hoosh from 3.0 on that listens for other machines asks everybody for one (ADR 047), and until 2.9.0 this server
+# had no way to send it. ⚠ **Never logged**: what the start-up lines say is only that there is one, or that there is
+# one that cannot be sent.
+fn _agnosai_main_hoosh_token(): i64 {
+    var v = getenv("HOOSH_TOKEN");
+    if (v == 0) { return str_from(""); }
+    if (strlen(v) == 0) { return str_from(""); }
+    var token = agnosai_hoosh_token_from(str_from(v));
+    if (token == 0) {
+        agnosai_log("agnosai", 0, SK_ERROR, "HOOSH_TOKEN cannot be sent in a header, so none is", 50);
+        return str_from("");
+    }
+    agnosai_log("agnosai", 0, SK_INFO, "hoosh is asked with HOOSH_TOKEN", 31);
+    return token;
 }
 
 # The A2A v1.0 endpoint's settings (ADR 040): `AGNOSAI_PUBLIC_URL`, the URL clients reach this server
@@ -547,12 +580,12 @@ fn main(): i64 {
     # 2026-08-12 when the timeout was finally enforced, and the accessor now
     # guards a NULL budget explicitly, so the suites that pass 0 keep working.
     #
-    # `with_llm_url` takes a third `api_key` argument the oracle's does not;
-    # `""` is the documented spelling for an unauthenticated gateway
-    # (`src/llm/hoosh.cyr:692`) and reproduces the oracle's no-key request.
+    # `with_llm_url` takes a third `api_key` argument the oracle's does not, the
+    # gateway's bearer token; `""` sends none.
     var orchestrator = agnosai_orchestrator_new(agnosai_resource_budget_default());
-    agnosai_orchestrator_with_llm_url(orchestrator, hoosh_url, str_from(""));
+    agnosai_orchestrator_with_llm_url(orchestrator, hoosh_url, _agnosai_main_hoosh_token());
     agnosai_orchestrator_with_events(orchestrator, events);
+    agnosai_orchestrator_with_outside_text_approval(orchestrator, _agnosai_main_ask_after_outside_text());
     _agnosai_main_load_tier_overrides();
     _agnosai_main_load_confinement_paths();
 
@@ -572,16 +605,18 @@ fn main(): i64 {
         if (jwt != 0) { has_jwt = 1; }
         _agnosai_main_log_int(SK_INFO, "authentication enabled", 22, "jwt", 3, has_jwt);
         # Not in the oracle. `agnosai_jwt_config_prepare` memoizes both
-        # outcomes, closing the per-request re-decode described at
-        # `src/server/auth.cyr:275`, and — because `_pem_init` guards its table
+        # outcomes, closing the per-request re-decode its own comment
+        # describes, and — because `_pem_init` guards its table
         # build with a plain non-atomic flag — doing it here, before any worker
         # thread exists, removes a first-request race under `run_pooled`.
         #
         # A bad key logs and boots anyway. Refusing to boot would diverge: the
         # oracle answers 500 per request rather than failing to start.
+        # The line says which it was, as a key can be sound and still refused: one over 8192 bits, or over
+        # 4096 in a certificate (2.9.0).
         if (jwt != 0) { if (agnosai_jwt_config_prepare(jwt) == 0) {
-                agnosai_log("agnosai", 0, SK_WARN,
-                  "JWT public key failed to decode — every JWT request will be rejected", 70);
+                _agnosai_main_log_kv(SK_WARN, "JWT public key refused — every JWT request will be rejected", 61,
+                  "reason", 6, str_from(agnosai_jwt_config_refusal(jwt)));
             } }
     }
     if (agnosai_auth_config_enabled(auth) == 0) {

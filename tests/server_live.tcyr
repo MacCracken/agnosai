@@ -12,6 +12,8 @@
 #   * **a crew joins the inbound trace** through a worker's arena (ADR 023), as the roadmap asked;
 #   * **a stop drains**: a request in flight when the stop is asked for is answered whole, a stream
 #     open at it ends whole, and the serve loop returns only once both are done (2.6.1);
+#   * **a chunked request body** is answered as the same body with a `Content-Length` is, a malformed one
+#     and one past the limit are refused, and none of them keeps a worker (2.9.0);
 #   * every request is counted in and out, so nothing is in flight once it returns.
 #
 # The stop is the suite's last act: sandhi closes its listener on it, and the flag stays set.
@@ -86,6 +88,8 @@ var _T_GW_LFD = 0;
 var _T_GW_PORT = 0;
 var _T_GW_DELAY_MS = 0;
 var _T_GW_RESPONSE = 0;
+# How many requests reached it: a crew that ran is one.
+var _T_GW_CALLS = 0;
 
 # Read one HTTP request off `cfd`: its head, then as many body bytes as its Content-Length says.
 fn _t_read_request(cfd, buf, cap): i64 {
@@ -119,6 +123,7 @@ fn _t_gateway(arg): i64 {
         var at, cfd = sock_accept(_T_GW_LFD);
         if (is_err_result(at) == 0) {
             _t_read_request(cfd, buf, 65536);
+            atomic_fetch_add(&_T_GW_CALLS, 1);
             if (_T_GW_DELAY_MS > 0) { sleep_ms(_T_GW_DELAY_MS); }
             sock_send_all(cfd, _T_GW_RESPONSE, strlen(_T_GW_RESPONSE));
             sock_close(cfd);
@@ -178,15 +183,27 @@ fn _t_server(arg): i64 {
     return 0;
 }
 
-# Send `req` and read the response to EOF, or for 10 s at most. Answers it as a Str.
-fn _t_exchange(req: Str): Str {
+# A connection to the server, or -1.
+fn _t_dial(): i64 {
     var ct, cfd = tcp_socket();
     var cr, cv = sock_connect(cfd, INADDR_LOOPBACK(), _T_PORT);
     if (is_err_result(cr) == 1) {
         sock_close(cfd);
-        return str_from("");
+        return 0 - 1;
     }
+    return cfd;
+}
+
+# Send `req` and read the response to EOF, or for 10 s at most. Answers it as a Str.
+fn _t_exchange(req: Str): Str {
+    var cfd = _t_dial();
+    if (cfd < 0) { return str_from(""); }
     sock_send_all(cfd, str_data(req), str_len(req));
+    return _t_answer(cfd);
+}
+
+# Read `cfd` to EOF, or for 10 s at most, and close it.
+fn _t_answer(cfd): Str {
     var cap = 65536;
     var buf = alloc(cap);
     var got = 0;
@@ -210,21 +227,35 @@ fn _t_get(path): Str {
     return _t_exchange(str_builder_build(sb));
 }
 
-# `POST /api/v1/crews` with one agent on the gateway's model, and `extra` header lines.
-fn _t_crew_request(extra): Str {
-    var body = str_cat(str_cat(str_from("{\"name\":\"live\",\"agents\":[{\"agent_key\":\"tester\","),
-        str_from("\"name\":\"Tester\",\"role\":\"tester\",\"goal\":\"test\",\"llm_model\":\"stub-model\"}],")),
-      str_from("\"tasks\":[{\"description\":\"d\"}]}"));
+# A crew of one agent on the gateway's model.
+fn _t_crew_body(): Str {
+    return str_from("{\"name\":\"live\",\"agents\":[{\"agent_key\":\"tester\",\"name\":\"Tester\"," +
+      "\"role\":\"tester\",\"goal\":\"test\",\"llm_model\":\"stub-model\"}]," +
+      "\"tasks\":[{\"description\":\"d\"}]}");
+}
+
+# `POST /api/v1/crews` with `extra` header lines and `payload` after them, sent as it is.
+fn _t_post(extra, payload: Str): Str {
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "POST /api/v1/crews HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
     str_builder_add_cstr(sb, "Content-Type: application/json\r\n");
     str_builder_add_cstr(sb, extra);
-    str_builder_add_cstr(sb, "Content-Length: ");
-    str_builder_add_int(sb, str_len(body));
-    str_builder_add_cstr(sb, "\r\n\r\n");
-    str_builder_add(sb, body);
+    str_builder_add_cstr(sb, "\r\n");
+    str_builder_add(sb, payload);
     return str_builder_build(sb);
 }
+
+# `body` as a request with a `Content-Length`, and `extra` header lines.
+fn _t_with_length(extra, body: Str): Str {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, extra);
+    str_builder_add_cstr(sb, "Content-Length: ");
+    str_builder_add_int(sb, str_len(body));
+    str_builder_add_cstr(sb, "\r\n");
+    return _t_post(str_cstr(str_builder_build(sb)), body);
+}
+
+fn _t_crew_request(extra): Str { return _t_with_length(extra, _t_crew_body()); }
 
 fn _t_starts(s: Str, prefix): i64 { return str_starts_with(s, str_from(prefix)); }
 
@@ -244,6 +275,10 @@ fn _t_server_start(): i64 {
     # at once.
     AGNOSAI_SERVE_WORKERS = 4;
     AGNOSAI_SHUTDOWN_GRACE_SECS = 10;
+    # A megabyte is the most a request may be, not the binary's ten, and four seconds the longest one may
+    # take to arrive, not sixty: a check that goes past either is then short.
+    AGNOSAI_MAX_BODY_BYTES = 1048576;
+    SANDHI_SERVER_DEFAULT_REQUEST_MS = 4000;
     thread_create_detached(&_t_server, 0);
     var w = 0;
     while (w < 200) {
@@ -281,6 +316,184 @@ fn _t_trace_suite(): i64 {
     assert_eq(str_contains_cstr(agnosai_otlp_ring_drain(ring, str_from("x")), _T_TRACE), 0, "in a trace of its own");
     agnosai_telemetry_shutdown(g);
     assert_eq(agnosai_serve_inflight(), 0, "and once each was answered, nothing is in flight");
+    return 0;
+}
+
+# ── a chunked request body ───────────────────────────────────────────────
+
+var _T_CHUNKED = "Transfer-Encoding: chunked\r\n";
+
+# `n` in hex, in upper case when `upper` is 1.
+fn _t_add_hex(sb, n, upper): i64 {
+    if (n > 15) { _t_add_hex(sb, n >> 4, upper); }
+    var d = n & 15;
+    if (d < 10) { return str_builder_add_byte(sb, 48 + d); }
+    if (upper == 1) { return str_builder_add_byte(sb, 55 + d); }
+    return str_builder_add_byte(sb, 87 + d);
+}
+
+# `body` in chunks of `step` bytes and a few more, no two alike, with what a client may add to one: a size
+# in upper case, and an extension. `end` takes the place of the last chunk.
+fn _t_chunks_then(body: Str, step, end): Str {
+    var sb = str_builder_new();
+    var at = 0;
+    for (var n = 0; at < str_len(body); n = n + 1) {
+        var size = step + n % 5;
+        if (size > str_len(body) - at) { size = str_len(body) - at; }
+        _t_add_hex(sb, size, n & 1);
+        if (n % 3 == 2) { str_builder_add_cstr(sb, ";name=\"a value\""); }
+        str_builder_add_cstr(sb, "\r\n");
+        str_builder_add(sb, str_sub(body, at, size));
+        str_builder_add_cstr(sb, "\r\n");
+        at = at + size;
+    }
+    str_builder_add_cstr(sb, end);
+    return str_builder_build(sb);
+}
+
+# The same, whole, with a field after the last chunk.
+fn _t_chunks(body: Str, step): Str { return _t_chunks_then(body, step, "0\r\nX-After: 1\r\n\r\n"); }
+
+# The body of a whole response.
+fn _t_payload(r: Str): Str {
+    var at = str_index_of_cstr(r, "\r\n\r\n");
+    if (at < 0) { return str_from(""); }
+    return str_sub(r, at + 4, str_len(r) - at - 4);
+}
+
+# Whether two answers to one crew say the same: every key in its place and every value, but for what is new
+# with each run, an id or a time. `task_ms` is both, the times by the tasks' ids.
+fn _t_same(x, y, key: Str): i64 {
+    if (str_ends_with(key, str_from("_id")) == 1 || str_ends_with(key, str_from("_ms")) == 1) { return 1; }
+    if (bayan_json_v_is_obj(x) == 1) {
+        if (bayan_json_v_is_obj(y) == 0 || bayan_json_v_obj_len(x) != bayan_json_v_obj_len(y)) { return 0; }
+        for (var i = 0; i < bayan_json_v_obj_len(x); i = i + 1) {
+            var k = bayan_json_v_obj_key(x, i);
+            if (str_eq(k, bayan_json_v_obj_key(y, i)) == 0) { return 0; }
+            if (_t_same(bayan_json_v_obj_val(x, i), bayan_json_v_obj_val(y, i), k) == 0) { return 0; }
+        }
+        return 1;
+    }
+    if (bayan_json_v_is_arr(x) == 1) {
+        if (bayan_json_v_is_arr(y) == 0 || bayan_json_v_arr_len(x) != bayan_json_v_arr_len(y)) { return 0; }
+        for (var j = 0; j < bayan_json_v_arr_len(x); j = j + 1) {
+            if (_t_same(bayan_json_v_arr_get(x, j), bayan_json_v_arr_get(y, j), key) == 0) { return 0; }
+        }
+        return 1;
+    }
+    return str_eq(bayan_json_v_build(x), bayan_json_v_build(y));
+}
+
+fn _t_same_answer(r: Str, s: Str): i64 {
+    if (_t_starts(r, "HTTP/1.1 200") == 0 || _t_starts(s, "HTTP/1.1 200") == 0) { return 0; }
+    var x = bayan_json_v_parse(_t_payload(r));
+    var y = bayan_json_v_parse(_t_payload(s));
+    if (x == 0 || y == 0) { return 0; }
+    return _t_same(x, y, str_from(""));
+}
+
+# `req` sent a few bytes at a time, so that a read ends inside a size, inside a chunk and between the two.
+fn _t_exchange_in_pieces(req: Str, piece): Str {
+    var cfd = _t_dial();
+    if (cfd < 0) { return str_from(""); }
+    var at = 0;
+    while (at < str_len(req)) {
+        var n = piece;
+        if (n > str_len(req) - at) { n = str_len(req) - at; }
+        sock_send_all(cfd, str_data(req) + at, n);
+        at = at + n;
+        sleep_ms(1);
+    }
+    return _t_answer(cfd);
+}
+
+fn _t_chunked_suite(): i64 {
+    var body = _t_crew_body();
+    var plain = _t_exchange(_t_with_length("", body));
+    assert(str_contains_cstr(plain, "a model's answer") == 1, "a crew with a Content-Length is answered");
+    assert_eq(_t_same_answer(plain, _t_exchange(_t_post(_T_CHUNKED, _t_chunks(body, 16)))), 1,
+      "the same crew in chunks gets the same answer");
+    assert_eq(_t_same_answer(plain, _t_exchange(_t_post(_T_CHUNKED, _t_chunks(body, 100000)))), 1, "in one chunk");
+    assert_eq(_t_same_answer(plain, _t_exchange_in_pieces(_t_post(_T_CHUNKED, _t_chunks(body, 16)), 61)), 1,
+      "and in pieces that end anywhere");
+
+    # What a handler refuses it refuses in the same bytes.
+    var bad = str_from("{\"name\":\"live\",\"agents\":[],\"tasks\":[{\"description\":7}]}");
+    var refused = _t_exchange(_t_with_length("", bad));
+    assert(_t_starts(refused, "HTTP/1.1 4") == 1, "a crew the route refuses is refused");
+    assert_eq(str_eq(refused, _t_exchange(_t_post(_T_CHUNKED, _t_chunks(bad, 16)))), 1,
+      "and is refused in the same bytes when it comes in chunks");
+
+    # A body past sandhi's own 64 KiB default, which this server's limit replaces.
+    var room = alloc(300000);
+    memset(room, 32, 300000);
+    var long = str_cat(str_new(room, 300000), body);
+    assert_eq(_t_same_answer(plain, _t_exchange(_t_post(_T_CHUNKED, _t_chunks(long, 1000)))), 1,
+      "a chunked body of 300 KB is read whole");
+    return 0;
+}
+
+# A crew whose chunks are right until `end`.
+fn _t_ends_in(end): Str { return _t_chunks_then(_t_crew_body(), 16, end); }
+
+fn _t_refused_chunks_suite(): i64 {
+    assert_eq(_t_starts(_t_exchange(_t_post(_T_CHUNKED, _t_ends_in("0\r\n\r\n"))), "HTTP/1.1 200"), 1,
+      "a crew whose last chunk is right is answered");
+    var ran = atomic_load(&_T_GW_CALLS);
+    var bad = vec_new();
+    vec_push(bad, _t_ends_in("zz\r\n\r\n"));
+    vec_push(bad, _t_ends_in("\r\n\r\n"));
+    vec_push(bad, _t_ends_in("-1\r\n\r\n"));
+    vec_push(bad, _t_ends_in("0x0\r\n\r\n"));
+    vec_push(bad, _t_ends_in("0\n\n"));
+    vec_push(bad, _t_ends_in("1\r\n  \r\n0\r\n\r\n"));
+    vec_push(bad, _t_ends_in("ffffffffffffffff\r\n \r\n0\r\n\r\n"));
+    vec_push(bad, _t_ends_in("10000000000000000\r\n\r\n"));
+
+    # All of them at once, twice the server's workers, each with its connection left open and its answer unread.
+    var fds = vec_new();
+    for (var i = 0; i < vec_len(bad); i = i + 1) {
+        var req = _t_post(_T_CHUNKED, vec_get(bad, i));
+        var fd = _t_dial();
+        sock_send_all(fd, str_data(req), str_len(req));
+        vec_push(fds, fd);
+    }
+    assert_eq(_t_starts(_t_get("/health"), "HTTP/1.1 200"), 1, "eight malformed bodies keep no worker of four");
+    for (var j = 0; j < vec_len(fds); j = j + 1) {
+        assert_eq(_t_starts(_t_answer(vec_get(fds, j)), "HTTP/1.1 400"), 1, "and each is 400");
+    }
+
+    # A body framed twice over, or in a coding the server does not read.
+    var whole = _t_chunks(_t_crew_body(), 16);
+    assert_eq(_t_starts(_t_exchange(_t_post("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", whole)),
+        "HTTP/1.1 400"), 1, "chunked and a Content-Length is 400: which one is right is how a request is smuggled");
+    assert_eq(_t_starts(_t_exchange(_t_post("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n", whole)),
+        "HTTP/1.1 400"), 1, "chunked said twice is 400");
+    assert_eq(_t_starts(_t_exchange(_t_post("Transfer-Encoding: gzip, chunked\r\n", whole)), "HTTP/1.1 501"), 1,
+      "and a coding under it is 501");
+
+    # Past the limit: a body that says no length and never ends, so the server finds out as it reads.
+    var much = alloc(AGNOSAI_MAX_BODY_BYTES);
+    memset(much, 32, AGNOSAI_MAX_BODY_BYTES);
+    var over = str_cat(str_new(much, AGNOSAI_MAX_BODY_BYTES), _t_crew_body());
+    assert_eq(_t_starts(_t_exchange(_t_post(_T_CHUNKED, _t_chunks_then(over, 50000, ""))), "HTTP/1.1 413"), 1,
+      "a chunked body past the limit is 413");
+
+    # One that stops half way, on every worker the server has.
+    var half = _t_post(_T_CHUNKED, _t_chunks(_t_crew_body(), 16));
+    var stalled = vec_new();
+    for (var k = 0; k < AGNOSAI_SERVE_WORKERS; k = k + 1) {
+        var sfd = _t_dial();
+        sock_send_all(sfd, str_data(half), str_len(half) - 100);
+        vec_push(stalled, sfd);
+    }
+    for (var s = 0; s < vec_len(stalled); s = s + 1) {
+        assert_eq(_t_starts(_t_answer(vec_get(stalled, s)), "HTTP/1.1 408"), 1,
+          "a chunked body that stops half way is 408 once its time is up");
+    }
+    assert_eq(_t_starts(_t_get("/health"), "HTTP/1.1 200"), 1, "and its worker is free again");
+    assert_eq(atomic_load(&_T_GW_CALLS), ran, "and none of these ran a crew");
+    assert_eq(agnosai_serve_inflight(), 0, "or is in flight");
     return 0;
 }
 
@@ -359,6 +572,8 @@ fn main(): i64 {
         return assert_summary();
     }
     _t_trace_suite();
+    _t_chunked_suite();
+    _t_refused_chunks_suite();
     # LAST: the stop closes the listener for good.
     _t_drain_suite();
     return assert_summary();

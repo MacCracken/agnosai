@@ -116,7 +116,7 @@ cmd_up() {
   local hb="$HOOSH_DIR/build/hoosh"
   if [ ! -x "$hb" ]; then err "missing binary: $hb — build hoosh first"; return 1; fi
 
-  start_svc hoosh "$HOOSH_DIR" "$LOG_DIR/hoosh.log" "$RUN_DIR/hoosh.pid" "$HOOSH_PORT" "$hb" serve "$HOOSH_PORT"
+  start_svc hoosh "$HOOSH_DIR" "$LOG_DIR/hoosh.log" "$RUN_DIR/hoosh.pid" "$HOOSH_PORT" "$hb" serve -p "$HOOSH_PORT"
 
   # TODO(M4 tools / M6 server): daimon (:8090) for MCP tool dispatch and bote
   # (:9000) for the fs tools join here, and agnosai's own `serve` once

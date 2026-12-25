@@ -128,7 +128,8 @@ agnosai_tool_registry_set_gate(registry, agnosai_tool_gate_new(&my_gate_call, &m
 
 `AGNOSAI_GATE_ADMIT` gets a declared host past `agnosai_is_safe_url`, private networks included,
 `AGNOSAI_GATE_REFUSE` stops any URL, and `AGNOSAI_GATE_PASS` leaves it to that guard. Any other value
-refuses, and no admission reaches a cloud metadata endpoint.
+refuses, and no admission reaches a cloud metadata endpoint. ⚠ A redirect's `url` lasts as long as the callback does, so
+copy it to keep it (`str_clone`): since 2.9.0 its memory is used again at once.
 
 A tool that fetches a URL itself should return what `agnosai_tool_target_refused(input, url)` gives
 it, if that is not 0, before it does, and take its redirects through `agnosai_guarded_fetch_hops`
@@ -137,6 +138,34 @@ with `&agnosai_tool_url_ok`, as `security_audit` does.
 `agnosai_task_result_record_tool_call(result, tool, out)` keeps a call's name, result and effect on
 its task result, under `metadata.tool_calls`, so a consumer can label a measured number as measured.
 The tool loop writes these itself.
+
+## Saying what a tool reads and changes
+
+Two words, since 2.9.0 ([ADR 048](../adr/048-ask-before-a-tool-changes-something-once-outside-text-was-read.md)):
+
+```cyrius
+var search = agnosai_tool_new(str_from("search_notes"), str_from("Search the notes"), &my_schema, &my_search, 0);
+agnosai_tool_with_changes(search, 0);        # it only reads
+
+var clock = agnosai_tool_new(str_from("clock"), str_from("The time of day"), &my_schema, &my_clock, 0);
+agnosai_tool_with_changes(clock, 0);
+agnosai_tool_with_outside_text(clock, 0);    # and what it answers is this process's own
+```
+
+**A tool that says neither is taken to do both.** Once a task has read outside text, a call that changes something is marked
+in its record and in the audit chain, and waits for a reviewer where the server or the orchestrator is told to ask. So a
+tool that only reads and does not say so is asked about for nothing.
+
+- **It returns outside text** when any of what it returns was written elsewhere: a page, a file, a row someone else filled
+  in, another model's answer, or an error that quotes one of them. **Not when it never started**: a missing argument is
+  `agnosai_tool_output_refused_a(a, 0, why)`, which says that nothing was done and marks no task.
+- **It changes something** when it writes, sends, runs or pays, **or fetches a URL the model chose**, as what the model has
+  read can leave in the URL. A search on a server you named does not.
+
+A tool's name and description are read by the model from the first turn, and mark nothing. Write them yourself: a
+description copied from a server you do not run is that server's words, given as yours.
+
+A tool or a gate can ask whether the task had read any: `agnosai_tool_input_outside_text(input)`.
 
 ## Giving tools to a crew
 
@@ -155,8 +184,8 @@ agent's `tools` are words in its prompt.
 
 The model calls them until it answers, within 16 turns, 8 calls a turn, 32 KiB a result and 256 KiB of results a task
 (`agnosai_tool_loop_set_limits`). What each call did is on the task result, in the order the model made them, under
-`metadata.tool_calls`: `id`, `tool`, `arguments`, `effect`, `success`, `result` or `error`, and `flagged`, `held_back` or
-`asked_for` when they apply. `effect` is `committed`, `none` (it never started) or `unknown` (it may have run).
+`metadata.tool_calls`: `id`, `tool`, `arguments`, `effect`, `success`, `result` or `error`, and `flagged`, `held_back`,
+`asked_for` or `after_outside_text` when they apply. `effect` is `committed`, `none` (it never started) or `unknown` (it may have run).
 
 ⚠ **An input lasts as long as its call.** Through the loop it lives in an arena that goes back with the task, so a tool
 that keeps anything from it past `execute_fp`'s return, for a crew it submits or a thread it leaves running, must copy it

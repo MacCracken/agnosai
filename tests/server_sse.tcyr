@@ -244,6 +244,34 @@ fn main() {
     assert_eq(agnosai_event_bus_len(ibus), 0, "and asking makes none");
     var itx = agnosai_event_bus_sender(ibus, str_from("somebody"));
     assert_eq(agnosai_event_bus_sender_if(ibus, str_from("somebody")), itx, "a crew with one has that one");
+
+    # 2.9.0: a watcher that comes late subscribes to a crew the bus has, and to no other.
+    assert_eq(agnosai_event_bus_subscribe_if(ibus, str_from("nobody")), 0,
+      "a crew with no channel is not subscribed to");
+    assert_eq(agnosai_event_bus_len(ibus), 1, "and is given none");
+    var late = agnosai_event_bus_subscribe_if(ibus, str_from("somebody"));
+    assert_neq(late, 0, "a crew with one is");
+    assert_eq(agnosai_event_sender_receiver_count(itx), 1, "on its own sender");
+    agnosai_event_sender_send(itx, _t_event(str_from("somebody"), "tick"));
+    assert(agnosai_event_sub_try_recv(late) != 0, "and gets its events");
+
+    # 2.9.0: a subscription is given back once closed, whichever way that came, and only then.
+    assert_eq(agnosai_event_bus_recycle(ibus, late), 0, "one still open is not given back");
+    assert_eq(agnosai_event_bus_unsubscribe(ibus, str_from("nobody"), late), 0, "it is not another crew's to leave");
+    assert_eq(agnosai_event_bus_unsubscribe(ibus, str_from("somebody"), late), 1, "it leaves its crew");
+    assert_eq(agnosai_event_sub_closed(late), 1, "which closes it");
+    assert_eq(agnosai_event_bus_unsubscribe(ibus, str_from("somebody"), late), 0, "once");
+    assert_eq(agnosai_event_sub_closed(late), 1, "which closes it");
+    assert_eq(agnosai_event_bus_recycle(ibus, late), 1, "and now it is");
+    assert_eq(agnosai_event_bus_recycle(ibus, late), 0, "once");
+
+    # The event's JSON in an arena, as a stream sends each: nothing of it on the global heap.
+    var ej = arena_allocator(8192);
+    var full = _t_event(str_from("c-1"), "tick");
+    var at = alloc_used();
+    var built = bayan_json_v_build_a(ej, agnosai_crew_event_to_value_a(ej, full));
+    assert_eq(alloc_used() - at, 0, "an event's JSON is in the allocator it is given");
+    assert(str_eq(built, bayan_json_v_build(agnosai_crew_event_to_value(full))) == 1, "the same as the bare form's");
     return assert_summary();
 }
 

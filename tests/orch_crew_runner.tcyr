@@ -482,6 +482,57 @@ fn _t_stub_chat_then_refuse(client, request, out_response, parent_sc): i64 {
     return 0;
 }
 
+# A gateway that says to come back in five seconds.
+var _t_come_back_asked = 0;
+fn _t_stub_chat_come_back(client, request, out_response, parent_sc): i64 {
+    _t_come_back_asked = _t_come_back_asked + 1;
+    return str_from("hoosh returned HTTP 429 (rate_limit_exceeded, retry after 5 s): slow down");
+}
+
+# A run whose one answer is `content` and stopped for `finish`, or gave no reason for 0.
+fn _t_stopped_run(task, content, finish): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"");
+    str_builder_add_cstr(sb, content);
+    str_builder_add_cstr(sb, "\"}");
+    if (finish != 0) {
+        str_builder_add_cstr(sb, ",\"finish_reason\":\"");
+        str_builder_add_cstr(sb, finish);
+        str_builder_add_cstr(sb, "\"");
+    }
+    str_builder_add_cstr(sb, "}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4096,\"cost_micro_usd\":70}}");
+    _t_script = vec_new();
+    _t_script_at = 0;
+    _t_script_seen = vec_new();
+    vec_push(_t_script, str_builder_build(sb));
+    return agnosai_execute_task(task, 0, agnosai_hoosh_client_with_chat(
+        agnosai_hoosh_client_new(str_from("http://127.0.0.1:1"), str_from("")), &_t_stub_chat_script), 0);
+}
+
+# An answer with nothing in it is not one (2.9.0).
+fn _t_no_answer_suite(): i64 {
+    var spent = _t_stopped_run(agnosai_task_new(str_from("think")), "", "length");
+    assert_eq(agnosai_task_result_status(spent), AGNOSAI_STATUS_FAILED, "a model that only thought has not answered");
+    assert(str_eq_cstr(agnosai_task_result_output(spent),
+        "LLM error: the model used all 4096 tokens it may write before it had written an answer") == 1,
+      "and it is said");
+    assert_eq(_t_meta_int(spent, "cost_micro_usd"), 70, "with what it cost");
+    assert_eq(_t_script_at, 1, "and it is not asked again");
+    var withheld = _t_stopped_run(agnosai_task_new(str_from("say it")), "", "content_filter");
+    assert_eq(agnosai_task_result_status(withheld), AGNOSAI_STATUS_FAILED, "nor has one whose answer was withheld");
+    assert(str_contains_cstr(agnosai_task_result_output(withheld), "content filter") == 1, "by a filter");
+
+    var cut = _t_stopped_run(agnosai_task_new(str_from("go on")), "half a sen", "length");
+    assert_eq(agnosai_task_result_status(cut), AGNOSAI_STATUS_COMPLETED, "an answer that was cut is one");
+    assert(str_eq_cstr(bayan_json_v_str(map_get(agnosai_task_result_metadata(cut), str_from("finish_reason"))),
+        "length") == 1, "that says it was");
+    assert_eq(agnosai_task_result_status(_t_stopped_run(agnosai_task_new(str_from("hush")), "", "stop")),
+      AGNOSAI_STATUS_COMPLETED, "and one a model meant to leave empty is its own to give");
+    assert_eq(agnosai_task_result_status(_t_stopped_run(agnosai_task_new(str_from("hush")), "", 0)),
+      AGNOSAI_STATUS_COMPLETED, "as is one that gives no reason");
+    return 0;
+}
+
 # Run a task with a schema against scripted answers. Returns its result.
 fn _t_script_run(task, a0, a1, a2): i64 {
     _t_script = vec_new();
@@ -1155,11 +1206,29 @@ fn main() {
     _agnosai_crew_answer_metadata(old_r, agnosai_hoosh_response_from_body(old_body),
       clock_now_ns(), 0);
     assert_eq(map_get(agnosai_task_result_metadata(old_r), str_from("cost_micro_usd")), 0,
-      "an older gateway's response OMITS cost_micro_usd rather than publishing a fabricated 0 — a \
+      "a response with no cost OMITS cost_micro_usd rather than publishing a fabricated 0 — a \
     real 0 means a free local inference, and the two must stay distinguishable");
     assert_eq(map_get(agnosai_task_result_metadata(old_r), str_from("provider")), 0,
-      "and a response nobody attributed OMITS the provider, for the same reason (ADR 030): the \
-    catalog's `owned_by` is filled in before this, and orch_model_selection pins that");
+      "and one that names no provider OMITS it, for the same reason (ADR 030)");
+    assert_eq(map_get(ok_md, str_from("finish_reason")), 0, "a response that gives no reason has none here");
+    assert_eq(map_get(ok_md, str_from("cache")), 0, "nor does one that did not come out of a cache say so");
+
+    # --- why the model stopped, and an answer out of hoosh's cache (2.9.0) ---
+    var cut_resp = agnosai_hoosh_response_from_body(str_cat(
+        str_from("{\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"half a sen\"},\"finish_reason\":\"length\"}],"), #skip-lint
+        str_from("\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":4096,\"cost_micro_usd\":70}}")));
+    agnosai_inference_response_with_cache(cut_resp, AGNOSAI_HOOSH_CACHE_HIT);
+    var cut_r = agnosai_task_result_new(agnosai_task_id(rq_task), str_from("half a sen"), AGNOSAI_STATUS_COMPLETED);
+    _agnosai_crew_answer_metadata(cut_r, cut_resp, clock_now_ns(), 0);
+    assert(str_eq_cstr(bayan_json_v_str(map_get(agnosai_task_result_metadata(cut_r), str_from("finish_reason"))),
+        "length") == 1, "an answer that was cut says so");
+    assert(str_eq_cstr(bayan_json_v_str(map_get(agnosai_task_result_metadata(cut_r), str_from("cache"))),
+        "hit") == 1, "and one out of the cache");
+    assert_eq(_t_meta_int(cut_r, "cost_micro_usd"), 0, "which cost nothing this time");
+    agnosai_inference_response_with_cache(cut_resp, AGNOSAI_HOOSH_CACHE_SEMANTIC);
+    _agnosai_crew_answer_metadata(cut_r, cut_resp, clock_now_ns(), 0);
+    assert(str_eq_cstr(bayan_json_v_str(map_get(agnosai_task_result_metadata(cut_r), str_from("cache"))),
+        "semantic") == 1, "of either kind");
 
     # --- an ASSIGNED task's success metadata names its agent (ADR 022) ---
     # The oracle's profile aggregates `agent_cost_usd` from `metadata["agent"]`
@@ -1320,6 +1389,22 @@ fn main() {
       "a PARALLEL crew past its deadline reports timed_out — 0 here is the pre-2026-08-13 bug");
     assert(vec_len(agnosai_crew_state_results(dl_state)) < 6,
       "and it stopped early rather than running every task to completion");
+
+    # ⚠ A runner with no tool registry reads its deadline and its cancel between two attempts too (2.9.0). A refusal
+    # that says when to come back was waited out past both, 15 s of a crew given one.
+    var ra_spec = agnosai_crew_new(str_from("no-registry"));
+    var ra_tasks = vec_new();
+    vec_push(ra_tasks, agnosai_task_new(str_from("ask")));
+    agnosai_crew_with_tasks(ra_spec, ra_tasks);
+    var ra_runner = agnosai_crew_runner_new(ra_spec);
+    agnosai_crew_runner_with_llm(ra_runner, agnosai_hoosh_client_with_chat(
+        agnosai_hoosh_client_new(str_from("http://127.0.0.1:1"), str_from("")), &_t_stub_chat_come_back));
+    var ra_from = clock_now_ns();
+    agnosai_crew_runner_set_deadline_ns(ra_runner, ra_from + 2000 * 1000000);
+    _t_come_back_asked = 0;
+    agnosai_crew_runner_run(ra_runner, &run_err);
+    assert_eq(_t_come_back_asked, 1, "a wait past the deadline is not begun, with no registry");
+    assert((clock_now_ns() - ra_from) / 1000000 < 4000, "and the crew ends in its time");
 
     # The same runner with no deadline still runs everything, so the check is a
     # deadline and not a blanket refusal.
@@ -2007,13 +2092,13 @@ fn main() {
     var dtask = vec_get(seq_tasks, 0);
     var why = str_from("looks right");
     for (var dw = 0; dw < 16; dw = dw + 1) {
-        _agnosai_crew_audit_decided(dr, dtask, AGNOSAI_APPROVAL_APPROVED, why);
-        _agnosai_crew_audit_decided(dr, dtask, AGNOSAI_APPROVAL_REJECTED, why);
+        _agnosai_crew_audit_decided(dr, dtask, agnosai_task_id(dtask), AGNOSAI_APPROVAL_APPROVED, why);
+        _agnosai_crew_audit_decided(dr, dtask, agnosai_task_id(dtask), AGNOSAI_APPROVAL_REJECTED, why);
     }
     var dbefore = alloc_used();
     for (var di = 0; di < 32; di = di + 1) {
-        _agnosai_crew_audit_decided(dr, dtask, AGNOSAI_APPROVAL_APPROVED, why);
-        _agnosai_crew_audit_decided(dr, dtask, AGNOSAI_APPROVAL_REJECTED, why);
+        _agnosai_crew_audit_decided(dr, dtask, agnosai_task_id(dtask), AGNOSAI_APPROVAL_APPROVED, why);
+        _agnosai_crew_audit_decided(dr, dtask, agnosai_task_id(dtask), AGNOSAI_APPROVAL_REJECTED, why);
     }
     assert_eq(alloc_used() - dbefore, 0, "a reviewer's decision, audited, keeps nothing on the global heap");
     assert(str_eq_cstr(agnosai_audit_entry_event(vec_get(agnosai_audit_chain_recent(dchain, 1), 0)),
@@ -2090,6 +2175,7 @@ fn main() {
           str_from("unrelated system prompt"))), 0, "clean output flags nothing");
 
     _t_schema_suite();
+    _t_no_answer_suite();
 
     return assert_summary();
 }

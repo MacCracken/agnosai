@@ -7,17 +7,14 @@
 # (`majra::ratelimit::RateLimiter`), so this is a thin adapter rather than a
 # reimplementation.
 #
-# ## This module is not mounted, in the oracle or here — and it should be
+# ## Mounted by default, where the oracle never mounts it (ADR 021)
 #
-# `server/mod.rs:47-99` never installs `rate_limit_middleware`. The port
-# reproduces that (the router bite will not mount it either, absent a decision),
-# but it is worth stating why the file still earns its place: `auth_jwt_verify_ok`
-# measures a **3.3 ms** RSA verify, so a core sustains only ~300 JWT
-# verifies/second, and the `alg` check deliberately sits *after* the signature
-# (see `server_routes_a2a`'s sibling reasoning in `server_auth`) so a malformed
-# token costs the same. That makes an unauthenticated flood a real amplification
-# vector, and a rate limiter the answer to it. Mounting it is a decision for the
-# router bite, recorded in docs/development/state.md.
+# `server/mod.rs:47-99` never installs `rate_limit_middleware`. Here the server
+# does, since 2.0.0: a JWT costs an RSA verify whether it is accepted or not, as
+# the `alg` check deliberately sits *after* the signature, and it costs more the
+# wider the key, about 15 times as much at 8192 bits as at 2048. That makes an
+# unauthenticated flood a real amplification vector, and a rate limiter the
+# answer to it. `docs/development/threat-model.md` has the figures.
 #
 # ## `rate` is integer thousandths, not a float
 #
@@ -224,9 +221,12 @@ fn agnosai_rate_limit_total_evicted(s): i64 {
 # these numbers are agnosai's, and they are chosen to be invisible to a
 # legitimate client while still blunting a flood: 100 req/s sustained with a 200
 # burst is far above any UI or agent poll rate, and far below what an
-# unauthenticated attacker needs to make the RSA verify path hurt (1.202 ms per
-# verify, ~830/sec/core, and the `alg` check deliberately sits AFTER the
-# signature so an invalid token costs the same as a valid one).
+# unauthenticated attacker needs to make the RSA verify path hurt with a
+# 2048-bit key, where one client at the limit costs 6% of a core. ⚠ With an
+# 8192-bit one it costs nearly a whole one (2.9.0): lower the rate, or use a
+# narrower key. ⚠ And a client that changes its `X-Forwarded-For` is not
+# limited at all, unless a proxy overwrites it. The `alg` check deliberately sits AFTER the signature, so an
+# invalid token costs the same as a valid one.
 #
 # `rate_x1000` is thousandths of a request per second, matching
 # `agnosai_rate_limit_new` and the oracle's `RateLimitState::new(10.0, ..)`.
@@ -385,8 +385,7 @@ fn _agnosai_rl_is_space(c): i64 {
 # Whether every byte would survive `HeaderValue::to_str()` — printable ASCII
 # plus tab. Third instance of this shape in the tree (`server_auth`,
 # `tools_builtin_security_audit`); the two earlier ones take different argument
-# types, so this is the point at which extracting one is finally worth it — see
-# the note in docs/development/state.md rather than doing it inside this bite.
+# types, so this is the point at which extracting one is finally worth it.
 fn _agnosai_rl_visible_ascii(s: Str): i64 {
     var p = str_data(s);
     var n = str_len(s);

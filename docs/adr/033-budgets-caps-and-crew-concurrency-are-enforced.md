@@ -59,6 +59,8 @@ batches. A DAG crew runs each ready wave the same way.
 
 ### Outbound TLS is at most 64 in flight
 
+*Not since 2.9.0: see the addendum.*
+
 `src/tls_permit.cyr`: every outbound https exchange takes one of 64 permits and gives it back as sandhi returns. That
 covers the hoosh chat and catalog calls, a guarded fetch (per hop, as a redirect may change the scheme), the AGNOS
 tools, OTLP export and the load tester. Plain http takes none.
@@ -142,7 +144,7 @@ optional, as a crew spec's and a task's JSON now carry it when set. A budget tha
 - **Negative, behaviour changes.**
   - **The 11th crew waits.** A server, and agnostic with its 10, now runs ten crews at once and queues the rest, where
     2.4.0 ran them all. A queued `POST /api/v1/crews` holds its pool worker while it waits, as a running one does.
-  - **An https gateway sees at most 64 exchanges at once** from one process.
+  - **An https gateway sees at most 64 exchanges at once** from one process. *Not since 2.9.0.*
   - **A parallel crew's events interleave**: a slot is refilled as soon as it frees, so a `task_started` can come
     between two `task_completed`, which batches never did, and a fast task ends before a slow one started ahead of it.
   - **A crew can now fail with `budget_exceeded`**, and a crew refused at admission returns 0 where it used to run.
@@ -165,3 +167,30 @@ optional, as a crew spec's and a task's JSON now carry it when set. A budget tha
   it invented would be worse than the one it prevents.
 - **Queuing a tenant past its concurrency.** A tenant's limit is its operator's, and a queue would hide that it was
   reached; the orchestrator's own limit queues, as it is a resource.
+
+## Addendum, 2.9.0 (2026-12-24): outbound TLS has no cap
+
+`src/tls_permit.cyr` is gone, with every call to it. It was here for sigil's 64 lanes, and sigil has had none since
+3.14.0, which came with 2.8.7's toolchain: a verify keeps its working state on its own stack, so it neither waits nor
+refuses (sigil's ADR 0010). A cap would now only hold an https gateway to 64 exchanges at once for no gain.
+
+**What shows it.** `tests/tls_burst.tcyr` sends 102 https exchanges, 17 by each of the six ways agnosai has out, to a
+TLS server on loopback, with the certificate's chain and name verified. It holds every handshake where the chain is
+about to be verified until all 102 are there, lets them go together, and wants all 102 answered.
+
+| The suite, on | Answered | It took |
+|---|---|---|
+| 2.8.6 (sigil 3.13.15), its permit taken out | 64, 64 and 65 of 102 in three runs | |
+| 2.8.6 as it was: 38 go ahead after 10 seconds, and meet the 64 | 65 of 102 | |
+| 2.8.7 (sigil 3.14.9), the permit still there | 102 of 102 | 10.2 s, 10 of it waiting for a permit |
+| 2.8.7, its permit waited for without end | 102 of 102, never more than 64 at once | |
+| 2.9.0, no permit | 102 of 102 | 0.3 s |
+
+- **Behaviour change**: an https gateway, registry or service can see more than 64 exchanges at once from one process.
+  What bounds them is what bounded a plain http one already: the crews at once, a crew's own concurrency, and the
+  server's workers.
+- **Breaking, for a consumer that called it**: `agnosai_tls_permit_take`, `_take_str`, `_give`, `agnosai_tls_permits_free`,
+  `_taken` and `_went_without`, with `AGNOSAI_TLS_MAX_IN_FLIGHT` and `AGNOSAI_TLS_PERMIT_WAIT_MS`, are gone. Neither agnostic
+  nor thoth did. A consumer that wants a cap of its own can put an `agnosai_semaphore` round its calls.
+- ⚠ **A consumer that holds sigil below 3.14.0** gets the old failures back: past 64 handshakes at once, the rest are
+  refused as bad certificates.

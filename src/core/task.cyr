@@ -57,7 +57,7 @@ enum AgnosaiProcessKind {
     AGNOSAI_PROCESS_PARALLEL = 3;
 }
 
-# Task heap layout — 112 bytes.
+# Task heap layout — 136 bytes.
 enum AgnosaiTaskOff {
     AGN_TASK_ID = 0;
     AGN_TASK_DESCRIPTION = 8;
@@ -82,8 +82,18 @@ enum AgnosaiTaskOff {
     # The key of the agent a run gave the task, from its start, else 0 (2.8.5). Where the run is, as the status
     # is, and not part of the task's definition: its JSON never carries it. Not `ASSIGNED_AGENT`, which is.
     AGN_TASK_RUN_BY = 112;
-    AGN_TASK_SIZE = 120;
+    # 1 when the task starts from outside text (ADR 048): its author's word, or a run's, for a dependency whose
+    # answer came from some. Not part of its JSON, and its crew's log keeps it.
+    AGN_TASK_OUTSIDE_TEXT = 120;
+    # The id a reviewer decides under while the task waits on one, as its events and its crew's snapshot name it
+    # (ADR 048), or 0 before it ever has. Where the run is, as the status is.
+    AGN_TASK_APPROVAL = 128;
+    AGN_TASK_SIZE = 136;
 }
+
+# Two keys of a result's metadata this file reads, made once.
+var _AGN_TRES_K_OUTSIDE_TEXT = str_from("outside_text");
+var _AGN_TRES_K_TOOL_CALLS = str_from("tool_calls");
 
 # TaskResult heap layout — 32 bytes.
 enum AgnosaiTaskResultOff {
@@ -379,7 +389,49 @@ fn agnosai_task_new_a(a, description: Str): i64 {
     store64(t + AGN_TASK_HANDOFF, 0);
     store64(t + AGN_TASK_HINTS, 0);
     store64(t + AGN_TASK_RUN_BY, 0);
+    store64(t + AGN_TASK_OUTSIDE_TEXT, 0);
+    store64(t + AGN_TASK_APPROVAL, 0);
     return t;
+}
+
+# Say that the task starts from outside text (ADR 048), with 1: its description or its context holds a page, a
+# file, or an answer that came from one. A run says so itself of a task handed such an answer
+# (`_agnosai_task_handed_outside_text`). Its first call to a tool that changes something is then marked, and asked
+# about when its orchestrator is told to ask. Returns the task.
+fn agnosai_task_with_outside_text(t, yes): i64 {
+    return _agnosai_task_outside_bit(t, 1, yes);
+}
+
+# The author's word and a run's, kept apart: 1 and 2. ⚠ **A run's is set anew each time**, as a spec may be run
+# again and read nothing from outside the second time.
+fn _agnosai_task_outside_bit(t, bit, yes): i64 {
+    var at = load64(t + AGN_TASK_OUTSIDE_TEXT);
+    if ((at & bit) != 0) { at = at - bit; }
+    if (yes != 0) { at = at + bit; }
+    store64(t + AGN_TASK_OUTSIDE_TEXT, at);
+    return t;
+}
+
+# Say whether the answers this run hands the task came from outside text (ADR 048). Returns the task.
+fn _agnosai_task_handed_outside_text(t, yes): i64 {
+    return _agnosai_task_outside_bit(t, 2, yes);
+}
+
+# Whether the task starts from outside text, by its author's word or by what a run handed it.
+fn agnosai_task_outside_text(t): i64 {
+    if (load64(t + AGN_TASK_OUTSIDE_TEXT) != 0) { return 1; }
+    return 0;
+}
+
+# Whether its author said so: what a crew's log keeps of the spec, as a run works out the rest.
+fn _agnosai_task_said_outside_text(t): i64 {
+    return load64(t + AGN_TASK_OUTSIDE_TEXT) & 1;
+}
+
+# The id a reviewer decides the task's pending approval under (ADR 048), meaningful while its status is
+# AWAITING_APPROVAL: the task's own id for its answer, and one of its own for a tool call. 0 before it ever waited.
+fn agnosai_task_approval_id(t): i64 {
+    return load64(t + AGN_TASK_APPROVAL);
 }
 
 # Hand the task `text` from its dependencies (ADR 034), as `agnosai_handoff_render_a` builds it, or
@@ -800,6 +852,28 @@ fn agnosai_task_result_with_metadata(r, key: Str, value): i64 {
 fn agnosai_task_result_with_metadata_a(a, r, key: Str, value): i64 {
     map_set_a(a, load64(r + AGN_TRES_METADATA), str_clone_a(a, key), value);
     return r;
+}
+
+# Say on a result whether its task had read outside text by its end (ADR 048), in allocator `a`: under
+# `metadata.outside_text`, so it goes wherever the answer does, a hand-off and a crew's log among them.
+# Returns `r`.
+fn agnosai_task_result_with_outside_text_a(a, r, yes): i64 {
+    return agnosai_task_result_with_metadata_a(a, r, str_from_a(a, "outside_text"), bayan_json_v_bool_new_a(a, yes));
+}
+
+# Whether a result came from outside text (ADR 048). ⚠ **One that made tool calls and does not say counts as one
+# that did**: it was made before 2.9.0, or by a consumer that drives its own tools, and what those returned is
+# not known. A task that used no tool and does not say had read none of its own, and one carried from a log that
+# is older starts marked itself (`agnosai_crew_log_spec_from_value`).
+fn agnosai_task_result_outside_text(r): i64 {
+    var md = load64(r + AGN_TRES_METADATA);
+    var v = map_get(md, _AGN_TRES_K_OUTSIDE_TEXT);
+    if (v != 0) {
+        if (bayan_json_v_is_bool(v) == 1) { return bayan_json_v_bool(v); }
+        return 1;
+    }
+    if (map_get(md, _AGN_TRES_K_TOOL_CALLS) != 0) { return 1; }
+    return 0;
 }
 
 # The result as a bayan JSON value, fields in declaration order.

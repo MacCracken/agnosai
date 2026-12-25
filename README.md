@@ -190,11 +190,12 @@ id from hoosh's `GET /v1/models/catalog`, exactly as listed: `"llm_model": "clau
 gateway over its OpenAI-compatible `/v1/chat/completions`, and hoosh owns the
 per-provider protocols. There is no `/v1/messages` or `/api/chat` client in this
 tree — a provider is a *label* that routes a model string, not a separate
-transport.
+transport. **The gateway is hoosh 3.0.1 or newer** ([ADR 047](docs/adr/047-the-gateway-is-hoosh-3-and-says-what-went-wrong.md)).
+`HOOSH_URL` says where it is, and `HOOSH_TOKEN` is the bearer token it asks for, if it does.
 
 agnosai carries no model names. Task complexity picks a tier (Fast / Capable / Premium), and what a tier means is read
 from hoosh's catalog ([ADR 030](docs/adr/030-a-model-comes-from-the-gateways-catalog.md)): by hoosh's own tier for each
-model on hoosh 2.10.2 or newer, and by what each model declares and costs on an older gateway. A model hoosh calls
+model, and by what a model declares and costs where hoosh has no row for it. A model hoosh calls
 anything but `chat` is never chosen, and an agent with tools is never given one hoosh says takes none. So a provider's
 new model needs no agnosai release. `AGNOSAI_MODEL_FAST`, `AGNOSAI_MODEL_CAPABLE` and
 `AGNOSAI_MODEL_PREMIUM` override a tier. ⚠ With no catalog and no override, a crew that names no model fails, with an

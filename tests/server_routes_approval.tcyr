@@ -348,6 +348,41 @@ fn _t_wrong_types(): i64 {
     return 0;
 }
 
+# ── by the id of what is asked (2.9.0, ADR 048) ───────────────────────────
+
+fn _t_submit_by_approval_id(): i64 {
+    var s = _t_state();
+    var g = agnosai_app_state_approval_gate(s);
+    var id = agnosai_uuid_v4_str();
+    var ch = agnosai_approval_request(g, id);
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"approval_id\":\"");
+    str_builder_add(sb, id);
+    str_builder_add_cstr(sb, "\",\"decision\":\"approved\"}");
+    var body = str_builder_build(sb);
+    var r = agnosai_route_submit_approval(s, body);
+    assert_eq(agnosai_route_status(r), HTTP_OK, "a decision by approval_id is 200");
+    assert_eq(_t_bool(r, "delivered"), 1, "and delivered");
+    assert(str_contains_cstr(_t_msg(r), "for approval ") == 1, "said of an approval, not a task");
+    assert_eq(agnosai_approval_gate_pending_count(g), 0, "and nothing waits any more");
+    var again = agnosai_route_submit_approval(s, body);
+    assert_eq(_t_bool(again, "delivered"), 0, "a second finds nothing");
+    assert(str_contains_cstr(_t_msg(again), "No pending approval found for approval ") == 1, "and says so of it");
+
+    # Exactly one of the two: a reviewer who names both means one of them by mistake.
+    var both = agnosai_route_submit_approval(s, str_from("{\"task_id\":\"00000000-0000-0000-0000-000000000001\",\"approval_id\":\"00000000-0000-0000-0000-000000000002\",\"decision\":\"approved\"}")); #skip-lint: a body
+    assert_eq(agnosai_route_status(both), AGNOSAI_HTTP_UNPROCESSABLE, "both is 422");
+    var seven = agnosai_route_submit_approval(s, str_from("{\"approval_id\":7,\"decision\":\"approved\"}"));
+    assert_eq(agnosai_route_status(seven), AGNOSAI_HTTP_UNPROCESSABLE, "one that is no string is too");
+    assert(str_contains_cstr(bayan_json_v_build(agnosai_route_body(seven)), "approval_id must be a string") == 1,
+      "naming the field that was sent");
+    var bad = agnosai_route_submit_approval(s, str_from("{\"approval_id\":\"nope\",\"decision\":\"approved\"}"));
+    assert_eq(agnosai_route_status(bad), AGNOSAI_HTTP_UNPROCESSABLE, "and one that is no UUID");
+    assert(str_contains_cstr(bayan_json_v_build(agnosai_route_body(bad)), "approval_id is not a valid UUID") == 1,
+      "naming the field that is wrong");
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     sakshi_set_level(SK_FATAL);
@@ -364,6 +399,7 @@ fn main(): i64 {
     _t_missing_fields();
     _t_invalid_uuid();
     _t_invalid_decision_is_not_coerced();
+    _t_submit_by_approval_id();
     _t_wrong_types();
     _t_route_decides_a_crew();
 

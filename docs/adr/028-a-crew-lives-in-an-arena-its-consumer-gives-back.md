@@ -60,6 +60,9 @@ agnosai_event_bus_recycle(bus, sub);
   channel cannot be opened again through the public verbs, so `agnosai_chan_reopen` reaches into `closed` at
   +48, the one place the port does. It is at +48 in all four thread backends, and the suite closes, reopens
   and sends. The ring goes back to the bus with `agnosai_event_bus_recycle`, not to the crew.
+  **2.9.0 note**: a channel can be freed since cyrius 6.7.22, so none is reused. `agnosai_event_bus_recycle` frees the
+  subscription and its ring, and the bus keeps no idle ones. `agnosai_chan_reopen` and its private offset are gone. What
+  a consumer calls and when is unchanged. It matters more: `sub` is freed memory after it, where it was the next crew's.
 - **`agnosai_event_bus_remove` empties the sender's list**, as a sender that listed a recycled subscription
   would publish one crew's events to another's reader. This is the one change a consumer that does not opt
   in can observe: a stale sender's `send` answers 0, where it answered the closed channels it could not reach.
@@ -97,13 +100,14 @@ agnosai_event_bus_recycle(bus, sub);
   hands out copies, in the allocator it is given (ADR 037).
 - **Negative**: a pool keeps what it minted. A burst of held crews stays parked, and an arena that served a
   large crew keeps its chunks. The heap below has no way to give them back.
-- **Negative**: `agnosai_chan_reopen` knows a private offset.
+- **Negative**: `agnosai_chan_reopen` knows a private offset. **2.9.0 note**: it is gone, as above.
 - **Named, and owned elsewhere** (the issue's *the part that does is named and owned*):
   - **sandhi, 480 B per exchange on a socket, with four response headers.** `sandhi_http_post_opts_a` leaves them
     on the global heap whatever arena it is given: 328 B in `_sandhi_http_recv_framed`'s bare header parse, which
     grows with the response's headers, and 120 B in `_sandhi_client_host_header_a`'s builder.
     `tests/orch_crew_arena.tcyr` holds the crew path to exactly that bound. Owned by sandhi, in `lib/`, and added
-    to agnostic's open report there (roadmap B39).
+    to agnostic's open report there (roadmap B39). **2.9.0 note**: sandhi 1.14.0 leaves nothing, and the suite holds
+    the crew path to 0.
   - **agnostic, about 1.7 KiB per crew.** Its ledger entry and what it clones. Owned by agnostic, which also
     has to adopt this: it builds specs with `agnosai_crew_new` today, so none of this reaches it until it does.
   - **The audit chain**, for a consumer with one: entries, and the run's scratch. A log, and off in agnostic.

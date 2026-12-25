@@ -60,13 +60,15 @@ fn _t_exec_mixed(w): i64 {
 # ── a loopback server that keeps its connections ────────────────────────────
 #
 # One thread per connection, as a run opens one per user. What it answers is `_T_ANSWER`, and 0 closes
-# the connection unanswered. `_T_CLOSE_AFTER` closes one with no warning after that many answers, and
-# `_T_HANG_AFTER` stops answering after that many, keeping the connection open.
+# the connection unanswered. `_T_CLOSE_AFTER` closes one with no warning after that many answers,
+# `_T_HANG_AFTER` stops answering after that many, keeping the connection open, and `_T_HALF_AFTER` sends
+# half of the next answer and closes.
 var _T_LFD = 0;
 var _T_PORT = 0;
 var _T_ANSWER = 0;
 var _T_CLOSE_AFTER = 0;
 var _T_HANG_AFTER = 0;
+var _T_HALF_AFTER = 0;
 var _T_ACCEPTS = 0;
 var _T_SEEN = 0;
 var _T_ENDED[64];
@@ -79,8 +81,6 @@ var _T_CLOSES = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r
 var _T_MISSING = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
 var _T_CHUNKED = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
 
-# ⚠ `sys_read` and `sys_write`, and not `sock_recv`: its `Ok` is 16 B on the global heap per request,
-# which is what `_t_http_cost` is measuring the client for.
 fn _t_conn(arg): i64 {
     var cfd = arg & 0xFFFFFFFF;
     var round = arg >> 32;
@@ -91,6 +91,10 @@ fn _t_conn(arg): i64 {
         var r = _T_ANSWER;
         if (r == 0) { break; }
         if (_T_HANG_AFTER != 0 && served >= _T_HANG_AFTER) { continue; }
+        if (_T_HALF_AFTER != 0 && served >= _T_HALF_AFTER) {
+            sys_write(cfd, r, strlen(r) / 2);
+            break;
+        }
         sys_write(cfd, r, strlen(r));
         served = served + 1;
         if (_T_CLOSE_AFTER != 0 && served >= _T_CLOSE_AFTER) { break; }
@@ -142,6 +146,7 @@ fn _t_serve(answer, close_after): i64 {
     _T_ANSWER = answer;
     _T_CLOSE_AFTER = close_after;
     _T_HANG_AFTER = 0;
+    _T_HALF_AFTER = 0;
     atomic_store(&_T_ACCEPTS, 0);
     atomic_store(&_T_SEEN, 0);
     _T_ROUND = _T_ROUND + 1;
@@ -166,13 +171,6 @@ fn _t_status(w, code): i64 {
     return agnosai_lt_status_count(agnosai_lt_worker_status_counts(w), code);
 }
 
-# What a request on a kept connection leaves on the global heap, its arenas warm.
-#
-# ⚠ Sandhi's own, exact and for this response, so that a copy of ours shows above it (roadmap:
-# waiting on sandhi). 256 B of it is the pool's route key, built on the global heap for each take
-# and each put. Lower it when sandhi moves.
-var _T_SANDHI_BYTES_PER_KEPT_REQUEST = 568;
-
 # What the process has mapped, in KiB.
 fn _t_mapped_kb(): i64 {
     var buf[256];
@@ -182,6 +180,7 @@ fn _t_mapped_kb(): i64 {
     return pages * 4;
 }
 
+# What 200 requests on a kept connection leave, on the global heap and in the worker's own arena.
 fn _t_http_cost(): i64 {
     _t_serve(_T_KEEP, 0);
     var w = agnosai_lt_worker_new(_t_url(), clock_now_ns() + 30000000000, 20, &agnosai_lt_http_executor, 0);
@@ -191,46 +190,17 @@ fn _t_http_cost(): i64 {
     # One request to open the worker's connection again, which the first run closed as it ended.
     agnosai_lt_http_executor(w);
     reset_via(agnosai_lt_worker_scratch(w));
+    var reached = load64(agnosai_lt_worker_arena(w) + AGN_MA_PTR);
     var before = alloc_used();
     for (var i = 0; i < 200; i = i + 1) {
         assert_eq(agnosai_lt_http_executor(w), 200, "every kept-connection request answers");
         reset_via(agnosai_lt_worker_scratch(w));
     }
-    var cost = (alloc_used() - before) / 200;
-    assert_eq(sandhi_http_pool_idle_count(pool), 1, "and the connection is still there to measure");
-    assert(cost <= _T_SANDHI_BYTES_PER_KEPT_REQUEST,
-      "a kept-connection request leaves only sandhi's own: nothing of ours");
+    assert_eq(alloc_used() - before, 0, "and leaves nothing on the global heap");
+    assert_eq(load64(agnosai_lt_worker_arena(w) + AGN_MA_PTR), reached, "nor in the arena the pool is in");
+    assert_eq(sandhi_http_pool_idle_count(pool), 1, "with the connection still there");
     sandhi_http_pool_close(pool);
     agnosai_lt_worker_release(w);
-    return 0;
-}
-
-# A user takes a TLS permit only for a request that will connect (ADR 033): its pool empty. Held
-# for each request, 100 users would be 64 for the whole run.
-fn _t_http_tls_permit(): i64 {
-    _t_serve(_T_KEEP, 0);
-    var w = agnosai_lt_worker_new(_t_url(), clock_now_ns() + 30000000000, 20, &agnosai_lt_http_executor, 0);
-    agnosai_lt_http_executor(w);
-    var pool = load64(w + AGN_LT_POOL);
-    assert_eq(sandhi_http_pool_idle_count(pool), 1, "a user keeps its connection");
-    # The same address over https: what decides is whether the request will connect, which a kept
-    # connection says it will not.
-    var https = str_cat(str_from("https"), str_sub(_t_url(), 4, str_len(_t_url()) - 4));
-    store64(w + AGN_LT_URL, https);
-    var before = agnosai_tls_permits_taken();
-    _agnosai_lt_get(w, agnosai_lt_worker_scratch(w));
-    reset_via(agnosai_lt_worker_scratch(w));
-    assert_eq(agnosai_tls_permits_taken(), before, "a request with a kept connection takes no permit");
-    sandhi_http_pool_close(pool);
-    agnosai_lt_worker_release(w);
-
-    # A user with no connection yet: its request will connect, so it takes one.
-    var fresh = agnosai_lt_worker_new(https, clock_now_ns() + 30000000000, 20, &agnosai_lt_http_executor, 0);
-    assert_eq(load64(fresh + AGN_LT_POOL), 0, "a new user has no connection");
-    _agnosai_lt_get(fresh, agnosai_lt_worker_scratch(fresh));
-    assert_eq(agnosai_tls_permits_taken(), before + 1, "so its first request takes a permit");
-    assert_eq(agnosai_tls_permits_free(), AGNOSAI_TLS_MAX_IN_FLIGHT, "and gives it back");
-    agnosai_lt_worker_release(fresh);
     return 0;
 }
 
@@ -242,9 +212,7 @@ fn _t_http_suite(): i64 {
     }
 
     _t_serve(_T_KEEP, 0);
-    var tls_before = agnosai_tls_permits_taken();
     var w = _t_http_run(50);
-    assert_eq(agnosai_tls_permits_taken(), tls_before, "a plain http target takes no TLS permit");
     assert_eq(vec_len(agnosai_lt_worker_latencies(w)), 50, "every request is measured");
     assert_eq(agnosai_lt_worker_errors(w), 0, "and none failed");
     assert_eq(_t_status(w, 200), 50, "and each is counted under the status the server sent");
@@ -274,22 +242,18 @@ fn _t_http_suite(): i64 {
     assert_eq(atomic_load(&_T_SEEN), 5, "with no request sent twice");
     agnosai_lt_worker_release(w);
 
-    # Each new connection's request takes the place of the last in its arena. Without the reset that arena
-    # grows by every one of them. Scratch has had no request.
+    # A connection's memory goes back as it closes, and what its request took goes with the next one's.
     w = agnosai_lt_worker_new(_t_url(), clock_now_ns() + 30000000000, 1, &agnosai_lt_http_executor, 0);
     agnosai_lt_http_executor(w);
     reset_via(agnosai_lt_worker_scratch(w));
-    var held = agnosai_mapped_arena_capacity(load64(w + AGN_LT_CONN));
-    var reached = load64(load64(w + AGN_LT_CONN) + AGN_MA_PTR);
+    var used = alloc_used();
     for (var ar_i = 0; ar_i < 30; ar_i = ar_i + 1) {
-        agnosai_lt_http_executor(w);
+        assert_eq(agnosai_lt_http_executor(w), 200, "a request on a new connection answers");
         reset_via(agnosai_lt_worker_scratch(w));
     }
-    assert_eq(agnosai_mapped_arena_capacity(load64(w + AGN_LT_CONN)), held,
-      "thirty more connections take the first one's place");
-    assert_eq(load64(load64(w + AGN_LT_CONN) + AGN_MA_PTR), reached, "to the byte");
+    assert_eq(alloc_used() - used, 0, "and thirty of them leave nothing on the global heap");
     assert_eq(agnosai_mapped_arena_capacity(agnosai_lt_worker_scratch(w)), AGNOSAI_LT_ARENA_BYTES,
-      "with the scratch arena, which none of them ran in, still at its start");
+      "with the scratch arena, which each ran in, still at its first size");
     agnosai_lt_worker_release(w);
 
     # The one that decides whether a run's numbers can be trusted against a real server.
@@ -315,6 +279,15 @@ fn _t_http_suite(): i64 {
     assert_eq(atomic_load(&_T_ACCEPTS), 1, "with no second connection tried: a timeout is not retried");
     agnosai_lt_worker_release(w);
 
+    # So is an answer that stops half way, on a kept connection as on any.
+    _t_serve(_T_KEEP, 0);
+    _T_HALF_AFTER = 1;
+    w = _t_http_run(3);
+    assert_eq(_t_status(w, 200), 2, "an answer cut short is not one");
+    assert_eq(agnosai_lt_worker_errors(w), 1, "it is an error, counted once");
+    assert_eq(atomic_load(&_T_ACCEPTS), 2, "and the request is not sent again to hide it");
+    agnosai_lt_worker_release(w);
+
     _t_serve(0, 0);
     w = _t_http_run(3);
     assert_eq(agnosai_lt_worker_errors(w), 3, "a target that accepts and never answers is a failure");
@@ -322,20 +295,26 @@ fn _t_http_suite(): i64 {
     assert_eq(vec_len(agnosai_lt_worker_latencies(w)), 3, "with each attempt measured");
     agnosai_lt_worker_release(w);
 
-    # A request can fail without touching the connection, here on a URL sandhi will not parse. The
-    # connection is still in the pool and still alive in its arena, which must not be reset for it.
+    # One request on a connection it kept, to a target that has stopped answering: the closed one is
+    # tried again on a fresh one, and the fresh one's failure stands.
     _t_serve(_T_KEEP, 0);
     w = agnosai_lt_worker_new(_t_url(), clock_now_ns() + 30000000000, 1, &agnosai_lt_http_executor, 0);
     assert_eq(agnosai_lt_http_executor(w), 200, "a connection is opened");
     reset_via(agnosai_lt_worker_scratch(w));
-    var conn_arena = load64(w + AGN_LT_CONN);
-    var holds = load64(conn_arena + AGN_MA_PTR);
-    assert(holds > load64(conn_arena + AGN_MA_FIRST) + _AGNOSAI_MA_CHUNK_HEADER,
-      "by a request that ran in the worker's connection arena");
+    _T_ANSWER = 0;
+    assert_eq(agnosai_lt_http_executor(w), 0, "a target gone quiet is a transport error");
+    assert_eq(atomic_load(&_T_ACCEPTS), 2, "after one fresh connection, and no more");
+    agnosai_lt_worker_release(w);
+
+    # A request can fail without touching the connection, here on a URL sandhi will not parse. The
+    # connection is still in the pool, and still good.
+    _t_serve(_T_KEEP, 0);
+    w = agnosai_lt_worker_new(_t_url(), clock_now_ns() + 30000000000, 1, &agnosai_lt_http_executor, 0);
+    assert_eq(agnosai_lt_http_executor(w), 200, "a connection is opened");
+    reset_via(agnosai_lt_worker_scratch(w));
     var good_url = load64(w + AGN_LT_URL);
     store64(w + AGN_LT_URL, str_from("http://"));
     assert_eq(agnosai_lt_http_executor(w), 0, "a URL that does not parse is a transport error");
-    assert_eq(load64(conn_arena + AGN_MA_PTR), holds, "and the connection's arena is left alone");
     assert_eq(sandhi_http_pool_idle_count(load64(w + AGN_LT_POOL)), 1, "with the connection still kept");
     store64(w + AGN_LT_URL, good_url);
     reset_via(agnosai_lt_worker_scratch(w));
@@ -346,8 +325,7 @@ fn _t_http_suite(): i64 {
     _t_await_ended(1);
     agnosai_lt_worker_release(w);
 
-    # A pause cannot make a kept connection stale. sandhi would close one it thought stale and open
-    # another in the arena this worker had picked for a reuse, which is reset after the request.
+    # A pause cannot make a kept connection stale: a run on a busy machine would time handshakes.
     _t_serve(_T_KEEP, 0);
     w = agnosai_lt_worker_new(_t_url(), clock_now_ns() + 30000000000, 1, &agnosai_lt_http_executor, 0);
     assert_eq(agnosai_lt_http_executor(w), 200, "a connection is opened");
@@ -362,8 +340,15 @@ fn _t_http_suite(): i64 {
     # The fan-out, end to end: four threads, four connections, and a report built from what they saw.
     _t_serve(_T_KEEP, 0);
     var ar = arena_allocator_growable(65536);
-    var r = agnosai_load_test_run_a(ar, _t_url(), 4, 1, &agnosai_lt_http_executor);
+    var target = _t_url();
+    # The report's own memory first, so what is measured is the users'.
+    alloc_via(ar, 16777216);
+    reset_via(ar);
+    var run_before = alloc_used();
+    var r = agnosai_load_test_run_a(ar, target, 4, 1, &agnosai_lt_http_executor);
+    var per_user = (alloc_used() - run_before) / 4;
     assert_neq(r, 0, "a run against a real socket finishes");
+    assert(per_user <= 8, "having left at most a word a user: the lock of its pool, which has no `_a` form");
     assert(agnosai_lt_result_total_requests(r) > 4, "and made more than one request each");
     assert_eq(agnosai_lt_result_failed(r), 0, "with none failing");
     assert_eq(agnosai_lt_status_count(agnosai_lt_result_status_codes(r), 200),
@@ -373,7 +358,6 @@ fn _t_http_suite(): i64 {
     assert(agnosai_lt_result_p50_ns(r) > 0, "and a real latency, not a zero");
 
     _t_http_cost();
-    _t_http_tls_permit();
     return 0;
 }
 
@@ -434,16 +418,15 @@ fn _t_cost_suite(): i64 {
     assert(mapped_after <= mapped_before + 3072, "nor any mapping: 40 users' arenas went back to the system");
     reset_via(ar);
 
-    # A worker that connected has a third arena, which the stub above never asks for.
-    var before_conns = _t_mapped_kb();
+    # A body as long as one may be, which the stub above never asks for room for.
+    var before_bodies = _t_mapped_kb();
     for (var ci = 0; ci < 40; ci = ci + 1) {
         var cw = agnosai_lt_worker_new_a(ar, url, 0, 1, &_t_exec_ok, ci);
-        _agnosai_lt_worker_connect(cw);
-        alloc_via(load64(cw + AGN_LT_CONN), AGNOSAI_LT_MAX_RESPONSE_BYTES + 1);
+        alloc_via(agnosai_lt_worker_scratch(cw), AGNOSAI_LT_MAX_RESPONSE_BYTES + 1);
         agnosai_lt_worker_release(cw);
     }
     reset_via(ar);
-    assert(_t_mapped_kb() <= before_conns + 1024, "40 workers' connection arenas go back too");
+    assert(_t_mapped_kb() <= before_bodies + 1024, "40 workers' arenas go back at any size");
 
     var missing = agnosai_tool_input_with_alloc(agnosai_tool_input_new(), ar);
     agnosai_tool_execute(tool, missing);
@@ -476,6 +459,9 @@ fn main() {
     _t_http_suite();
 
     test_group("tools_builtin_load_testing");
+    var said = agnosai_load_testing_tool();
+    assert_eq(agnosai_tool_changes(said) + agnosai_tool_outside_text(said), 2,
+      "a load test sends to a URL the model chooses, and reads what answers (ADR 048)");
 
     var tool = agnosai_load_testing_tool();
 
@@ -497,6 +483,7 @@ fn main() {
     # --- load_testing_missing_url ---
     var out = agnosai_tool_execute(tool, agnosai_tool_input_new());
     assert_eq(agnosai_tool_output_success(out), 0, "a missing target_url fails");
+    assert_eq(agnosai_tool_output_effect(out), AGNOSAI_TOOL_EFFECT_NONE, "having done nothing");
     assert(str_contains(agnosai_tool_output_error(out), str_from("target_url")) == 1,
       "the error names target_url");
 
@@ -657,7 +644,7 @@ fn main() {
     assert_eq(agnosai_lt_worker_id(probe), 3, "the worker knows its id");
     assert(agnosai_lt_worker_arena(probe) != 0, "the worker has a persistent arena");
     assert(agnosai_lt_worker_scratch(probe) != 0, "the worker has a scratch arena");
-    assert_eq(load64(probe + AGN_LT_CONN), 0, "and no connection arena before a real request wants one");
+    assert_eq(load64(probe + AGN_LT_POOL), 0, "and no connection pool before a real request wants one");
     assert(agnosai_lt_worker_arena(probe) != agnosai_lt_worker_scratch(probe),
       "the two arenas are distinct — a shared one would accumulate every response");
     agnosai_lt_worker_run(probe);

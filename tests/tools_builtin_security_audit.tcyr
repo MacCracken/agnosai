@@ -150,14 +150,12 @@ fn _t_cost_suite(): i64 {
     }
     assert_eq(alloc_used() - quiet, 0, "nor does a call with a parameter missing");
 
-    # ⚠ Not 0: the SSRF guard parses the URL on the global heap, 136 B a check (roadmap 2.3.6). The
-    # refusal itself is in `a`, which is what this bounds.
     var guarded = alloc_used();
     for (var k = 0; k < 50; k = k + 1) {
         agnosai_tool_execute(tool, private_url);
         reset_via(ar);
     }
-    assert(alloc_used() - guarded <= 50 * 136, "and a refused target leaves only the guard's parse");
+    assert_eq(alloc_used() - guarded, 0, "nor does a refused target");
     return 0;
 }
 
@@ -166,6 +164,9 @@ fn main() {
     _t_cost_suite();
 
     test_group("tools_builtin_security_audit");
+    var said = agnosai_security_audit_tool();
+    # It fetches a URL the model chooses, so it can carry what the model has read out in it (ADR 048).
+    assert_eq(agnosai_tool_changes(said) + agnosai_tool_outside_text(said), 2, "an audit reads and may send");
 
     var tool = agnosai_security_audit_tool();
 
@@ -187,6 +188,7 @@ fn main() {
     # --- security_audit_missing_url ---
     var out = agnosai_tool_execute(tool, agnosai_tool_input_new());
     assert_eq(agnosai_tool_output_success(out), 0, "a missing target_url fails");
+    assert_eq(agnosai_tool_output_effect(out), AGNOSAI_TOOL_EFFECT_NONE, "having done nothing");
     assert(str_contains(agnosai_tool_output_error(out), str_from("target_url")) == 1,
       "the error names target_url");
 
@@ -578,6 +580,15 @@ fn main() {
     assert_eq(agnosai_fetch_resolve_location(base, "//evil.example.com/x"), 0,
       "a protocol-relative Location carries its own authority and is refused");
     assert_eq(agnosai_fetch_resolve_location(base, ""), 0, "an empty Location is refused");
+
+    # both forms, in an arena: nothing on the global heap, and a cstring's NUL after the text
+    var la = arena_allocator(4096);
+    var la_before = alloc_used();
+    var there = agnosai_fetch_resolve_location_a(la, base, "http://other.example.com/x");
+    var login = agnosai_fetch_resolve_location_a(la, base, "/login");
+    assert_eq(alloc_used() - la_before, 0, "a Location resolved in an arena is all in it");
+    assert_eq(streq(str_data(there), "http://other.example.com/x"), 1, "an absolute one");
+    assert_eq(streq(str_data(login), "https://example.com/login"), 1, "and a path");
 
     # the guard would catch a resolved hop into private space — this is the
     # bypass the oracle is open to, closed here

@@ -130,130 +130,30 @@ fn _agnosai_crew_log_failed(log, err): i64 {
 
 # ── rendering a line ───────────────────────────────────────────────────────
 #
-# ⚠ **A log line is rendered here, not by `bayan_json_v_build_a`**, which escapes a string with one
-# builder call per byte: 4 KiB of prose, what a task's answer is, takes it 148 µs, and this walker
-# 14 µs, as it tests eight bytes at a time and copies each run that needs no escape whole. A log
-# writes an answer three times over a crew's run (its `token`, its `task_completed`, the crew's
-# state). It writes the same compact JSON, byte for byte (`tests/orch_crew_log.tcyr`), and a float
-# goes to bayan, as its shortest round-trip printer is the one to have. Filed with bayan
-# (`2026-11-12-agnosai-json-build-escapes-one-byte-a-call.md`); this goes when its escape copies
-# runs.
+# bayan's writer, since 2.9.0: through 2.8.7 the log had its own, as bayan's took a call for each byte. Its line is the
+# same, byte for byte (`test_line_bytes`), so an older log replays. What it asks of the arena stays with the pool, and a
+# string whose escapes outgrow the room made for it doubles its buffer: where a crew's answers are code or markdown, an
+# arena can keep up to twice what it did with the log's own writer, 0.5 MB more after 16 answers of 11 KB and 1 MB after
+# 40. With nothing but prose it keeps no more.
 
-# Append `len` bytes at `p`.
-fn _agnosai_crew_log_bytes_a(a, sb, p, len): i64 {
-    if (len <= 0) { return 0; }
-    var t[16];
-    store64(&t, p);
-    store64(&t + 8, len);
-    return str_builder_add_a(a, sb, &t);
-}
-
-# Whether none of the eight bytes of `w` needs an escape: no `"` (34), no `\\` (92), and none below
-# 32. The word tests are the usual ones: a byte is zero in `x` when `(x - 0x01..) & ~x & 0x80..` has
-# its top bit, and below 32 likewise against `0x20..`. A byte of 128 or more never reads as below
-# 32, so UTF-8 passes. A test can name the wrong byte of the eight, never miss one, and a word it
-# names is scanned a byte at a time.
-fn _agnosai_crew_log_plain8(w): i64 {
-    var ones = 0x0101010101010101;
-    var high = 0x8080808080808080;
-    var not_w = w ^ (0 - 1);
-    if (((w - ones * 32) & not_w & high) != 0) { return 0; }
-    var q = w ^ (ones * 34);
-    if (((q - ones) & (q ^ (0 - 1)) & high) != 0) { return 0; }
-    var b = w ^ (ones * 92);
-    if (((b - ones) & (b ^ (0 - 1)) & high) != 0) { return 0; }
-    return 1;
-}
-
-# Append `s` as a JSON string: RFC 8259's escapes for `"`, `\` and the control bytes, every other
-# byte as it is.
-fn _agnosai_crew_log_string_a(a, sb, s: Str): i64 {
-    str_builder_add_cstr_a(a, sb, "\"");
-    var d = str_data(s);
-    var n = str_len(s);
-    var run = 0;
-    var i = 0;
-    while (i < n) {
-        # Eight bytes at a time while none of them needs an escape: the common case, prose.
-        while (i + 8 <= n && _agnosai_crew_log_plain8(load64(d + i)) == 1) { i = i + 8; }
-        if (i >= n) { break; }
-        var c = load8(d + i) & 255;
-        if (c == 34 || c == 92 || c < 32) {
-            _agnosai_crew_log_bytes_a(a, sb, d + run, i - run);
-            run = i + 1;
-            if (c == 34) { str_builder_add_cstr_a(a, sb, "\\\""); }
-            elif (c == 92) { str_builder_add_cstr_a(a, sb, "\\\\"); }
-            elif (c == 10) { str_builder_add_cstr_a(a, sb, "\\n"); }
-            elif (c == 13) { str_builder_add_cstr_a(a, sb, "\\r"); }
-            elif (c == 9) { str_builder_add_cstr_a(a, sb, "\\t"); }
-            elif (c == 8) { str_builder_add_cstr_a(a, sb, "\\b"); }
-            elif (c == 12) { str_builder_add_cstr_a(a, sb, "\\f"); }
-            else {
-                var hx[8];
-                store8(&hx, 92);
-                store8(&hx + 1, 117);
-                store8(&hx + 2, 48);
-                store8(&hx + 3, 48);
-                var hi = c >> 4;
-                var lo = c & 15;
-                if (hi < 10) { store8(&hx + 4, 48 + hi); } else { store8(&hx + 4, 87 + hi); }
-                if (lo < 10) { store8(&hx + 5, 48 + lo); } else { store8(&hx + 5, 87 + lo); }
-                _agnosai_crew_log_bytes_a(a, sb, &hx, 6);
-            }
-        }
-        i = i + 1;
-    }
-    _agnosai_crew_log_bytes_a(a, sb, d + run, n - run);
-    return str_builder_add_cstr_a(a, sb, "\"");
-}
-
-# Append `v` as compact JSON, as `bayan_json_v_build_a` writes it.
-fn _agnosai_crew_log_value_a(a, sb, v): i64 {
-    if (v == 0 || bayan_json_v_is_null(v) == 1) { return str_builder_add_cstr_a(a, sb, "null"); }
-    if (bayan_json_v_is_str(v) == 1) { return _agnosai_crew_log_string_a(a, sb, bayan_json_v_str(v)); }
-    if (bayan_json_v_is_int(v) == 1) { return str_builder_add_int_a(a, sb, bayan_json_v_int(v)); }
-    if (bayan_json_v_is_bool(v) == 1) {
-        if (bayan_json_v_bool(v) == 1) { return str_builder_add_cstr_a(a, sb, "true"); }
-        return str_builder_add_cstr_a(a, sb, "false");
-    }
-    if (bayan_json_v_is_arr(v) == 1) {
-        str_builder_add_cstr_a(a, sb, "[");
-        for (var i = 0; i < bayan_json_v_arr_len(v); i = i + 1) {
-            if (i > 0) { str_builder_add_cstr_a(a, sb, ","); }
-            _agnosai_crew_log_value_a(a, sb, bayan_json_v_arr_get(v, i));
-        }
-        return str_builder_add_cstr_a(a, sb, "]");
-    }
-    if (bayan_json_v_is_obj(v) == 1) {
-        str_builder_add_cstr_a(a, sb, "{");
-        for (var j = 0; j < bayan_json_v_obj_len(v); j = j + 1) {
-            if (j > 0) { str_builder_add_cstr_a(a, sb, ","); }
-            _agnosai_crew_log_string_a(a, sb, bayan_json_v_obj_key(v, j));
-            str_builder_add_cstr_a(a, sb, ":");
-            _agnosai_crew_log_value_a(a, sb, bayan_json_v_obj_val(v, j));
-        }
-        return str_builder_add_cstr_a(a, sb, "}");
-    }
-    # A float, bayan's printer.
-    return str_builder_add_a(a, sb, bayan_json_v_build_a(a, v));
-}
-
-# Write `v` as one line, synced when `sync` is 1. Returns 0 or the store's error. `v` is in `ra`,
-# which the line is rendered in too.
+# Write `v` as one line, synced when `sync` is 1. Returns 0, the store's error, or one for a tree that cannot be
+# written: a null in it where a string should be, or no memory. `v` is in `ra`, which the line is rendered in too.
 fn _agnosai_crew_log_put_a(ra, log, v, sync): i64 {
-    var sb = str_builder_new_a(ra);
-    _agnosai_crew_log_value_a(ra, sb, v);
-    str_builder_add_cstr_a(ra, sb, "\n");
-    var text = str_builder_build_a(ra, sb);
+    var text = bayan_json_v_build_a(ra, v);
+    if (text == 0) { return agnosai_error_serialization(str_from("a crew log line could not be written as JSON")); }
+    # The newline goes where the terminating zero is: a second copy of the line would stay with the pool.
+    store8(str_data(text) + str_len(text), 10);
     return agnosai_state_store_append(load64(log + AGN_CLOG_STORE), load64(log + AGN_CLOG_CREW_ID),
-      str_data(text), str_len(text), sync);
+      str_data(text), str_len(text) + 1, sync);
 }
 
 # ── the spec ───────────────────────────────────────────────────────────────
 
 # The spec as a log keeps it: its JSON (`agnosai_crew_to_value_a`), and what that leaves out and a
-# run needs, `tenant`, `tool_limits`, `delegated`, `trace_parent` and `trace_state`. Whether its parent
-# span was this process's is not kept: whoever resumes it is another.
+# run needs, `tenant`, `tool_limits`, `delegated`, `trace_parent`, `trace_state` and `outside_text`, the ids of
+# the tasks that start from outside text (ADR 048), without which a resumed one would start trusted. That list is
+# there when it is empty too: a log without it is from before 2.9.0. Whether its parent span was this process's is
+# not kept: whoever resumes it is another.
 fn agnosai_crew_log_spec_value_a(a, spec): i64 {
     var v = agnosai_crew_to_value_a(a, spec);
     var tenant = agnosai_crew_tenant(spec);
@@ -273,6 +173,15 @@ fn agnosai_crew_log_spec_value_a(a, spec): i64 {
     if (tp != 0) { bayan_json_v_obj_set_a(a, v, str_from_a(a, "trace_parent"), bayan_json_v_str_new_a(a, tp)); }
     var ts = agnosai_crew_trace_state(spec);
     if (ts != 0) { bayan_json_v_obj_set_a(a, v, str_from_a(a, "trace_state"), bayan_json_v_str_new_a(a, ts)); }
+    var marked = bayan_json_v_arr_new_a(a);
+    bayan_json_v_obj_set_a(a, v, str_from_a(a, "outside_text"), marked);
+    var tasks = agnosai_crew_tasks(spec);
+    for (var j = 0; j < vec_len(tasks); j = j + 1) {
+        var t = vec_get(tasks, j);
+        if (_agnosai_task_said_outside_text(t) == 1) {
+            bayan_json_v_arr_push_a(a, marked, bayan_json_v_str_new_a(a, agnosai_task_id(t)));
+        }
+    }
     return v;
 }
 
@@ -305,6 +214,24 @@ fn agnosai_crew_log_spec_from_value(v): i64 {
     var sv = bayan_json_v_obj_get_by_cstr(v, "trace_state");
     if (sv != 0 && bayan_json_v_is_str(sv) == 1) {
         agnosai_crew_with_trace_state(spec, str_clone(bayan_json_v_str(sv)));
+    }
+    var ov = bayan_json_v_obj_get_by_cstr(v, "outside_text");
+    var tasks = agnosai_crew_tasks(spec);
+    # ⚠ **A log that does not say is from before 2.9.0, and its tasks start marked**: what its finished tasks had
+    # read is not in it, nor whether a tool started the crew with a page's words. Trusted, a task resumed from it
+    # would send what a page told it to, with nobody asked.
+    if (ov == 0) {
+        for (var k = 0; k < vec_len(tasks); k = k + 1) { agnosai_task_with_outside_text(vec_get(tasks, k), 1); }
+    }
+    if (ov != 0 && bayan_json_v_is_arr(ov) == 1) {
+        for (var i = 0; i < bayan_json_v_arr_len(ov); i = i + 1) {
+            var id = bayan_json_v_str(bayan_json_v_arr_get(ov, i));
+            for (var j = 0; j < vec_len(tasks); j = j + 1) {
+                if (str_eq(agnosai_task_id(vec_get(tasks, j)), id) == 1) {
+                    agnosai_task_with_outside_text(vec_get(tasks, j), 1);
+                }
+            }
+        }
     }
     return spec;
 }

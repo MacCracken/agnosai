@@ -29,7 +29,7 @@
 # parse and build. **bayan 1.4.0 shipped them** (folded in cyrius 6.5.5), so the
 # capability exists. Consuming it meant moving each module's `bayan_json_v_*`
 # calls onto their `_a` forms one bite at a time — roadmap B2, closed at 2.0.0
-# (CHANGELOG [2.0.0]); its traps are in `docs/development/state.md`. A bare call
+# (CHANGELOG [2.0.0]). A bare call
 # left in a handler still builds on the no-free global bump.
 #
 # So the honest statement is: **the transport is flat; a handler is flat once
@@ -44,10 +44,11 @@
 # not be trivially floodable. `src/main.cyr` mounts it at 100 req/s per client
 # key with a 200 burst; `AGNOSAI_RATE_LIMIT=0` restores the oracle's exact wire.
 #
-# The cost being defended is real: `src/server/auth.cyr:597` verifies the RSA
+# The cost being defended is real: `src/server/auth.cyr` verifies the RSA
 # signature BEFORE checking `alg` (deliberately — the check is defence in depth
 # against a validly-signed token declaring another algorithm), so an invalid
-# token costs a full verify at **1.202 ms, ~830/sec/core**.
+# token costs a full verify, and more the wider the key:
+# `docs/development/threat-model.md` has the figures.
 #
 # ⚠ **A prerequisite defect was fixed in the same change**, and without it this
 # would have been harmful rather than safe: the handler passed
@@ -68,6 +69,7 @@
 include "src/log.cyr"
 
 include "src/shutdown.cyr"
+include "src/log_fields.cyr"
 
 # Per-worker request arena. Sized for the largest thing sandhi puts in it: the
 # request line, the header scan, and one response write. 64 KiB is generous
@@ -348,20 +350,38 @@ fn _agnosai_serve_callback_thread(cb): i64 {
     var headers = sandhi_headers_new();
     sandhi_headers_add(headers, "Content-Type", "application/json");
     var payload = load64(cb + AGN_CB_BODY);
-    var r = fncall8(_agnosai_serve_callback_fp, arena, str_from("POST"),
+    # ⚠ A C string, as sandhi takes a method. It was a `Str` until 2.9.0, so its header's bytes went where `POST`
+    # belongs, and no callback ever arrived.
+    var r = fncall8(_agnosai_serve_callback_fp, arena, "POST",
       load64(cb + AGN_CB_URL), headers, opts, AGNOSAI_SERVE_CALLBACK_TIMEOUT_MS,
       str_data(payload), str_len(payload));
 
     # The oracle logs both failure arms and changes nothing else — the response
-    # went out long before this thread ran.
-    if (r == 0 || r == AGNOSAI_FETCH_BLOCKED) {
-        if (sakshi_get_level() >= SK_WARN) {
+    # went out long before this thread ran. An answer that is not a 2xx is a
+    # callback its receiver did not take, and is logged with its status (2.9.0).
+    var status = 0;
+    if (r != 0 && r != AGNOSAI_FETCH_BLOCKED) { status = sandhi_http_status(r); }
+    if ((status < 200 || status > 299) && sakshi_get_level() >= SK_WARN) {
+        var url: Str = load64(cb + AGN_CB_URL);
+        if (status == 0) {
             agnosai_log_kv("agnosai::server::serve", 0, SK_WARN, "A2A callback failed", 19, "url", 3,
-              str_data(load64(cb + AGN_CB_URL)), str_len(load64(cb + AGN_CB_URL)));
+              str_data(url), str_len(url));
+        } else {
+            # The status first, as a long URL would leave it out.
+            var f[AGNOSAI_LOG_FIELDS_BYTES];
+            var n = agnosai_log_fields_start_int(&f, status);
+            n = agnosai_log_field_str(&f, n, "url", url);
+            agnosai_log_kv("agnosai::server::serve", 0, SK_WARN, "A2A callback failed", 19, "status", 6, &f, n);
         }
     }
     agnosai_arena_pool_release(_AGNOSAI_SERVE_POOL, arena);
     return 0;
+}
+
+# What a dispatch starts: the callback, and then its place among what a stop waits for.
+fn _agnosai_serve_callback_main(cb): i64 {
+    _agnosai_serve_callback_thread(cb);
+    return _agnosai_serve_leave();
 }
 
 # Dispatch a callback if the body asked for one and it passed the gate.
@@ -409,7 +429,15 @@ fn agnosai_serve_dispatch_callback(body: Str, resp): i64 {
     #
     # Now reports failure instead of claiming a dispatch that never happened: the
     # old form discarded the result and returned 1 unconditionally.
-    if (thread_create_detached(&_agnosai_serve_callback_thread, cb) == 0) { return 0; }
+    #
+    # **In flight from here (2.9.0)**, while the request that asked for it still is, so a stop waits for
+    # the POST as it does for a request. Uncounted, a delegation that ended during a stop lost its callback
+    # unless its receiver was reached within `AGNOSAI_SHUTDOWN_QUIET_MS`.
+    _agnosai_serve_enter();
+    if (thread_create_detached(&_agnosai_serve_callback_main, cb) == 0) {
+        _agnosai_serve_leave();
+        return 0;
+    }
     return 1;
 }
 
@@ -593,7 +621,7 @@ fn _agnosai_serve_handle(cfd, buf, blen): i64 {
                 ok = 0;
             }
             if (ok == 1) { if (agnosai_route_needs_auth(AGN_ROUTE_CREW_STREAM) == 1) {
-                    var st = agnosai_auth_check(
+                    var st = agnosai_auth_check_a(ra,
                       agnosai_app_state_auth(_agnosai_serve_state), has_auth, auth_str);
                     if (st != HTTP_OK) {
                         _agnosai_serve_send(a, cfd,
@@ -810,9 +838,8 @@ fn agnosai_serve_parse_port(v: Str): i64 {
 # `sandhi_server_options_new()` alone. `max_request` is the oracle's 10 MiB body
 # limit pushed down to sandhi, so an oversized request is refused by the
 # transport with a 413 rather than being read into memory and then rejected by
-# the router — the router's own check stays as the second line, for the
-# non-pooled path and for a body that arrives within the cap but over the
-# limit after decoding.
+# the router. A chunked body is held to it as it arrives, chunk sizes counted.
+# The router's own check stays, for a caller that is not this server.
 fn agnosai_serve_options(): i64 {
     var o = sandhi_server_options_new();
     sandhi_server_options_req_arena(o, AGNOSAI_SERVE_ARENA_BYTES);

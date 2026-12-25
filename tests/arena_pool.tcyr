@@ -19,6 +19,26 @@ include "src/units.cyr"
 include "src/arena_pool.cyr"
 include "tests/test_helpers.cyr"
 
+# ── threads that share a pool ──────────────────────────────────────────────
+
+var _T_SHARED = 0;
+# How many times a thread found another's word in the arena it held.
+var _T_CLASHES = 0;
+
+# Take an arena, write this thread's number in it, and look that it is still there, over and over.
+fn _t_borrower(me): i64 {
+    for (var i = 0; i < 4000; i = i + 1) {
+        var a = agnosai_arena_pool_acquire(_T_SHARED);
+        var w = alloc_via(a, 64);
+        store64(w, me);
+        for (var j = 0; j < 40; j = j + 1) {
+            if (atomic_load(w) != me) { atomic_fetch_add(&_T_CLASHES, 1); }
+        }
+        agnosai_arena_pool_release(_T_SHARED, a);
+    }
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("arena_pool");
@@ -39,28 +59,29 @@ fn main() {
     agnosai_arena_pool_release(p, a1);
     assert_eq(agnosai_arena_pool_minted(p), 4, "and release mints nothing either");
 
-    # ⚠ The channel is **FIFO, not LIFO**, so with four slots a released arena
-    # goes to the TAIL and the next acquire takes a different one from the head.
-    # An earlier version of this test asserted identity here and failed for that
-    # reason. Identity is checked below against a ONE-slot pool, where the two
-    # orderings coincide and the property is unambiguous.
+    # Last in, first out: the arena handed out is the one that came back last, so calls made one
+    # after another grow one arena and not every one (2.9.0).
     var a2 = agnosai_arena_pool_acquire(p);
-    assert(a2 != 0, "a second acquire also serves from the pool");
-    assert_eq(agnosai_arena_pool_minted(p), 4, "still without minting");
+    assert_eq(a2, a1, "the released arena is the very one handed back");
+    var a3 = agnosai_arena_pool_acquire(p);
+    assert(a3 != a2, "and one that is still out is not");
+    agnosai_arena_pool_release(p, a3);
     agnosai_arena_pool_release(p, a2);
+    assert_eq(agnosai_arena_pool_minted(p), 4, "still without minting");
 
-    # Reuse, stated as identity, on a pool where FIFO order is not a variable.
-    var one = agnosai_arena_pool_new(1, 4096);
-    assert(one != 0, "a one-slot pool");
-    var o1 = agnosai_arena_pool_acquire(one);
-    agnosai_arena_pool_release(one, o1);
-    assert_eq(agnosai_arena_pool_acquire(one), o1,
-      "the released arena is the very one handed back — reuse, not a fresh mint");
-    assert_eq(agnosai_arena_pool_minted(one), 1, "and the pool never grew");
+    var serial = agnosai_arena_pool_new(32, 4096);
+    var serial_before = alloc_used();
+    for (var si = 0; si < 64; si = si + 1) {
+        var sa = agnosai_arena_pool_acquire(serial);
+        alloc_via(sa, 1000000);
+        agnosai_arena_pool_release(serial, sa);
+    }
+    assert(alloc_used() - serial_before < 2200000,
+      "64 calls of a megabyte, one after another, keep the room of one: 32 through 2.8.7");
 
     # --- THE assertion: a cycle costs the global bump nothing ----------------
     #
-    # ⚠ Absolute equality against ZERO, not a bound. state.md's own rule: a
+    # ⚠ Absolute equality against ZERO, not a bound: a
     # round-number threshold asserts less than it looks like it does, and here
     # the thing being caught is 65,648 bytes per iteration — a bound would have
     # to be tighter than that to mean anything, at which point it may as well be
@@ -99,9 +120,7 @@ fn main() {
     # --- exhaustion falls back rather than blocking --------------------------
     #
     # ⚠ This is the property that keeps a sandhi worker alive under load, and the
-    # one that stops `load_testing` — which holds THREE arenas per worker — from
-    # deadlocking on itself. `chan_recv` would block here; `chan_try_recv` does
-    # not, and the pool mints instead.
+    # one that stops an operation which holds two arenas from deadlocking on itself.
     var small = agnosai_arena_pool_new(2, 4096);
     assert(small != 0, "a two-slot pool");
     var s1 = agnosai_arena_pool_acquire(small);
@@ -127,8 +146,8 @@ fn main() {
     assert_eq(agnosai_arena_pool_fallbacks(small), 1, "two slots serve two acquires");
     var t3 = agnosai_arena_pool_acquire(small);
     assert(t3 != 0, "and a third acquire finds the arena that overflowed");
-    assert_eq(agnosai_arena_pool_fallbacks(small), 2, "the slots were empty, so it counts");
-    assert_eq(agnosai_arena_pool_minted(small), 3, "but nothing was minted for it");
+    assert_eq(agnosai_arena_pool_fallbacks(small), 1, "which is no fallback");
+    assert_eq(agnosai_arena_pool_minted(small), 3, "as nothing was minted for it");
 
     # The property itself: past `slots` for as long as it lasts, the heap stops moving.
     agnosai_arena_pool_release(small, t1);
@@ -143,6 +162,16 @@ fn main() {
     }
     assert_eq(alloc_used() - over_before, 0, "200 rounds over the slots leave nothing");
     assert_eq(agnosai_arena_pool_minted(small), 3, "and mint nothing");
+
+    # --- eight threads, two slots --------------------------------------------
+    _T_SHARED = agnosai_arena_pool_new(2, 4096);
+    var ts = vec_new();
+    for (var ti = 1; ti < 9; ti = ti + 1) { vec_push(ts, thread_create(&_t_borrower, ti)); }
+    for (var tj = 0; tj < 8; tj = tj + 1) { thread_join(vec_get(ts, tj)); }
+    assert_eq(_T_CLASHES, 0, "no two threads were ever handed one arena");
+    assert(agnosai_arena_pool_minted(_T_SHARED) <= 8, "and eight threads never need more than eight");
+    assert_eq(agnosai_arena_pool_fallbacks(_T_SHARED), agnosai_arena_pool_minted(_T_SHARED) - 2,
+      "every one past the slots counted");
 
     # --- null handling -------------------------------------------------------
     assert_eq(agnosai_arena_pool_acquire(0), 0, "acquiring from a null pool is 0, not a fault");

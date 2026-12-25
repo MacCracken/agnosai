@@ -34,11 +34,21 @@ One crew, one task, no LLM. The file's header shows how to attach a hoosh client
 ./build/agnosai
 ```
 
-It listens on `PORT`, else `AGNOSAI_PORT`, else 8080, and reaches hoosh at `HOOSH_URL`.
+It listens on `PORT`, else `AGNOSAI_PORT`, else 8080, and reaches hoosh, 3.0.1 or newer, at `HOOSH_URL`, with the token
+in `HOOSH_TOKEN` when hoosh asks for one. `AGNOSAI_ASK_AFTER_OUTSIDE_TEXT=true` has a reviewer asked before a tool changes
+something once its task has read text from outside
+([ADR 048](../adr/048-ask-before-a-tool-changes-something-once-outside-text-was-read.md)).
 Auth is off unless `AGNOSAI_AUTH_ENABLED` is set — a shared secret via
 `AGNOSAI_AUTH_SECRET`, or RS256 JWTs via `AGNOSAI_JWT_PUBLIC_KEY`, a PEM public key or, since 2.6.1, a
 certificate holding one (with optional `AGNOSAI_JWT_ISSUER` / `AGNOSAI_JWT_AUDIENCE`). Rate limiting is on by default; see
 [ADR 021](../adr/021-rate-limit-mounted-by-default.md). The README lists every route.
+
+The key is RSA, 2048 to 8192 bits, and at most 4096 when it comes in a certificate: take a longer one out with
+`openssl x509 -in cert.pem -pubkey -noout`. A key that cannot be used is a WARN at start-up that says why, and every
+request with a token is then a 500. ⚠ Every token costs one verification, refused ones too: 0.6 ms at 2048 bits, 2.2 at
+4096 and 8.9 at 8192 on an idle core, and about twice that on a busy machine. So prefer 2048 to 4096 bits, and with a wider
+key lower `AGNOSAI_RATE_LIMIT`. ⚠ That limit holds only behind a proxy that overwrites `X-Forwarded-For`, as a client that
+changes it is a new client each time ([threat model](../development/threat-model.md)).
 
 ## Run the tests
 

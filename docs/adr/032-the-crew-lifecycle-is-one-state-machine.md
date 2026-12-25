@@ -179,3 +179,10 @@ the turn's, as a subscriber may hold one after the turn's arena goes back.
   One process-wide lock is taken only when a task starts or stops waiting.
 - **Run a high-risk task unreviewed when there is no gate.** The point of the risk level is that it is not.
 - **A judge model now.** Nothing asks for one yet, and the rules it must keep are written above.
+
+## Addendum, 2.9.0: a task can wait more than once, and an approval has an id
+
+A task moves `running` → `awaiting_approval` → `running` for a question about its tool calls as well as for its answer
+([ADR 048](048-ask-before-a-tool-changes-something-once-outside-text-was-read.md)), so as many times as it asks. `approval_id` says which
+question a decision is for: the task's id for its answer and for a rerun, and one of its own for calls. A call that is refused does not fail
+its task, where a refused answer does.

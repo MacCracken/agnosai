@@ -42,6 +42,13 @@ AGN_KEY = re.compile(
     r'\bagnosai_log_kv\(\s*"[^"]*"\s*,\s*' + _SC + r'\s*,\s*[A-Za-z_]+\s*,\s*' + _SC + r'\s*,\s*' + _SC
     + r'\s*,\s*"((?:[^"\\]|\\.)*)"\s*,\s*(\d+)\s*,')
 
+# A module's own helper in front of either, `_agnosai_sse_warn("msg", N, "key", K, value)` and the like: the first literal
+# with a length after it, and the one after that when it follows at once. Through 2.8.7 these went unread, and five
+# messages had shipped a letter or two short.
+WRAPPED = re.compile(
+    r'\b(_agnosai_\w*_(?:log|warn|info|debug|error)\w*)\((?:[^"();{}]|\((?:[^()"]|\([^()"]*\))*\))*'
+    r'"((?:[^"\\]|\\.)*)"\s*,\s*(\d+)\b(?:\s*,\s*"((?:[^"\\]|\\.)*)"\s*,\s*(\d+)\b)?')
+
 # Every call, whatever its message is, for its target.
 AGN_ANY = re.compile(r'\bagnosai_log(?:_kv)?\(\s*("[^"]*"|[^,\s]+)')
 # A log call that goes round src/log.cyr, so its line has no target and no span.
@@ -172,6 +179,10 @@ def check(path, bad):
         note(m.start(), "agnosai_log message", m.group(2), m.group(3))
     for m in AGN_KEY.finditer(text):
         note(m.start(), "agnosai_log_kv key", m.group(1), m.group(2))
+    for m in WRAPPED.finditer(text):
+        note(m.start(), m.group(1) + " message", m.group(2), m.group(3))
+        if m.group(4) is not None:
+            note(m.start(), m.group(1) + " key", m.group(4), m.group(5))
     for m in KV.finditer(text):
         note(m.start(), m.group(1) + " message", m.group(2), m.group(3))
         note(m.start(), m.group(1) + " key", m.group(4), m.group(5))

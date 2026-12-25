@@ -320,16 +320,6 @@ fn _t_concurrency_suite(): i64 {
 }
 
 fn _t_channel_suite(): i64 {
-    # The one place the port reaches into a channel. A layout that moves fails here.
-    var ch = chan_new(4);
-    assert_eq(chan_try_send(ch, 5), 0, "a channel takes a value");
-    chan_close(ch);
-    assert_eq(chan_try_send(ch, 6), AGNOSAI_CHAN_CLOSED, "and refuses one once closed");
-    assert_eq(chan_try_recv(ch), 5, "what it held can still be read");
-    agnosai_chan_reopen(ch);
-    assert_eq(chan_try_send(ch, 7), 0, "reopened, it takes a value");
-    assert_eq(chan_recv(ch), 7, "and gives it back");
-
     var bus = agnosai_event_bus_new();
     var pool = agnosai_crew_pool_new(AGNOSAI_CREW_ARENA_BYTES);
     var a = agnosai_crew_pool_acquire(pool);
@@ -347,39 +337,31 @@ fn _t_channel_suite(): i64 {
     assert(load64(sub + AGN_ER_LAGGED) > 0, "a reader that fell behind has a lag");
     agnosai_event_bus_remove(bus, id);
     assert_eq(agnosai_event_sub_closed(sub), 1, "the crew's end closes it");
+    assert(agnosai_event_sub_try_recv(sub) != 0, "with what it was sent still to be read");
     assert_eq(agnosai_event_bus_recycle(bus, sub), 1, "and now it goes back");
 
+    # The next crew may well be given the same memory: the freelist hands out what went back last.
+    # Nothing of the crew before is in it, and nothing that crew's sender does reaches it.
     var id2 = str_from_a(a, "two");
     var sub2 = agnosai_event_bus_subscribe_a(a, bus, id2);
-    assert_eq(sub2, sub, "the next crew takes the same subscription, not a new ring");
     assert_eq(agnosai_event_sender_send(tx, agnosai_crew_event_new_a(a, id, str_from_a(a, "late"),
           0)), 0, "the last crew's sender reaches nobody now");
-    assert_eq(agnosai_event_sub_try_recv(sub2), 0,
-      "so a stale sender cannot put one crew's event in front of another's reader");
-    assert_eq(agnosai_event_sub_closed(sub2), 0, "open");
-    assert_eq(agnosai_event_sub_lagged(sub2), 0, "with no lag from its last crew");
+    assert_eq(agnosai_event_sub_closed(sub2), 0, "the next crew's subscription is open");
+    assert_eq(agnosai_event_sub_lagged(sub2), 0, "with no lag from the last crew");
     assert_eq(agnosai_event_sub_try_recv(sub2), 0, "and none of its events");
     var tx2 = agnosai_event_bus_sender_a(a, bus, id2);
     agnosai_event_sender_send(tx2, agnosai_crew_event_new_a(a, id2, str_from_a(a, "tick"), 0));
     assert(agnosai_event_sub_try_recv(sub2) != 0, "and it carries the new crew's events");
     agnosai_event_bus_remove(bus, id2);
-    assert_eq(agnosai_event_bus_recycle(bus, sub2), 1, "and goes back again");
-    assert(agnosai_event_bus_subscribe_a(a, bus, str_from_a(a, "three")) == sub2,
-      "a stack: most recent first");
-    agnosai_event_bus_remove(bus, str_from_a(a, "three"));
+    assert_eq(agnosai_event_bus_recycle(bus, sub2), 1, "and goes back too");
 
-    # Two idle at once: the stack's link lives in the lag slot, so taking one must clear it.
-    var sub4 = agnosai_event_bus_subscribe_a(a, bus, str_from_a(a, "four"));
-    var sub5 = agnosai_event_bus_subscribe_a(a, bus, str_from_a(a, "five"));
-    assert(sub4 != sub5, "two crews at once take two subscriptions");
-    agnosai_event_bus_remove(bus, str_from_a(a, "four"));
-    agnosai_event_bus_remove(bus, str_from_a(a, "five"));
-    agnosai_event_bus_recycle(bus, sub4);
-    agnosai_event_bus_recycle(bus, sub5);
-    var sub6 = agnosai_event_bus_subscribe_a(a, bus, str_from_a(a, "six"));
-    assert_eq(sub6, sub5, "the last one back is the first out");
-    assert_eq(agnosai_event_sub_lagged(sub6), 0, "reading no lag from the stack's link");
-    agnosai_event_bus_remove(bus, str_from_a(a, "six"));
+    # As agnostic ends one: the crew's arena, with the sender in it, goes first.
+    var b = agnosai_crew_pool_acquire(pool);
+    var id3 = str_from_a(b, "three");
+    var sub3 = agnosai_event_bus_subscribe_a(b, bus, id3);
+    agnosai_event_bus_remove(bus, id3);
+    agnosai_crew_arena_give_back(b);
+    assert_eq(agnosai_event_bus_recycle(bus, sub3), 1, "a subscription outlives its crew's arena");
     agnosai_crew_arena_give_back(a);
     return 0;
 }
@@ -792,21 +774,21 @@ fn _t_forms_suite(): i64 {
 
 # ── the real path: a gateway on a socket ───────────────────────────────────
 # The stub above stands in for `agnosai_hoosh_chat_in`, so this is what proves that path.
-var _T_SANDHI_BYTES_PER_CALL = 480;
 var _T_LFD = 0;
 var _T_PORT = 0;
 var _T_RESPONSE = 0;
 var _T_STOP = 0;
 
-# Read a request to its end, so closing the socket cannot reset the answer away.
-fn _t_read_request(cfd, buf): i64 {
+# Read a request to its end, so closing the socket cannot reset the answer away. What it needs is in
+# `a`, as this process's global heap is what the suite counts.
+fn _t_read_request(a, cfd, buf): i64 {
     var got = 0;
     var need = 0 - 1;
     while (need < 0 || got < need) {
         var rt, n = sock_recv(cfd, buf + got, 65536 - got);
         if (is_err_result(rt) == 1 || n <= 0) { return got; }
         got = got + n;
-        var head = str_new(buf, got);
+        var head = str_new_a(a, buf, got);
         var end = str_index_of_cstr(head, "\r\n\r\n");
         if (end >= 0 && need < 0) {
             var at = str_index_of_cstr(head, "ontent-Length: ");
@@ -828,11 +810,13 @@ var _T_DELAY_MS = 0;
 
 fn _t_server(arg): i64 {
     var buf = alloc(65536);
+    var a = arena_allocator(4096);
     while (load64(&_T_STOP) == 0) {
         var at, cfd = sock_accept(_T_LFD);
         if (is_err_result(at) == 0) {
             if (load64(&_T_STOP) == 0) {
-                _t_read_request(cfd, buf);
+                _t_read_request(a, cfd, buf);
+                reset_via(a);
                 if (_T_DELAY_MS > 0) { sleep_ms(_T_DELAY_MS); }
                 var r = _T_RESPONSE;
                 sock_send_all(cfd, r, strlen(r));
@@ -915,22 +899,14 @@ fn _t_live_suite(): i64 {
         str_from("a model's answer")) == 1, "and its text is the task's output");
     agnosai_orchestrator_release_crew(o, spec);
 
-    # ⚠ **480 bytes a call are sandhi's, named here and not fixed here (roadmap B39).** One
-    # exchange on a socket leaves them on the global heap inside `sandhi_http_post_opts_a`,
-    # whatever arena it is given: 328 in `_sandhi_http_recv_framed`'s bare header parse, 120 in
-    # `_sandhi_client_host_header_a`'s builder. The first grows with the response's headers, so
-    # this holds for the four `_t_http` sends. `lib/` is not ours to edit, so the bound is what
-    # agnosai owns, and every byte the crew path adds to it is a failure here. Tighten it to 0
-    # when sandhi stops allocating there.
-    var per_call = _T_SANDHI_BYTES_PER_CALL;
-    assert(_t_live_growth(o, pool, _T_SEQ, _AGNOSAI_HOOSH_ARENA_SLOTS, 60) <= 60 * 2 * per_call,
-      "a crew answered over a real socket leaves only what sandhi leaves");
-    assert(_t_live_growth(o, pool, _T_PAR, 0, 30) <= 30 * 2 * per_call, "in parallel too");
+    # The exchange with the gateway is in the crew's arena and hoosh's, all of it.
+    assert_eq(_t_live_growth(o, pool, _T_SEQ, _AGNOSAI_HOOSH_ARENA_SLOTS, 60), 0,
+      "a crew answered over a real socket leaves nothing on the global heap");
+    assert_eq(_t_live_growth(o, pool, _T_PAR, 0, 30), 0, "nor in parallel");
 
     # The gateway's own refusal: a 400 is not retried, so the error arm is reached at once.
     _T_RESPONSE = _t_http("HTTP/1.1 400 Bad Request", str_from("{\"error\":\"no\"}"));
-    assert(_t_live_growth(o, pool, _T_SEQ, 0, 30) <= 30 * 2 * per_call,
-      "and so does a crew the gateway refused");
+    assert_eq(_t_live_growth(o, pool, _T_SEQ, 0, 30), 0, "nor does a crew the gateway refused");
     assert_eq(agnosai_crew_pool_minted(pool), 1, "and all of it on one arena");
 
     # Nothing else ends this thread: `syscall(60)` exits only the caller, so a server left in

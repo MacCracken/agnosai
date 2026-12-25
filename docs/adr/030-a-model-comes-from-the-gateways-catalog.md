@@ -36,7 +36,8 @@ otherwise see the pointer before what it points at.
 
 ⚠ **A catalog is kept only if its bytes are new.** The heap has no free, a reader may hold the old one, and a re-read is
 driven by failures, which nobody can bound. So what is retained is one catalog per change at hoosh, and a re-read that
-finds the same bytes keeps nothing. On a real socket one leaves under 1 KiB, which is sandhi's own (roadmap B39).
+finds the same bytes keeps nothing. On a real socket one leaves nothing since
+sandhi 1.14.0 (it was under 1 KiB, sandhi's own).
 
 ⚠ **A re-read is rationed, for the gateway's sake.** hoosh's heap never frees either, and each `GET /v1/models/catalog`
 grew it by 15.4 KB at 9 entries (hoosh 2.10.1, 3,000 GETs), so about 340 KB at 200. One per refused task would let anyone who
@@ -181,6 +182,7 @@ self-hosted GPU-hour estimate, not a provider's price.
   refresh in six hours, with a list that changes each time, that is four a day at about 30 KiB for 200 models. Two replicas
   behind one URL that disagree would keep one per re-read instead, which the ration bounds at one a minute. The read itself
   reserves 2 MiB of address space per gateway for good, as sandhi sizes its receive buffer to the cap before a byte arrives.
+  **2.9.0 note**: since sandhi 1.14.0 the buffer grows with the answer, so it is what the list takes.
 - **Negative.** A task refused within a minute of the last read fails rather than reading again, and the next one
   past the minute recovers. An id retired hours after a read recovers on the first refusal.
 - **Neutral.** `agnosai_default_model` and `agnosai_select_cheapest_model` are removed from a patch release. agnostic and
@@ -302,3 +304,16 @@ take on Chat Completions, and both Ollama calls sent chat to an embedder.
   premium, and agnosai has nothing better to go on. The override, or a `[[models]]` entry, says which.
 - **Older gateways keep the price rule and its four wrong answers.** That is every hoosh before 2.10.2 and any gateway
   that is not hoosh.
+
+## Addendum, 2.9.0: what an older gateway needed is gone
+
+agnosai requires hoosh 3.0.1 ([ADR 047](047-the-gateway-is-hoosh-3-and-says-what-went-wrong.md)). Of what this record decided for older ones:
+
+- **`/v1/models` is not read.** A gateway without `/v1/models/catalog` is no catalog.
+- **A re-read is not rationed**, and `agnosai_model_catalog_set_reread_ms` is gone: hoosh holds the body it answers with. A re-read is still
+  only for an id a list could change, once a task.
+- **A refused model is `model_not_found`**, read from the code and not from the words of a 502.
+- **A model's provider is the one hoosh names on the answer.** `owned_by` is not asked.
+- **The twelve words stay**, for an entry hoosh gives no `kind`. They were to retire here. hoosh 3.0.1 compares its own words
+  case-sensitively, so `Qwen/Qwen3-Embedding-0.6B` comes with none, and was picked for a chat in a trial without them.
+- **The price rule stays** for a model hoosh has no row for.

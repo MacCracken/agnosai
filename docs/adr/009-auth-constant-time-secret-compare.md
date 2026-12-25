@@ -84,9 +84,7 @@ array-`aud` 401, jsonwebtoken's 60-second leeway — the port reproduces the
 behaviour and the divergence is a separate, explicit decision.
 
 ⚠ That sentence used to point at `docs/development/state.md`, "Four decisions
-waiting on the maintainer" — **a section that no longer exists**; state.md now
-carries a "Standing decisions that shaped the port" table instead. The four
-decisions themselves are recorded where they are implemented, as numbered
+waiting on the maintainer", which is gone. The four decisions are recorded where they are implemented, as numbered
 comments in `src/server/auth.cyr`: D1 the `iss`/`aud` tightening (:702, ADR 010),
 D2 the year-9999 `exp` sentinel (:486), D3 the array-valued `aud` rejection
 (:720), D4 jsonwebtoken's 60-second leeway (:478).

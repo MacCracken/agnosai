@@ -343,6 +343,7 @@ fn _t_dl_unknown_agent_is_synchronous(): i64 {
     var st = _t_dl_state();
     var out = _agnosai_delegate_execute(st, _t_dl_input("nobody", "find things"));
     assert(agnosai_tool_output_success(out) == 0, "an unknown agent is an error");
+    assert_eq(agnosai_tool_output_effect(out), AGNOSAI_TOOL_EFFECT_NONE, "that did nothing");
     assert(str_contains_cstr(agnosai_tool_output_error(out), "no such agent") == 1,
       "...saying so");
 
@@ -358,6 +359,8 @@ fn _t_dl_missing_params(): i64 {
     assert(agnosai_tool_output_success(no_agent) == 0, "a missing agent is an error");
     var no_task = _agnosai_delegate_execute(st, _t_dl_input("researcher", 0));
     assert(agnosai_tool_output_success(no_task) == 0, "a missing task is an error");
+    assert_eq(agnosai_tool_output_effect(no_agent), AGNOSAI_TOOL_EFFECT_NONE, "neither call did anything");
+    assert_eq(agnosai_tool_output_effect(no_task), AGNOSAI_TOOL_EFFECT_NONE, "nor started a crew");
     return 0;
 }
 
@@ -371,6 +374,34 @@ fn _t_dl_keeps_nothing_of_its_input(): i64 {
     var kept = agnosai_task_description(vec_get(agnosai_crew_tasks(spec), 0));
     assert_neq(str_data(kept), str_data(text), "a delegated task holds its own copy of the text");
     assert(str_eq(kept, text) == 1, "of the same words");
+    return 0;
+}
+
+# What the task that delegates had read goes with the work it hands on (ADR 048): the words may be a page's.
+fn _t_dl_delegated(outside): i64 {
+    var st = _t_dl_state();
+    var input = _t_dl_input("researcher", "look at this");
+    agnosai_tool_input_with_outside_text(input, outside);
+    var out = _agnosai_delegate_execute(st, input);
+    var cid = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(agnosai_tool_output_result(out), "crew_id"));
+    var o = agnosai_app_state_orchestrator(st);
+    var until = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
+    while (clock_now_ns() < until) {
+        var state = agnosai_orchestrator_crew(o, cid);
+        if (agnosai_crew_state_status(state) == AGNOSAI_CREW_COMPLETED) {
+            return agnosai_task_result_outside_text(vec_get(agnosai_crew_state_results(state), 0));
+        }
+        sleep_ms(2);
+    }
+    return 0 - 1;
+}
+
+fn _t_dl_hands_on_what_was_read(): i64 {
+    assert_eq(_t_dl_delegated(0), 0, "work handed on by a task that read nothing starts clean");
+    assert_eq(_t_dl_delegated(1), 1, "and by one that had read outside text, marked");
+    var t = agnosai_delegate_tool(_t_dl_state());
+    assert_eq(agnosai_tool_changes(t), 1, "delegating changes something: it starts work");
+    assert_eq(agnosai_tool_outside_text(t), 0, "and what it answers is ours");
     return 0;
 }
 
@@ -531,6 +562,7 @@ fn main(): i64 {
     _t_dl_keeps_nothing_of_its_input();
     _t_dl_stays_in_the_trace();
     _t_dl_answers_in_the_calls_allocator();
+    _t_dl_hands_on_what_was_read();
     _t_dl_is_not_registered_by_default();
 
     return assert_summary();

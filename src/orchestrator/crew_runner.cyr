@@ -28,11 +28,11 @@
 #     which is in `messages` — so for a context-free task the key collapsed to
 #     `{model}:{hash(model)}` and task 2 was served task 1's output. Deleting the
 #     client cache removes a wrong-answer bug, not just code.
-#   * **Cost — read it off the response.** hoosh 2.6.0 reports
-#     `usage.cost_micro_usd` and the real serving `usage.provider`, so the port
-#     reads them via `src/llm/hoosh.cyr` instead of porting hoosh's pricing table.
-#     Bill on `X-Hoosh-Cache: MISS`: a hit replays the cached body verbatim,
-#     cost included, and that is what the *cached* inference cost.
+#   * **Cost — read it off the response.** hoosh reports `usage.cost_micro_usd`
+#     and the real serving `usage.provider`, so the port reads them via
+#     `src/llm/hoosh.cyr` instead of porting hoosh's pricing table. An answer out
+#     of hoosh's cache replays the body verbatim, the first one's cost included,
+#     so `X-Hoosh-Cache` is read too and such an answer costs 0 (ADR 047).
 #   * **Audit — agnosai owns a chain.** `/v1/audit` is GET-only and hoosh's
 #     `audit_record` has no metadata slot, so appends cannot be delegated. This
 #     matches the Rust build, where the two chains were already
@@ -375,9 +375,10 @@ fn _agnosai_crew_select_model_tools_a(a, client, agent, tools, out_model): i64 {
       out_model);
 }
 
-# Whether `agent`'s task sends tools: a loop to run them, and an agent that names one. 1 or 0.
+# Whether `agent`'s task sends tools: a loop with a registry to run them, and an agent that names one. 1 or 0.
 fn _agnosai_crew_sends_tools(agent, loop): i64 {
     if (loop == 0 || agent == 0) { return 0; }
+    if (load64(loop + AGN_TL_REGISTRY) == 0) { return 0; }
     if (vec_len(agnosai_agent_tools(agent)) > 0) { return 1; }
     return 0;
 }
@@ -400,8 +401,8 @@ fn _agnosai_crew_selection_fixed_a(a, agent): i64 {
 # What to send instead of `model` after the gateway refused it with `err`, or 0 to let `err` stand.
 #
 # A held catalog goes stale: hoosh refreshes every six hours, a provider retires an id between two of
-# them, and a process keeps its first read for good. So a refused id reads the list again, at most
-# once a minute, and the task selects from what is there. The same id coming back means the list had
+# them, and a process keeps its first read for good. So a refused id reads the list again, and the
+# task selects from what is there. The same id coming back means the list had
 # no better answer, and the failure is the true one. What the agent or the operator named is theirs,
 # and costs the gateway nothing, unless the strip renamed it and a read might let it go out as listed.
 # `tools` is 1 for a task that sends tools, which selects again under the same rule. In `a`.
@@ -817,8 +818,8 @@ fn _agnosai_crew_emit_token_a(a, event_tx, task, crew_id: Str, text: Str): i64 {
 # multiply every consumer's dashboard by 1e6, so the key is renamed — a
 # deliberate breaking change, recorded in the CHANGELOG.
 #
-# The key is **omitted entirely** when the gateway did not report a cost (a
-# pre-2.6.0 hoosh), rather than defaulting to 0: zero is a real cost for a local
+# The key is **omitted entirely** when the gateway did not report a cost (as a
+# suite's stub does not), rather than defaulting to 0: zero is a real cost for a local
 # model, so a fabricated zero would be indistinguishable from a free inference.
 #
 # **`agent` is the assigned agent's key** (ADR 022), omitted for an unassigned
@@ -855,6 +856,22 @@ fn _agnosai_crew_answer_metadata_a(a, r, resp, start_ns, agent): i64 {
     agnosai_task_result_with_metadata_a(a, r, str_from_a(a, "latency_ms"),
       bayan_json_v_int_new_a(a, agnosai_inference_response_latency_ms(resp)));
 
+    # Why the model stopped, in hoosh's word: `length` is an answer that was cut (2.9.0). And that it came
+    # out of hoosh's cache, when it did, which is why it cost nothing.
+    var fin = agnosai_inference_response_finish_reason(resp);
+    if (fin != 0) {
+        agnosai_task_result_with_metadata_a(a, r, str_from_a(a, "finish_reason"),
+          bayan_json_v_str_new_a(a, fin));
+    }
+    var cache = agnosai_inference_response_cache(resp);
+    if (cache == AGNOSAI_HOOSH_CACHE_HIT) {
+        agnosai_task_result_with_metadata_a(a, r, str_from_a(a, "cache"),
+          bayan_json_v_str_new_a(a, str_from_a(a, "hit")));
+    } elif (cache == AGNOSAI_HOOSH_CACHE_SEMANTIC) {
+        agnosai_task_result_with_metadata_a(a, r, str_from_a(a, "cache"),
+          bayan_json_v_str_new_a(a, str_from_a(a, "semantic")));
+    }
+
     var tokens = bayan_json_v_obj_new_a(a);
     bayan_json_v_obj_set_a(a, tokens, str_from_a(a, "prompt"),
       bayan_json_v_int_new_a(a, agnosai_inference_response_prompt_tokens(resp)));
@@ -875,17 +892,24 @@ fn _agnosai_crew_answer_metadata_a(a, r, resp, start_ns, agent): i64 {
     return r;
 }
 
-# Name the provider of a response the gateway did not name one on: the catalog entry's `owned_by`.
+# Why `resp` is no answer, in `a`, or 0 when it is one.
 #
-# Only a hoosh before 2.6.0 leaves this to do, and a gateway's own word is better than this one:
-# `owned_by` is the first route that matches, which cannot see a DLP re-route to a local provider.
-# The id asked for is tried second, as a provider answers with the dated form of an alias.
-fn _agnosai_crew_attribute(client, resp, model: Str): i64 {
-    if (agnosai_inference_response_provider(resp) != 0) { return 0; }
-    var owner = agnosai_model_catalog_owner(client, agnosai_inference_response_model(resp));
-    if (owner == 0) { owner = agnosai_model_catalog_owner(client, model); }
-    if (owner != 0) { agnosai_inference_response_with_provider(resp, owner); }
-    return 0;
+# A model that thinks may spend all of `max_tokens` on it and write nothing, and a provider's filter
+# may withhold what it wrote. Through 2.8.7 either was a completed task with an empty output, which a
+# DAG's next task then worked from. Asking again would not help: hoosh keeps such an answer in its cache.
+fn _agnosai_crew_no_answer_a(a, resp): i64 {
+    if (str_len(agnosai_inference_response_content(resp)) > 0) { return 0; }
+    var fin = agnosai_inference_response_finish_reason(resp);
+    if (fin == 0) { return 0; }
+    if (str_eq_cstr(fin, "content_filter") == 1) {
+        return str_from_a(a, "the provider's content filter withheld the answer");
+    }
+    if (str_eq_cstr(fin, "length") == 0) { return 0; }
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, "the model used all ");
+    str_builder_add_int_a(a, sb, AGNOSAI_CREW_MAX_TOKENS);
+    str_builder_add_cstr_a(a, sb, " tokens it may write before it had written an answer");
+    return str_builder_build_a(a, sb);
 }
 
 # The failure result — status Failed, output `"LLM error: " + err`, and metadata
@@ -972,15 +996,17 @@ fn _agnosai_crew_tool_failed_result_a(a, task, why: Str, start_ns): i64 {
 #
 # `budget` is the task's tracker, or 0 (ADR 033): every call is checked against it, and what each
 # costs is recorded in it, before its usage is carried onto the next.
-fn _agnosai_crew_converse_a(ra, task_id: Str, client, request, trace, st, budget, out_resp): i64 {
-    var err = _agnosai_crew_infer_within_a(ra, task_id, client, request, trace, budget, out_resp);
+#
+# `loop` is the crew's, or 0: what a wait between two attempts watches (`_agnosai_crew_infer_within_a`).
+fn _agnosai_crew_converse_a(ra, task_id: Str, client, request, trace, st, loop, budget, out_resp): i64 {
+    var err = _agnosai_crew_infer_within_a(ra, task_id, client, request, trace, loop, budget, out_resp);
     if (st == 0) { return err; }
     while (err == 0) {
         var resp = load64(out_resp);
         if (agnosai_inference_response_tool_calls(resp) == 0) { return 0; }
         var stop = _agnosai_tool_turn_a(st, request, resp);
         if (stop != 0) { return stop; }
-        err = _agnosai_crew_infer_within_a(ra, task_id, client, request, trace, budget, out_resp);
+        err = _agnosai_crew_infer_within_a(ra, task_id, client, request, trace, loop, budget, out_resp);
         if (err == 0) { agnosai_inference_response_carry_usage(load64(out_resp), resp); }
     }
     return err;
@@ -989,11 +1015,15 @@ fn _agnosai_crew_converse_a(ra, task_id: Str, client, request, trace, st, budget
 # One chat call, with its retries, if `budget` allows it (ADR 033), and what it cost recorded in
 # `budget` and every tracker above it. Returns 0, or why not.
 #
-# ⚠ **Checked here, outside `agnosai_with_retry_a`, and that is load-bearing.** The retry wrapper
-# repeats any error whose text holds `429`, `502` or `503`, and a refusal names what was used:
+# ⚠ **Checked here, outside the retry wrapper, and that is load-bearing.** It repeats any error
+# that is not hoosh's and whose text holds `429`, `502` or `503`, and a refusal names what was used:
 # `crew token budget exceeded: 4291 used` would be tried again three times. A failed attempt
 # records nothing, so a check between retries could not answer differently from this one.
-fn _agnosai_crew_infer_within_a(ra, task_id: Str, client, request, trace, budget, out_resp): i64 {
+#
+# A wait between two attempts can be as long as a provider's Retry-After (ADR 047), so it watches the
+# crew's cancel and its deadline, which `loop` has. A runner makes one with or without a tool registry; a
+# task run outside a runner may have none, and its waits run their course, half a minute at most.
+fn _agnosai_crew_infer_within_a(ra, task_id: Str, client, request, trace, loop, budget, out_resp): i64 {
     if (budget != 0) {
         var at: i64[1];
         var kind = agnosai_budget_tracker_breach(budget, &at);
@@ -1009,8 +1039,14 @@ fn _agnosai_crew_infer_within_a(ra, task_id: Str, client, request, trace, budget
             return why;
         }
     }
-    var err = agnosai_with_retry_in_a(ra, _AGNOSAI_CREW_RETRY, task_id, &_agnosai_crew_infer_fp,
-      _agnosai_crew_infer_ctx_new_a(ra, client, request, trace), out_resp, trace);
+    var cancelled = 0;
+    var deadline = 0;
+    if (loop != 0) {
+        cancelled = load64(loop + AGN_TL_CANCELLED);
+        deadline = load64(loop + AGN_TL_DEADLINE_NS);
+    }
+    var err = agnosai_with_retry_until_a(ra, _AGNOSAI_CREW_RETRY, task_id, &_agnosai_crew_infer_fp,
+      _agnosai_crew_infer_ctx_new_a(ra, client, request, trace), out_resp, trace, cancelled, deadline);
     if (err == 0 && budget != 0) {
         var resp = load64(out_resp);
         agnosai_budget_tracker_record_tokens(budget, agnosai_inference_response_total_tokens(resp));
@@ -1028,7 +1064,7 @@ fn _agnosai_crew_infer_within_a(ra, task_id: Str, client, request, trace, budget
 # the only place a copy is made: with no tools the two are one allocator, and no byte of this path
 # is any different from what it was.
 fn _agnosai_crew_answer_a(a, ra, task, agent, client, event_tx, crew_id: Str, span, self_sc,
-  model: Str, st, budget, start_ns): i64 {
+  model: Str, st, loop, budget, start_ns): i64 {
     var task_id = agnosai_task_id(task);
     var request = _agnosai_crew_build_request_a(ra, task, agent, model, 0);
     if (st != 0) {
@@ -1037,7 +1073,7 @@ fn _agnosai_crew_answer_a(a, ra, task, agent, client, event_tx, crew_id: Str, sp
 
     var resp: i64[1];
     store64(&resp, 0);
-    var err = _agnosai_crew_converse_a(ra, task_id, client, request, self_sc, st, budget, &resp);
+    var err = _agnosai_crew_converse_a(ra, task_id, client, request, self_sc, st, loop, budget, &resp);
 
     # A refused id, once. ⚠ Only with no answer yet, which is what says no tool has run: this builds
     # the request again, and a task that has called a tool keeps its transcript (below).
@@ -1053,7 +1089,7 @@ fn _agnosai_crew_answer_a(a, ra, task, agent, client, event_tx, crew_id: Str, sp
             if (st != 0) {
                 agnosai_inference_request_with_tools(request, _agnosai_tool_task_definitions(st));
             }
-            err = _agnosai_crew_converse_a(ra, task_id, client, request, self_sc, st, budget, &resp);
+            err = _agnosai_crew_converse_a(ra, task_id, client, request, self_sc, st, loop, budget, &resp);
         }
     }
 
@@ -1114,7 +1150,7 @@ fn _agnosai_crew_answer_a(a, ra, task, agent, client, event_tx, crew_id: Str, sp
               AGNOSAI_CREW_RETRY_TEMPERATURE_MILLI);
 
             var prior = load64(&resp);
-            err = _agnosai_crew_converse_a(ra, task_id, client, request, self_sc, st, budget, &resp);
+            err = _agnosai_crew_converse_a(ra, task_id, client, request, self_sc, st, loop, budget, &resp);
             attempts = attempts + 1;
             # By what it holds and not by `err`: a retry that called a tool and then failed has a
             # newer answer in `resp`, and the older calls were paid for too.
@@ -1131,7 +1167,9 @@ fn _agnosai_crew_answer_a(a, ra, task, agent, client, event_tx, crew_id: Str, sp
         if (err != 0) { err = str_clone_a(a, err); }
         if (load64(&extracted) != 0) { store64(&extracted, str_clone_a(a, load64(&extracted))); }
     }
-    if (load64(&resp) != 0) { _agnosai_crew_attribute(client, load64(&resp), model); }
+    # An answer with nothing in it is not one (2.9.0). ⚠ Not an answer that was cut, which has words a
+    # caller can use: `metadata.finish_reason` says that of it.
+    if (err == 0 && schema == 0) { err = _agnosai_crew_no_answer_a(a, load64(&resp)); }
 
     if (err != 0) {
         var failed = 0;
@@ -1186,7 +1224,7 @@ fn _agnosai_crew_answer_with_tools_a(a, task, agent, client, event_tx, crew_id: 
         result = _agnosai_crew_tool_failed_result_a(a, task, load64(&miss), start_ns);
     } else {
         result = _agnosai_crew_answer_a(a, ra, task, agent, client, event_tx, crew_id, span,
-          self_sc, model, st, budget, start_ns);
+          self_sc, model, st, loop, budget, start_ns);
         _agnosai_tool_task_finish_a(st, result);
     }
 
@@ -1202,7 +1240,7 @@ fn _agnosai_execute_task_body_a(a, task, agent, client, event_tx, crew_id: Str, 
     var task_id = agnosai_task_id(task);
 
     if (client == 0) {
-        _agnosai_crew_log_a(a, SK_DEBUG, "executing task (placeholder - no LLM client)", 42,
+        _agnosai_crew_log_a(a, SK_DEBUG, "executing task (placeholder - no LLM client)", 44,
           task_id, _agnosai_crew_agent_label_a(a, agent), self_sc);
         return _agnosai_crew_placeholder_result_a(a, task, agent, start_ns, self_sc);
     }
@@ -1237,7 +1275,7 @@ fn _agnosai_execute_task_body_a(a, task, agent, client, event_tx, crew_id: Str, 
           self_sc, model, loop, bt, start_ns);
     }
     return _agnosai_crew_answer_a(a, a, task, agent, client, event_tx, crew_id, span, self_sc,
-      model, 0, bt, start_ns);
+      model, 0, loop, bt, start_ns);
 }
 
 # Execute one task of a crew via the LLM, or return the placeholder when there
@@ -1323,6 +1361,9 @@ fn agnosai_execute_task_budgeted_a(a, task, agent, client, event_tx, crew_id: St
 
     var result = _agnosai_execute_task_body_a(a, task, agent, client, event_tx, crew_id, span,
       self_sc, loop, budget);
+    # What a task handed outside text answers came from some too, tools or not (ADR 048). One with tools
+    # has said already whether it read any.
+    if (agnosai_task_outside_text(task) == 1) { agnosai_task_result_with_outside_text_a(a, result, 1); }
 
     # Recorded ONCE, from the result: a failed inference is a Failed result, not
     # an early return, so there is no other exit to cover.
@@ -1438,8 +1479,7 @@ fn _agnosai_crew_worker(job): i64 {
     # other tasks go on while a reviewer takes minutes. Through 2.4.0 it held its slot.
     if (runner != 0) {
         if (_agnosai_crew_needs_review(runner, task, result) == 1) { _agnosai_crew_job_free_slot(job); }
-        result = _agnosai_crew_review_a(a, runner, task, load64(job + AGN_CJ_AGENT), result,
-          load64(job + AGN_CJ_EVENT_TX));
+        result = _agnosai_crew_review_a(a, runner, task, load64(job + AGN_CJ_AGENT), result);
     }
     store64(job + AGN_CJ_RESULT, result);
     _agnosai_crew_job_done(job);
@@ -1498,7 +1538,10 @@ enum AgnosaiCrewRunnerOff {
     AGN_CR_WITHHELD = 184;
     # What the crew's log said when this run resumed it (ADR 036), or 0 for a first run.
     AGN_CR_REPLAY = 192;
-    AGN_CR_SIZE = 200;
+    # 1 to ask the crew's reviewer about a call that changes something once its task has read outside text
+    # (ADR 048).
+    AGN_CR_ASK_OUTSIDE = 200;
+    AGN_CR_SIZE = 208;
 }
 
 # Create a runner over a crew spec. Everything optional starts absent.
@@ -1531,6 +1574,7 @@ fn agnosai_crew_runner_new(spec): i64 {
     store64(r + AGN_CR_MANAGER, 0);
     store64(r + AGN_CR_WITHHELD, 0);
     store64(r + AGN_CR_REPLAY, 0);
+    store64(r + AGN_CR_ASK_OUTSIDE, 0);
     return r;
 }
 
@@ -1574,6 +1618,16 @@ fn agnosai_crew_runner_with_approval(r, gate, require_medium): i64 {
     var m = 0;
     if (require_medium == 1) { m = 1; }
     store64(r + AGN_CR_APPROVE_MEDIUM, m);
+    return r;
+}
+
+# Ask the runner's reviewer, with 1, about each call to a tool that changes something once its task has
+# read outside text (ADR 048). ⚠ **With no gate such a call is refused**, as there is nobody to ask. 0, how
+# a runner starts, lets it run, marked. Returns the runner.
+fn agnosai_crew_runner_with_outside_text_approval(r, on): i64 {
+    var v = 0;
+    if (on != 0) { v = 1; }
+    store64(r + AGN_CR_ASK_OUTSIDE, v);
     return r;
 }
 
@@ -1683,6 +1737,123 @@ fn _agnosai_crew_rerun_text_a(a, calls): i64 {
     return str_builder_build_a(a, sb);
 }
 
+# Ask the crew's reviewer to decide on `task` under `approval_id`, and wait for the answer: the one way a
+# task waits on a reviewer, whatever is asked. Returns the decision, with its reason through `out_reason`.
+#
+# The gate is told before anyone is, so a reviewer acting on the event finds it pending. The task moves to
+# AWAITING_APPROVAL with `approval_requested`, which carries `data`, and back to RUNNING with
+# `approval_decided`, each under one lock with its event (ADR 036). The crew reads `awaiting_approval`
+# meanwhile. A cancel, the crew's deadline and the gate's own timeout all end the wait, and only a reviewer
+# approves. `extra` is what the crew's log keeps beside the request, or 0.
+fn _agnosai_crew_ask_reviewer_a(a, r, task, approval_id: Str, data, extra, out_reason): i64 {
+    store64(out_reason, AGNOSAI_APPROVAL_REASON_NO_GATE);
+    _agnosai_crew_rollup(r, 1);
+    var gate = load64(r + AGN_CR_GATE);
+    var ch = 0;
+    if (gate != 0) { ch = agnosai_approval_request(gate, approval_id); }
+    # While the task runs no snapshot shows it, so it needs no lock.
+    store64(task + AGN_TASK_APPROVAL, approval_id);
+    if (data != 0) { _agnosai_approval_put_id_a(a, data, approval_id); }
+    _agnosai_crew_move_task_x(r, task, AGNOSAI_STATUS_AWAITING_APPROVAL, str_from_a(a, "approval_requested"),
+      data, extra);
+
+    var decision = AGNOSAI_APPROVAL_REJECTED;
+    if (gate != 0) {
+        decision = agnosai_approval_wait_until(gate, ch, approval_id, load64(r + AGN_CR_CANCELLED),
+          load64(r + AGN_CR_DEADLINE_NS), out_reason);
+    }
+    var reason = load64(out_reason);
+    # Out of time while it waited: the crew has timed out, as it would at its next loop head.
+    if (reason == AGNOSAI_APPROVAL_REASON_DEADLINE) { store64(r + AGN_CR_TIMED_OUT, 1); }
+    _agnosai_crew_rollup(r, 0 - 1);
+    _agnosai_crew_move_task(r, task, AGNOSAI_STATUS_RUNNING, str_from_a(a, "approval_decided"),
+      _agnosai_crew_decided_data_a(a, r, task, approval_id, decision, reason));
+    _agnosai_crew_audit_decided(r, task, approval_id, decision, reason);
+    return decision;
+}
+
+# The most of one call's arguments a reviewer reads in the request's `output`, in bytes. They are whole in
+# its `tool_calls`.
+var _AGNOSAI_CREW_ASK_ARGS_BYTES = 2048;
+
+# What a reviewer reads of `calls`, which would change something after the task read outside text.
+fn _agnosai_crew_ask_text_a(a, calls): i64 {
+    var redact = agnosai_output_redact_enabled();
+    var hidden = 0;
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, "This task has read text from outside, a page, a file or another system's answer, ");
+    str_builder_add_cstr_a(a, sb, "and now asks for these calls, which change something. The text it read may have ");
+    str_builder_add_cstr_a(a, sb, "asked for them:");
+    for (var i = 0; i < vec_len(calls); i = i + 1) {
+        var c = vec_get(calls, i);
+        str_builder_add_cstr_a(a, sb, "\n- ");
+        str_builder_add_a(a, sb, agnosai_tool_call_name(c));
+        str_builder_add_cstr_a(a, sb, " ");
+        var given = agnosai_tool_call_arguments(c);
+        var args = _agnosai_tool_text_copy_a(a, given, redact);
+        str_builder_add_a(a, sb, _agnosai_tool_cut_a(a, args, _AGNOSAI_CREW_ASK_ARGS_BYTES, str_len(args)));
+        if (redact == 1 && str_eq(args, _agnosai_tool_text_copy_a(a, given, 0)) == 0) { hidden = 1; }
+    }
+    # An address the filter took out may be the very thing to decide on, and the call runs with it.
+    if (hidden == 1) {
+        str_builder_add_cstr_a(a, sb, "\nThe output filter hides part of what they carry, shown here as [REDACTED]. ");
+        str_builder_add_cstr_a(a, sb, "Approved, they run with what it hides.");
+    }
+    str_builder_add_cstr_a(a, sb, "\nApprove to let them run; reject to have the task go on without them.");
+    return str_builder_build_a(a, sb);
+}
+
+# `calls` as an `approval_requested` event's `tool_calls`: each call's id, tool and arguments, copied out of the
+# turn's arena, which a subscriber may outlive, and filtered as the task's record is.
+fn _agnosai_crew_ask_calls_value_a(a, calls): i64 {
+    var redact = agnosai_output_redact_enabled();
+    var arr = bayan_json_v_arr_new_a(a);
+    for (var i = 0; i < vec_len(calls); i = i + 1) {
+        var c = vec_get(calls, i);
+        var e = bayan_json_v_obj_new_a(a);
+        bayan_json_v_obj_set_a(a, e, str_from_a(a, "id"),
+          bayan_json_v_str_new_a(a, str_clone_a(a, agnosai_tool_call_id(c))));
+        bayan_json_v_obj_set_a(a, e, str_from_a(a, "tool"),
+          bayan_json_v_str_new_a(a, str_clone_a(a, agnosai_tool_call_name(c))));
+        var args = agnosai_tool_call_arguments(c);
+        var v = bayan_json_v_parse_buf_a(a, str_data(args), str_len(args));
+        if (v != 0) {
+            bayan_json_v_obj_set_a(a, e, str_from_a(a, "arguments"), _agnosai_tool_value_copy_a(a, v, redact));
+        }
+        bayan_json_v_arr_push_a(a, arr, e);
+    }
+    return arr;
+}
+
+# The runner's `ask_fp` (`agnosai_tool_loop_with_ask`): ask the crew's reviewer about a turn's calls that change
+# something, their task having read outside text (ADR 048). Returns 0 to run them, or why not, for the model.
+#
+# ⚠ **Under an id of its own, never the task's.** A task may ask many times, and its answer may need a reviewer
+# too. A decision sent as its request timed out would otherwise land on whatever the task asked next, which its
+# reviewer has not read.
+#
+# A wave's task holds its slot while it waits, as one that waits to run again does: approved, it goes on at once.
+fn _agnosai_crew_ask_calls(r, calls): Str {
+    var st = load64(vec_get(calls, 0) + AGN_TC_ST);
+    var a = load64(st + AGN_TT_ALLOC);
+    var task = load64(st + AGN_TT_TASK);
+    var data = _agnosai_crew_request_data_a(a, r, task, load64(st + AGN_TT_AGENT), calls,
+      &_agnosai_crew_ask_text_a);
+    if (data != 0) {
+        bayan_json_v_obj_set_a(a, data, str_from_a(a, "tool_calls"), _agnosai_crew_ask_calls_value_a(a, calls));
+    }
+    var why: i64[1];
+    if (_agnosai_crew_ask_reviewer_a(a, r, task, agnosai_uuid_v4_str_a(a), data, 0, &why)
+      == AGNOSAI_APPROVAL_APPROVED) {
+        return 0;
+    }
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, "not approved (");
+    str_builder_add_a(a, sb, load64(&why));
+    str_builder_add_cstr_a(a, sb, ")");
+    return str_builder_build_a(a, sb);
+}
+
 # Ask the crew's reviewer whether `task` runs again, its earlier attempt having made `calls`, whose
 # effect may stand (ADR 036). Returns 0 to run it, or the failed result that stands instead. The
 # task waits as an answer does: `awaiting_approval`, `approval_requested` with the calls as its
@@ -1692,40 +1863,13 @@ fn _agnosai_crew_rerun_text_a(a, calls): i64 {
 # ⚠ **A wave's task holds its slot while it waits here**, where an answer's review gives it back
 # (ADR 033): approved, it runs at once, and a slot given back would let it run past the crew's
 # limit. A resume is rare, and a task with such calls rarer.
-fn _agnosai_crew_review_rerun_a(a, r, task, agent, calls, tx): i64 {
+fn _agnosai_crew_review_rerun_a(a, r, task, agent, calls): i64 {
     var task_id = agnosai_task_id(task);
-    _agnosai_crew_rollup(r, 1);
-    var gate = load64(r + AGN_CR_GATE);
-    var ch = 0;
-    if (gate != 0) { ch = agnosai_approval_request(gate, task_id); }
-    var text = _agnosai_crew_rerun_text_a(a, calls);
-    var data = 0;
-    if (tx != 0 && agnosai_event_sender_wanted(tx) == 1) {
-        var key = 0;
-        if (agent != 0) { key = agnosai_agent_key(agent); }
-        var req = alloc_via(a, AGN_AR_SIZE);
-        store64(req + AGN_AR_TASK_ID, task_id);
-        store64(req + AGN_AR_OUTPUT, text);
-        store64(req + AGN_AR_RISK, agnosai_task_risk(task));
-        store64(req + AGN_AR_AGENT, key);
-        data = agnosai_approval_request_to_value_a(a, req);
-        bayan_json_v_obj_set_a(a, data, str_from_a(a, "resume"), bayan_json_v_bool_new_a(a, 1));
-    }
-    _agnosai_crew_move_task(r, task, AGNOSAI_STATUS_AWAITING_APPROVAL, str_from_a(a, "approval_requested"), data);
-
+    var data = _agnosai_crew_request_data_a(a, r, task, agent, calls, &_agnosai_crew_rerun_text_a);
+    if (data != 0) { bayan_json_v_obj_set_a(a, data, str_from_a(a, "resume"), bayan_json_v_bool_new_a(a, 1)); }
     var why: i64[1];
-    store64(&why, AGNOSAI_APPROVAL_REASON_NO_GATE);
-    var decision = AGNOSAI_APPROVAL_REJECTED;
-    if (gate != 0) {
-        decision = agnosai_approval_wait_until(gate, ch, task_id, load64(r + AGN_CR_CANCELLED),
-          load64(r + AGN_CR_DEADLINE_NS), &why);
-    }
+    var decision = _agnosai_crew_ask_reviewer_a(a, r, task, task_id, data, 0, &why);
     var reason = load64(&why);
-    if (reason == AGNOSAI_APPROVAL_REASON_DEADLINE) { store64(r + AGN_CR_TIMED_OUT, 1); }
-    _agnosai_crew_rollup(r, 0 - 1);
-    _agnosai_crew_move_task(r, task, AGNOSAI_STATUS_RUNNING, str_from_a(a, "approval_decided"),
-      _agnosai_crew_decided_data_a(a, tx, task, decision, reason));
-    _agnosai_crew_audit_decided(r, task, decision, reason);
     if (decision == AGNOSAI_APPROVAL_APPROVED) { return 0; }
 
     if (sakshi_get_level() >= SK_WARN) {
@@ -1763,7 +1907,7 @@ fn _agnosai_crew_attempt_a(a, r, task, agent, client, tx, crew_id: Str, trace, l
     if (answered != 0) { return answered; }
     var calls = agnosai_crew_replay_uncertain_a(a, rp, task_id);
     if (vec_len(calls) > 0) {
-        var refused = _agnosai_crew_review_rerun_a(a, r, task, agent, calls, tx);
+        var refused = _agnosai_crew_review_rerun_a(a, r, task, agent, calls);
         if (refused != 0) { return refused; }
     }
     var result = agnosai_execute_task_budgeted_a(a, task, agent, client, tx, crew_id, trace, loop, budget);
@@ -1841,9 +1985,9 @@ fn agnosai_crew_runner_cancel_flag(r): i64 {
 #
 # ⚠ **What does NOT match: a single task that hangs forever.** Cyrius has no way
 # to abort a thread mid-syscall, so the check cannot fire until the current task
-# returns. `src/llm/hoosh.cyr` sets no per-request timeout, so a wedged gateway
-# connection is exactly that case and still holds the worker. Closing it needs a
-# request timeout on the LLM transport, which is its own bite.
+# returns. A model call returns within `AGNOSAI_HOOSH_TOTAL_MS` (`src/llm/hoosh.cyr`),
+# however near the crew's deadline is. A native tool has only the limits it sets
+# itself.
 fn agnosai_crew_runner_set_deadline_ns(r, ns): i64 {
     store64(r + AGN_CR_DEADLINE_NS, ns);
     return r;
@@ -2142,36 +2286,43 @@ fn _agnosai_crew_needs_review(r, task, result): i64 {
     return agnosai_requires_approval(agnosai_task_risk(task), load64(r + AGN_CR_APPROVE_MEDIUM));
 }
 
-# The `approval_requested` payload, the answer a reviewer judges, when someone is subscribed on
-# `tx`, else 0.
-fn _agnosai_crew_review_data_a(a, tx, task, agent, result): i64 {
-    if (tx == 0) { return 0; }
-    if (agnosai_event_sender_wanted(tx) == 0) { return 0; }
+# The `approval_requested` payload when someone is subscribed to the crew, else 0: what a reviewer judges is
+# `text_fp(a, of)`, called only then. `of` is a result for its answer, and calls for a question about them.
+#
+# ⚠ **Whoever is there as it is asked, not as the task began (2.9.0).** A task takes its sender when it starts, and
+# a client of `POST /api/v1/crews` learns the crew's id after that, so the first task's question reached nobody who
+# subscribed to answer it. An id is all the dashboard shows of it.
+fn _agnosai_crew_request_data_a(a, r, task, agent, of, text_fp): i64 {
+    if (_agnosai_crew_wants_events(r) == 0) { return 0; }
     var key = 0;
     if (agent != 0) { key = agnosai_agent_key(agent); }
     var req = alloc_via(a, AGN_AR_SIZE);
     store64(req + AGN_AR_TASK_ID, agnosai_task_id(task));
-    store64(req + AGN_AR_OUTPUT, agnosai_task_result_output(result));
+    store64(req + AGN_AR_OUTPUT, callptr(text_fp, a, of));
     store64(req + AGN_AR_RISK, agnosai_task_risk(task));
     store64(req + AGN_AR_AGENT, key);
     return agnosai_approval_request_to_value_a(a, req);
 }
 
-# The `approval_decided` payload, when someone is subscribed on `tx`, else 0.
-fn _agnosai_crew_decided_data_a(a, tx, task, decision, reason: Str): i64 {
-    if (tx == 0) { return 0; }
-    if (agnosai_event_sender_wanted(tx) == 0) { return 0; }
+# A result's answer, as `_agnosai_crew_request_data_a`'s `text_fp`.
+fn _agnosai_crew_answer_text_a(a, result): i64 {
+    return agnosai_task_result_output(result);
+}
+
+# The `approval_decided` payload, when someone is subscribed to the crew, else 0.
+fn _agnosai_crew_decided_data_a(a, r, task, approval_id: Str, decision, reason: Str): i64 {
+    if (_agnosai_crew_wants_events(r) == 0) { return 0; }
     var d = bayan_json_v_obj_new_a(a);
     bayan_json_v_obj_set_a(a, d, str_from_a(a, "task_id"), bayan_json_v_str_new_a(a, agnosai_task_id(task)));
     bayan_json_v_obj_set_a(a, d, str_from_a(a, "decision"),
       bayan_json_v_str_new_a(a, agnosai_approval_decision_to_wire(decision)));
     bayan_json_v_obj_set_a(a, d, str_from_a(a, "reason"), bayan_json_v_str_new_a(a, reason));
-    return d;
+    return _agnosai_approval_put_id_a(a, d, approval_id);
 }
 
 # Audit a decision, when a chain is attached: who decided what is the trail's business. In a scratch
 # of the chain's, as the entry copies what it keeps (2.5.2).
-fn _agnosai_crew_audit_decided(r, task, decision, reason: Str): i64 {
+fn _agnosai_crew_audit_decided(r, task, approval_id: Str, decision, reason: Str): i64 {
     if (load64(r + AGN_CR_AUDIT) == 0) { return 0; }
     var s = agnosai_audit_scratch_acquire();
     var level = str_from_a(s, "info");
@@ -2183,42 +2334,22 @@ fn _agnosai_crew_audit_decided(r, task, decision, reason: Str): i64 {
     bayan_json_v_obj_set_a(s, md, str_from_a(s, "decision"),
       bayan_json_v_str_new_a(s, agnosai_approval_decision_to_wire(decision)));
     bayan_json_v_obj_set_a(s, md, str_from_a(s, "reason"), bayan_json_v_str_new_a(s, reason));
+    _agnosai_approval_put_id_a(s, md, approval_id);
     var e = _agnosai_crew_audit(r, s, str_from_a(s, "approval_decided"), level, agnosai_task_description(task), md);
     agnosai_audit_scratch_release(s);
     return e;
 }
 
 # Hold `result` for a reviewer when `task` needs one, and return what stands: `result` as it was,
-# or, rejected, the same result FAILED with its answer withheld. `tx` is the sender this task's
-# events go on, or 0. In `a`, the crew's allocator.
-fn _agnosai_crew_review_a(a, r, task, agent, result, tx): i64 {
+# or, rejected, the same result FAILED with its answer withheld. In `a`, the crew's allocator.
+fn _agnosai_crew_review_a(a, r, task, agent, result): i64 {
     if (_agnosai_crew_needs_review(r, task, result) == 0) { return result; }
     var task_id = agnosai_task_id(task);
-    _agnosai_crew_rollup(r, 1);
-
-    # Registered before it is announced, so a reviewer acting on the event finds it pending. The
-    # task moves to AWAITING_APPROVAL with the event, under one lock (ADR 036).
-    var gate = load64(r + AGN_CR_GATE);
-    var ch = 0;
-    if (gate != 0) { ch = agnosai_approval_request(gate, task_id); }
-    _agnosai_crew_move_task_x(r, task, AGNOSAI_STATUS_AWAITING_APPROVAL, str_from_a(a, "approval_requested"),
-      _agnosai_crew_review_data_a(a, tx, task, agent, result), _agnosai_crew_log_result_a(r, result));
-
     var why: i64[1];
-    store64(&why, AGNOSAI_APPROVAL_REASON_NO_GATE);
-    var decision = AGNOSAI_APPROVAL_REJECTED;
-    if (gate != 0) {
-        decision = agnosai_approval_wait_until(gate, ch, task_id, load64(r + AGN_CR_CANCELLED),
-          load64(r + AGN_CR_DEADLINE_NS), &why);
-    }
+    var decision = _agnosai_crew_ask_reviewer_a(a, r, task, task_id,
+      _agnosai_crew_request_data_a(a, r, task, agent, result, &_agnosai_crew_answer_text_a),
+      _agnosai_crew_log_result_a(r, result), &why);
     var reason = load64(&why);
-    # Out of time while it waited: the crew has timed out, as it would at its next loop head.
-    if (reason == AGNOSAI_APPROVAL_REASON_DEADLINE) { store64(r + AGN_CR_TIMED_OUT, 1); }
-
-    _agnosai_crew_rollup(r, 0 - 1);
-    _agnosai_crew_move_task(r, task, AGNOSAI_STATUS_RUNNING, str_from_a(a, "approval_decided"),
-      _agnosai_crew_decided_data_a(a, tx, task, decision, reason));
-    _agnosai_crew_audit_decided(r, task, decision, reason);
     agnosai_task_result_with_metadata_a(a, result, str_from_a(a, "approval"),
       bayan_json_v_str_new_a(a, agnosai_approval_decision_to_wire(decision)));
     agnosai_task_result_with_metadata_a(a, result, str_from_a(a, "approval_reason"),
@@ -2295,8 +2426,9 @@ fn _agnosai_crew_run_in_order(r, pool, manager, withheld): i64 {
         var mt = _agnosai_crew_manager_task_a(a, tasks);
         # Under the lock, so a snapshot lists it from here on (ADR 036).
         _agnosai_crew_move(r, r + AGN_CR_MANAGER_TASK, mt, 0);
-        var answer = _agnosai_crew_run_one_a(r, mt, _agnosai_crew_writer_a(a, manager), by_id, 0,
-          ev_started, ev_completed);
+        # Its writer names no tool, so the loop is only where its waits read the crew's cancel and deadline.
+        var answer = _agnosai_crew_run_one_a(r, mt, _agnosai_crew_writer_a(a, manager), by_id,
+          load64(r + AGN_CR_LOOP), ev_started, ev_completed);
         vec_push_a(a, results, answer);
     }
     return results;
@@ -2310,8 +2442,16 @@ fn _agnosai_crew_should_stop(r): i64 {
     return 0;
 }
 
+# Hand `task` what its dependencies answered (ADR 034), from `results`, by task id, and mark it when any of that
+# came from outside text (ADR 048).
+fn _agnosai_crew_hand_off_a(a, r, task, results): i64 {
+    agnosai_task_with_handoff(task, agnosai_handoff_render_in_a(a, task, results, load64(r + AGN_CR_TRACE)));
+    _agnosai_task_handed_outside_text(task, agnosai_handoff_outside_text(task, results));
+    return 0;
+}
+
 # Run one task on this thread: its events, its hand-off, its answer by `agent`, its review and its
-# audit. `loop` is the tool loop it may use, or 0 for none, and the two names are its events'.
+# audit. `loop` is the crew's tool loop, and the two names are its events'.
 fn _agnosai_crew_run_one_a(r, task, agent, by_id, loop, ev_started, ev_completed): i64 {
     var a = load64(r + AGN_CR_ALLOC);
     var spec = load64(r + AGN_CR_SPEC);
@@ -2327,10 +2467,10 @@ fn _agnosai_crew_run_one_a(r, task, agent, by_id, loop, ev_started, ev_completed
     var started = 0;
     if (wants_events == 1) { started = _agnosai_crew_started_data_a(a, task, agent); }
     _agnosai_crew_move_task(r, task, AGNOSAI_STATUS_RUNNING, ev_started, started);
-    agnosai_task_with_handoff(task, agnosai_handoff_render_in_a(a, task, by_id, load64(r + AGN_CR_TRACE)));
+    _agnosai_crew_hand_off_a(a, r, task, by_id);
     var result = _agnosai_crew_attempt_a(a, r, task, agent, load64(r + AGN_CR_CLIENT),
       task_tx, agnosai_crew_id(spec), load64(r + AGN_CR_TRACE), loop, load64(r + AGN_CR_BUDGET));
-    result = _agnosai_crew_review_a(a, r, task, agent, result, task_tx);
+    result = _agnosai_crew_review_a(a, r, task, agent, result);
     agnosai_task_with_handoff(task, 0);
     _agnosai_crew_note_agent_a(a, result, agent);
     # A hierarchical crew's marks go on before the result is out (ADR 035, ADR 036): its log keeps
@@ -2742,8 +2882,7 @@ fn _agnosai_crew_run_dag(r, out_err): i64 {
         # Every ready task is handed what its dependencies answered (ADR 034), which `completed`
         # holds for each, as a task becomes ready only once all of them have completed.
         for (var h = 0; h < vec_len(ready); h = h + 1) {
-            var ht = vec_get(ready, h);
-            agnosai_task_with_handoff(ht, agnosai_handoff_render_in_a(a, ht, completed, load64(r + AGN_CR_TRACE)));
+            _agnosai_crew_hand_off_a(a, r, vec_get(ready, h), completed);
         }
         var before = vec_len(results);
         _agnosai_crew_run_wave(r, ready, agents, results);
@@ -2974,7 +3113,8 @@ fn agnosai_crew_runner_phase(r): i64 {
 #
 # `{"crew_id", "status", "seq", "tasks": [{"task_id", "status", "agent"}]}`: the spec's tasks in order, then a
 # hierarchical crew's manager task once it has one. `agent` is there once the task has started, as `task_started`
-# names it, and not for a task no agent has (2.8.5). The crew reads `awaiting_approval` while any of
+# names it, and not for a task no agent has (2.8.5). `approval_id` is there while the task awaits a reviewer:
+# what to decide it under (ADR 048). The crew reads `awaiting_approval` while any of
 # its tasks does, as the registry's roll-up says. A runner with no sender has no `seq` to agree
 # with and reads 0. In `a`.
 fn agnosai_crew_runner_snapshot_a(a, r): i64 {
@@ -2989,6 +3129,7 @@ fn _agnosai_crew_runner_snapshot_ended_a(a, r, ended): i64 {
     var n = vec_len(tasks);
     var statuses = alloc_via(a, (n + 1) * 8);
     var ran = alloc_via(a, (n + 1) * 8);
+    var asks = alloc_via(a, (n + 1) * 8);
     var tx = load64(r + AGN_CR_EVENT_TX);
     var seq = 0;
     if (tx != 0) {
@@ -2999,11 +3140,13 @@ fn _agnosai_crew_runner_snapshot_ended_a(a, r, ended): i64 {
     for (var i = 0; i < n; i = i + 1) {
         store64(statuses + i * 8, agnosai_task_status(vec_get(tasks, i)));
         store64(ran + i * 8, agnosai_task_run_by(vec_get(tasks, i)));
+        store64(asks + i * 8, agnosai_task_approval_id(vec_get(tasks, i)));
     }
     var mt = load64(r + AGN_CR_MANAGER_TASK);
     if (mt != 0) {
         store64(statuses + n * 8, agnosai_task_status(mt));
         store64(ran + n * 8, agnosai_task_run_by(mt));
+        store64(asks + n * 8, agnosai_task_approval_id(mt));
     }
     if (tx != 0) { _agnosai_event_sender_unlock(tx); }
 
@@ -3025,6 +3168,9 @@ fn _agnosai_crew_runner_snapshot_ended_a(a, r, ended): i64 {
         var who = load64(ran + j * 8);
         if (who != 0 && status != AGNOSAI_STATUS_PENDING && status != AGNOSAI_STATUS_QUEUED) {
             bayan_json_v_obj_set_a(a, e, str_from_a(a, "agent"), bayan_json_v_str_new_a(a, str_clone_a(a, who)));
+        }
+        if (status == AGNOSAI_STATUS_AWAITING_APPROVAL && load64(asks + j * 8) != 0) {
+            _agnosai_approval_put_id_a(a, e, str_clone_a(a, load64(asks + j * 8)));
         }
         bayan_json_v_arr_push_a(a, list, e);
     }
@@ -3186,21 +3332,21 @@ fn agnosai_crew_runner_run(r, out_err): i64 {
     }
     _agnosai_crew_resume_start(r);
 
-    if (load64(r + AGN_CR_TOOLS) != 0) {
-        # With a log, each call's intent goes in it before the call runs, ahead of the consumer's
-        # journal, which it still asks.
-        var journal = load64(r + AGN_CR_JOURNAL);
-        if (log != 0) { journal = agnosai_crew_log_journal_a(a, log, journal); }
-        var loop = agnosai_tool_loop_new_a(a, load64(r + AGN_CR_TOOLS),
-          journal, load64(r + AGN_CR_AUDIT), load64(r + AGN_CR_CANCELLED),
-          load64(r + AGN_CR_DEADLINE_NS), r + AGN_CR_TIMED_OUT, agnosai_crew_id(spec));
-        # The crew's own limits, which only tighten the process's (ADR 033).
-        var tl = agnosai_crew_tool_limits(spec);
-        if (tl != 0) {
-            agnosai_tool_loop_tighten(loop, load64(tl), load64(tl + 8), load64(tl + 16), load64(tl + 24));
-        }
-        store64(r + AGN_CR_LOOP, loop);
+    # Made with no registry too (2.9.0): a model call's waits read the crew's cancel and its deadline from it.
+    var journal = load64(r + AGN_CR_JOURNAL);
+    # With a log, each call's intent goes in it before the call runs, ahead of the consumer's
+    # journal, which it still asks.
+    if (log != 0 && load64(r + AGN_CR_TOOLS) != 0) { journal = agnosai_crew_log_journal_a(a, log, journal); }
+    var loop = agnosai_tool_loop_new_a(a, load64(r + AGN_CR_TOOLS),
+      journal, load64(r + AGN_CR_AUDIT), load64(r + AGN_CR_CANCELLED),
+      load64(r + AGN_CR_DEADLINE_NS), r + AGN_CR_TIMED_OUT, agnosai_crew_id(spec));
+    # The crew's own limits, which only tighten the process's (ADR 033).
+    var tl = agnosai_crew_tool_limits(spec);
+    if (tl != 0) {
+        agnosai_tool_loop_tighten(loop, load64(tl), load64(tl + 8), load64(tl + 16), load64(tl + 24));
     }
+    if (load64(r + AGN_CR_ASK_OUTSIDE) == 1) { agnosai_tool_loop_with_ask(loop, &_agnosai_crew_ask_calls, r); }
+    store64(r + AGN_CR_LOOP, loop);
 
     var started = 0;
     if (_agnosai_crew_wants_events(r) == 1) {

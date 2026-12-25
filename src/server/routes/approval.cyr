@@ -22,10 +22,11 @@
 # =========================================================================
 
 # The fields `ApprovalSubmission` accepts. serde rejects any other key outright,
-# and the type is `deny_unknown_fields`.
+# and the type is `deny_unknown_fields`. `approval_id` is ours (2.9.0, ADR 048).
 fn _agnosai_route_approval_fields_a(a): i64 {
     var f = agnosai_route_fields_a(a);
     agnosai_route_field_a(a, f, "task_id");
+    agnosai_route_field_a(a, f, "approval_id");
     agnosai_route_field_a(a, f, "decision");
     return f;
 }
@@ -62,8 +63,24 @@ fn agnosai_route_submit_approval_a(a, state, body: Str): i64 {
     }
 
     # `task_id: uuid::Uuid` — serde parses it, so a malformed id is 422 and
-    # never reaches the gate.
+    # never reaches the gate. Or `approval_id`, the event's own word for what is asked (2.9.0, ADR
+    # 048): a task's id for its answer, and one of its own for a tool call. ⚠ **Never both**, as a
+    # caller that names a task and a question it did not ask means one of them by mistake.
+    var by_task = 1;
     var tid_v = bayan_json_v_obj_get_by_cstr(v, "task_id");
+    var aid_v = bayan_json_v_obj_get_by_cstr(v, "approval_id");
+    if (aid_v != 0) {
+        if (tid_v != 0) {
+            return agnosai_route_error_a(a, AGNOSAI_HTTP_UNPROCESSABLE,
+              str_from_a(a, "give task_id or approval_id, not both"));
+        }
+        by_task = 0;
+        tid_v = aid_v;
+        if (bayan_json_v_is_str(aid_v) == 0) {
+            return agnosai_route_error_a(a, AGNOSAI_HTTP_UNPROCESSABLE,
+              str_from_a(a, "approval_id must be a string"));
+        }
+    }
     if (tid_v == 0 || bayan_json_v_is_str(tid_v) == 0) {
         return agnosai_route_error_a(a, AGNOSAI_HTTP_UNPROCESSABLE,
           str_from_a(a, "task_id is required and must be a string"));
@@ -74,8 +91,9 @@ fn agnosai_route_submit_approval_a(a, state, body: Str): i64 {
     # human-in-the-loop gate. `_agnosai_uuid_key_a` carries the reasoning.
     var task_id = _agnosai_uuid_key_a(a, bayan_json_v_str(tid_v));
     if (task_id == 0) {
-        return agnosai_route_error_a(a, AGNOSAI_HTTP_UNPROCESSABLE,
-          str_from_a(a, "task_id is not a valid UUID"));
+        var bad = "approval_id is not a valid UUID";
+        if (by_task == 1) { bad = "task_id is not a valid UUID"; }
+        return agnosai_route_error_a(a, AGNOSAI_HTTP_UNPROCESSABLE, str_from_a(a, bad));
     }
 
     # `decision: ApprovalDecision` — a typed enum, so only the two snake_case
@@ -102,7 +120,7 @@ fn agnosai_route_submit_approval_a(a, state, body: Str): i64 {
     var obj = bayan_json_v_obj_new_a(a);
     bayan_json_v_obj_set_a(a, obj, AGN_JK_DELIVERED, bayan_json_v_bool_new_a(a, delivered));
     bayan_json_v_obj_set_a(a, obj, AGN_JK_MESSAGE,
-      bayan_json_v_str_new_a(a, _agnosai_route_approval_message_a(a, delivered, decision, task_id)));
+      bayan_json_v_str_new_a(a, _agnosai_route_approval_message_a(a, delivered, decision, by_task, task_id)));
     return agnosai_route_json_a(a, HTTP_OK, obj);
 }
 
@@ -126,7 +144,9 @@ fn agnosai_route_submit_approval(state, body: Str): i64 {
 # `#[serde(rename_all = "snake_case")]` governs serialization, while `{:?}`
 # prints the derived `Debug`, which is the variant identifier. Reproduced
 # because the message is wire-visible.
-fn _agnosai_route_approval_message_a(a, delivered, decision, task_id: Str): Str {
+fn _agnosai_route_approval_message_a(a, delivered, decision, by_task, id: Str): Str {
+    var what = " for approval ";
+    if (by_task == 1) { what = " for task "; }
     var sb = str_builder_new_a(a);
     if (delivered == 1) {
         str_builder_add_cstr_a(a, sb, "Decision ");
@@ -135,12 +155,14 @@ fn _agnosai_route_approval_message_a(a, delivered, decision, task_id: Str): Str 
         } else {
             str_builder_add_cstr_a(a, sb, "Rejected");
         }
-        str_builder_add_cstr_a(a, sb, " delivered for task ");
-        str_builder_add_a(a, sb, task_id);
+        str_builder_add_cstr_a(a, sb, " delivered");
+        str_builder_add_cstr_a(a, sb, what);
+        str_builder_add_a(a, sb, id);
         return str_builder_build_a(a, sb);
     }
-    str_builder_add_cstr_a(a, sb, "No pending approval found for task ");
-    str_builder_add_a(a, sb, task_id);
+    str_builder_add_cstr_a(a, sb, "No pending approval found");
+    str_builder_add_cstr_a(a, sb, what);
+    str_builder_add_a(a, sb, id);
     return str_builder_build_a(a, sb);
 }
 
@@ -159,10 +181,11 @@ fn _agnosai_route_approval_message_a(a, delivered, decision, task_id: Str): Str 
 # appends is defensive — it is the message length, not the call site, that
 # decides which one allocates, and the length is not this function's to fix.
 fn _agnosai_route_approval_message(delivered, decision, task_id: Str): Str {
-    return _agnosai_route_approval_message_a(default_alloc(), delivered, decision, task_id);
+    return _agnosai_route_approval_message_a(default_alloc(), delivered, decision, 1, task_id);
 }
 
-# `GET /api/v1/approvals` — the task ids currently awaiting a decision.
+# `GET /api/v1/approvals` — what currently awaits a decision, by id: a task's for its answer, and an
+# `approval_id` for a tool call (ADR 048), whose event and whose crew's snapshot say which task's it is.
 #
 # `[]` when none are pending, not `null` — the oracle's `Vec<Uuid>` and its
 # `list_pending_empty` test.
@@ -178,8 +201,7 @@ fn agnosai_route_list_pending_a(a, state): i64 {
 
 # Global-allocator form of `agnosai_route_list_pending_a`.
 #
-# The gate's snapshot vec, the array, and a value node per pending id — the
-# whole reply, since the ids themselves are borrowed from the gate.
+# The gate's snapshot, ids included, the array, and a value node per pending id.
 fn agnosai_route_list_pending(state): i64 {
     return agnosai_route_list_pending_a(default_alloc(), state);
 }

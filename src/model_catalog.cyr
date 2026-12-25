@@ -26,12 +26,9 @@
 # the bytes it already holds keeps nothing: what is retained is one catalog per change at hoosh, and
 # hoosh changes its list at most at a refresh (six hours by default) or a reload.
 #
-# ⚠ **A re-read is rationed, and not for agnosai's sake.** hoosh's heap never frees either, and it
-# keeps about 1.7 KB per entry per `GET /v1/models/catalog` (15.4 KB at 9 entries, measured on hoosh
-# 2.10.1 over 3000 GETs), so one per refused task would let a caller grow the gateway without bound
-# by naming models. `_AGN_CAT_REREAD_MS` bounds that. A task inside the interval still selects again,
-# from what the last read found, which is what lets the rest of a crew follow the first task that
-# looked.
+# A re-read is not rationed (2.9.0). One was, to a minute, while hoosh kept 1.7 KB of every entry for good
+# each time its list was asked for. Since 2.10.2 it holds the body it answers with, so a GET costs it
+# nothing it keeps, and it costs a task that has already failed one short exchange.
 #
 # A slot's mutex covers its read and nothing else, so a dead gateway holds up nobody on another. A
 # read that fails leaves the catalog it found in place: a blip must not empty what a crew can pick
@@ -54,7 +51,7 @@ enum AgnosaiModelReasoning {
     AGNOSAI_REASONING_EFFORT = 2;
 }
 
-# The tier hoosh gives a model, in its own four words (hoosh 2.10.2, its ADR 012 addendum), or
+# The tier hoosh gives a model, in its own four words (its ADR 012 addendum), or
 # undeclared when nobody said. hoosh's table holds one per model it knows, and an operator's
 # `[[models]]` can set one. These are hoosh's, not agnosai's three: `_agnosai_model_class_rank` says
 # which of them each of agnosai's tiers takes.
@@ -66,9 +63,11 @@ enum AgnosaiHooshTier {
     AGNOSAI_HOOSH_TIER_REASONING = 4;
 }
 
-# What a model is for, as hoosh's `kind` says (hoosh 2.10.2), or undeclared when nobody said. Any word
-# but `chat` says the model is not one: hoosh writes `chat` for a model that does both, as the failure
-# it prevents is an embedder sent to chat, so a word it adds later can only mean "not chat".
+# What a model is for, as hoosh's `kind` says, or undeclared when nobody said. Any word but `chat` says
+# the model is not one: hoosh writes `chat` for a model that does both, as the failure it prevents is an
+# embedder sent to chat, so a word it adds later can only mean "not chat".
+#
+# Undeclared is not chat for certain: `_agnosai_model_is_chat` has the last word on those.
 enum AgnosaiModelKind {
     AGNOSAI_MODEL_KIND_UNDECLARED = 0;
     AGNOSAI_MODEL_KIND_CHAT = 1;
@@ -107,9 +106,8 @@ enum AgnosaiModelCatalogOff {
 # How many picks a catalog holds per answer to "does the task use tools".
 var _AGN_CAT_TIERS = 3;
 
-# Slot heap layout — 64 bytes. `READS` counts attempts, and is what a waiter compares. `LAST` says how
-# the last one went: an HTTP status, a negative sandhi error kind, or `_AGN_CAT_UNREADABLE`. `READ_NS`
-# is when it finished, for `agnosai_model_catalog_reread`.
+# Slot heap layout — 56 bytes. `READS` counts attempts, and is what a waiter compares. `LAST` says how
+# the last one went: an HTTP status, a negative sandhi error kind, or `_AGN_CAT_UNREADABLE`.
 enum AgnosaiCatalogSlotOff {
     AGN_MS_NEXT = 0;
     AGN_MS_BASE_URL = 8;
@@ -118,27 +116,22 @@ enum AgnosaiCatalogSlotOff {
     AGN_MS_CATALOG = 32;
     AGN_MS_READS = 40;
     AGN_MS_LAST = 48;
-    AGN_MS_READ_NS = 56;
-    AGN_MS_SIZE = 64;
+    AGN_MS_SIZE = 56;
 }
 
 # A 2xx whose body is no model list. Below every negative sandhi error kind.
 var _AGN_CAT_UNREADABLE = 0 - 1000;
 
-# The first arena size a slot reads in. ⚠ sandhi sizes its receive buffer to the response cap before a
-# byte arrives, so the first live read chains `AGNOSAI_HOOSH_GET_MAX_BYTES` onto this for the life of
-# the gateway's slot. That is address space, as only the pages a list reaches are touched.
+# The first arena size a slot reads in. It grows to what the gateway's list takes and keeps that for the
+# life of the slot: sandhi's receive buffer grows with the answer since 1.14.0, up to
+# `AGNOSAI_HOOSH_GET_MAX_BYTES`, where it took all of that before a byte arrived.
 var _AGN_CAT_ARENA_BYTES = 65536;
-
-# How long a refused selection waits for the list to be asked again, in ms. See the module header.
-var _AGN_CAT_REREAD_MS = 60000;
 
 var _AGN_CAT_SLOTS = 0;
 var _AGN_CAT_SLOTS_LOCK = mutex_new();
 
-# The paths, minted once: a read is rare, and these outlive every one of them.
+# The path, minted once: a read is rare, and this outlives every one of them.
 var _AGN_CAT_CATALOG_PATH = agnosai_hoosh_catalog_path();
-var _AGN_CAT_MODELS_PATH = agnosai_hoosh_models_path();
 
 # The operator's model for each tier, or 0.
 var _AGN_MODEL_OVERRIDE_FAST = 0;
@@ -175,9 +168,9 @@ fn agnosai_model_set_tier_override(tier, model: Str): i64 {
 }
 
 # Whether `id` is worth keeping: at most 255 bytes of printable ASCII with no space, quote or
-# backslash. hoosh's `catalog_id_ok`, which a list from `/v1/models` has not been through, or one from
-# a gateway that is not hoosh. An id goes in a log line and a consumer's terminal, and one that fails
-# this is dropped rather than repaired, as no provider in use issues one.
+# backslash. hoosh's `catalog_id_ok`, which a list from a gateway that is not hoosh has not been
+# through. An id goes in a log line and a consumer's terminal, and one that fails this is dropped
+# rather than repaired, as no provider in use issues one.
 fn _agnosai_model_id_ok(id: Str): i64 {
     var n = str_len(id);
     if (n == 0 || n > 255) { return 0; }
@@ -190,22 +183,14 @@ fn _agnosai_model_id_ok(id: Str): i64 {
     return 1;
 }
 
-# Have a re-read ask the gateway at most once per `ms`, 0 for every time. Process-wide.
-# ⚠ **Call at start-up, before any crew runs**: it is read without a lock.
-fn agnosai_model_catalog_set_reread_ms(ms): i64 {
-    _AGN_CAT_REREAD_MS = ms;
-    return 0;
-}
-
-# Whether `id` is a chat model, as far as its name can say.
+# Whether `id` is a chat model, as far as its name can say, for an entry with no `kind`.
 #
-# ⚠ **Not a way of choosing models, and the one list of names here.** It is read only for an entry
-# with no `kind`, which since hoosh 2.10.2 is an entry these words already cleared: hoosh drops them
-# from an OpenAI-compatible list (`catalog_openai_nonchat`, the same twelve words) and writes a `kind`
-# for a match on every other list. So on hoosh 2.10.2 or newer this agrees with what hoosh said, and it
-# stays for an older gateway, whose Ollama tags and compiled table reach the catalog unfiltered: a box
-# with `nomic-embed-text` pulled would otherwise answer Fast with it. A word here can only keep an id
-# from standing for a tier. An agent can still name one, and it is still listed.
+# ⚠ **Not a way of choosing models, and the one list of names here.** hoosh looks for the same twelve
+# words and gives what they match a `kind`, or leaves it out. ⚠ **It compares them case for case (3.0.1),
+# and this does not**: `Qwen/Qwen3-Embedding-0.6B`, on a vLLM server hoosh reads its list from, comes with
+# no `kind`, no tier and a price of 0. Without this it was every tier's answer, listed before the
+# server's chat model. A word here can only keep an id from standing for a tier: an agent can still name
+# one, and it is still listed.
 fn _agnosai_model_is_chat(id: Str): i64 {
     if (agnosai_str_contains_ci_cstr(id, "embed") == 1) { return 0; }
     if (agnosai_str_contains_ci_cstr(id, "whisper") == 1) { return 0; }
@@ -319,7 +304,7 @@ fn _agnosai_model_entry_of(v): i64 {
     store64(e + AGN_ME_TOOLS, _agnosai_model_tools_of(caps));
     var kind = _agnosai_model_kind_of(v);
     store64(e + AGN_ME_KIND, kind);
-    # hoosh's word when it gave one. The words are for a gateway that gives none (see `_is_chat`).
+    # hoosh's word when it gave one.
     if (kind == AGNOSAI_MODEL_KIND_UNDECLARED) {
         store64(e + AGN_ME_CHAT, _agnosai_model_is_chat(id));
     } elif (kind == AGNOSAI_MODEL_KIND_CHAT) {
@@ -411,10 +396,9 @@ fn _agnosai_model_pick_tiered(entries, tier, tools, paid): i64 {
 #
 # **The ladder is the paid models the task can send.** A price of 0 says local, not cheap and good, so
 # a free model is on the ladder only when nothing usable is paid. An unpriced one is a spend nobody
-# can state. Usable is a chat model, and for a task with tools one hoosh does not say takes none
-# (`gpt-6-astra` on Chat Completions).
+# can state. Usable is a chat model, and for a task with tools one hoosh does not say takes none.
 #
-# **Where hoosh gives a tier (2.10.2), it decides**, by `_agnosai_model_pick_tiered`. Otherwise the
+# **Where hoosh gives a tier, it decides**, by `_agnosai_model_pick_tiered`. Otherwise the
 # price rule below, which ADR 030 has the why of, as every step of it was a wrong answer on a real
 # price list first:
 #
@@ -488,8 +472,7 @@ fn _agnosai_model_pick_a(a, entries, tier, tools): i64 {
 }
 
 # A catalog from a list body, on the global heap, or 0 when the body is not one. `a` holds the parse
-# tree, and the caller resets it. `/v1/models` is the same shape with `id` and `owned_by` alone, so
-# an older gateway's list parses here too, with no prices and no tier to tell apart.
+# tree, and the caller resets it.
 fn agnosai_model_catalog_parse_a(a, body: Str): i64 {
     var data = agnosai_hoosh_extract_models_a(a, body);
     if (data == 0) { return 0; }
@@ -626,7 +609,6 @@ fn _agnosai_model_slot(client): i64 {
         store64(s + AGN_MS_CATALOG, 0);
         store64(s + AGN_MS_READS, 0);
         store64(s + AGN_MS_LAST, 0);
-        store64(s + AGN_MS_READ_NS, 0);
         atomic_fence();
         atomic_store(&_AGN_CAT_SLOTS, s);
     }
@@ -706,9 +688,9 @@ fn _agnosai_model_log_read_a(a, slot, catalog): i64 {
 # would then read in turn, and with nothing listening that is a queue of timeouts. A thread that
 # waited takes what the read it waited for found, whichever way it went.
 #
-# `/v1/models` only on a 404: any other failure is a gateway that has the catalog and is not giving
-# it, and an older list in its place would quietly lose the prices. A 2xx whose bytes are the ones
-# held keeps nothing (see the module header).
+# A 404 is a failure like any other (2.9.0): hoosh 3.0 has the catalog, so what answers one is not a
+# hoosh, or is one behind a base URL that is wrong, and its plain model list has no prices, tiers or
+# kinds to choose by. A 2xx whose bytes are the ones held keeps nothing (see the module header).
 fn _agnosai_model_read(client, slot, seen): i64 {
     var body: i64[1];
     store64(&body, 0);
@@ -728,12 +710,6 @@ fn _agnosai_model_read(client, slot, seen): i64 {
     var fresh = 0;
     if (a != 0) {
         last = _agnosai_model_get(client, a, _AGN_CAT_CATALOG_PATH, &body);
-        if (last == 404) {
-            # The first answer is not needed, and sandhi would size a second buffer past it.
-            reset_via(a);
-            last = _agnosai_model_get(client, a, _AGN_CAT_MODELS_PATH, &body);
-        }
-
         if (last >= 200 && last < 300) {
             var held = atomic_load(slot + AGN_MS_CATALOG);
             var same = 0;
@@ -752,7 +728,6 @@ fn _agnosai_model_read(client, slot, seen): i64 {
     }
 
     store64(slot + AGN_MS_LAST, last);
-    store64(slot + AGN_MS_READ_NS, clock_now_ns());
     if (a != 0 && (fresh != 0 || last < 200 || last >= 300)) {
         _agnosai_model_log_read_a(a, slot, fresh);
     }
@@ -763,21 +738,17 @@ fn _agnosai_model_read(client, slot, seen): i64 {
     return 0;
 }
 
-# Read the gateway's list again, for a selection the gateway refused, unless it was read within
-# `_AGN_CAT_REREAD_MS`. Keeps what it holds if it cannot.
+# Read the gateway's list again, for a selection the gateway refused. Keeps what it holds if it
+# cannot. One that finds a read in flight takes what that read finds.
 fn agnosai_model_catalog_reread(client): i64 {
     var slot = _agnosai_model_slot(client);
-    var at = atomic_load(slot + AGN_MS_READ_NS);
-    if (at != 0) {
-        if ((clock_now_ns() - at) / 1000000 < _AGN_CAT_REREAD_MS) { return 0; }
-    }
     return _agnosai_model_read(client, slot, atomic_load(slot + AGN_MS_READS));
 }
 
 # The catalog of `client`'s gateway, read if it never was, or 0. Reads once whatever happens, as a
 # caller here has an answer without one: only a selection that failed goes back. The count is looked
 # at before the lock as well as under it, so a task naming its own model does not wait out a read in
-# flight, up to two GETs' ceilings, to learn what it would have done anyway.
+# flight, up to a GET's ceiling, to learn what it would have done anyway.
 fn agnosai_model_catalog_of(client): i64 {
     var slot = _agnosai_model_slot(client);
     var c = atomic_load(slot + AGN_MS_CATALOG);
@@ -794,15 +765,6 @@ fn agnosai_model_catalog_listed(client, model: Str): i64 {
     if (c == 0) { return 0; }
     if (agnosai_model_catalog_find(c, model) != 0) { return 1; }
     return 0;
-}
-
-# Who owns `model` on `client`'s gateway, in hoosh's spelling, or 0. The Str lasts the process.
-fn agnosai_model_catalog_owner(client, model: Str): i64 {
-    var c = agnosai_model_catalog_of(client);
-    if (c == 0) { return 0; }
-    var e = agnosai_model_catalog_find(c, model);
-    if (e == 0) { return 0; }
-    return load64(e + AGN_ME_OWNED_BY);
 }
 
 # Why no model could be chosen, in `a`.
@@ -849,10 +811,8 @@ fn agnosai_model_for_tier_a(a, client, tier, out_model): i64 {
 # else the catalog's. Returns 0 with the id through `out_model`, or the reason there is none, in `a`.
 #
 # A selection with nothing to pick is the failure that reads again, so a gateway that was down for the
-# last crew is asked for this one. ⚠ **Except where only the tools rule it out**: a list that has
-# chat models and none that takes tools changes only when hoosh's does, and every task of an agent
-# with tools would ask. That case reads at the ration's pace (`agnosai_model_catalog_reread`). The
-# operator's word is not checked for tools, as it is not checked for anything.
+# last crew is asked for this one, and one whose list had no model that takes tools is asked for the
+# next task with tools. The operator's word is not checked for tools, as it is not checked for anything.
 #
 # Allocates nothing on the way to an answer, and the id lasts the process, so nothing that keeps it
 # needs a copy.
@@ -868,12 +828,7 @@ fn agnosai_model_for_tier_tools_a(a, client, tier, tools, out_model): i64 {
     var seen = atomic_load(slot + AGN_MS_READS);
     var pick = _agnosai_model_slot_pick(slot, tier, tools);
     if (pick == 0) {
-        # A model for a task with no tools says it is the tools that rule the list out.
-        if (_agnosai_model_slot_pick(slot, tier, 0) != 0) {
-            agnosai_model_catalog_reread(client);
-        } else {
-            _agnosai_model_read(client, slot, seen);
-        }
+        _agnosai_model_read(client, slot, seen);
         pick = _agnosai_model_slot_pick(slot, tier, tools);
     }
     if (pick == 0) { return _agnosai_model_no_catalog_a(a, slot, tier, tools); }

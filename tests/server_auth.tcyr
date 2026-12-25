@@ -40,6 +40,7 @@ include "src/server/prometheus.cyr"
 include "src/server/auth.cyr"
 include "tests/test_helpers.cyr"
 include "tests/server_auth_vectors.cyr"
+include "tests/test_log.cyr"
 
 # base64url-encode, no padding — the JWT segment encoding. Only used to build
 # an oversized header for the pre-auth allocation bound below; every token the
@@ -631,7 +632,7 @@ fn _t_jwt_claim_types(): i64 {
 }
 
 # sigil enforces no minimum modulus — it checks only that the signature width
-# matches, that the modulus fits 512 bytes, and that it is odd. The oracle
+# matches, that the modulus fits 1,024 bytes, and that it is odd. The oracle
 # verifies through ring's `RSA_PKCS1_2048_8192_SHA256`, which refuses anything
 # under 2048 bits. Without an explicit floor a 512-bit key was accepted here
 # and its tokens verified.
@@ -646,6 +647,199 @@ fn _t_jwt_weak_key_refused(): i64 {
       "a token signed with a 512-bit key does not authenticate");
     assert(_t_jwt_check(c, _t_jwt_weak_key_token()) != HTTP_OK,
       "...and above all is never a 200");
+    return 0;
+}
+
+# --- Keys over 2048 bits (2.9.0) -----------------------------------------
+#
+# 8192 bits is the most sigil verifies, and 1,024 bytes fill the signature's buffer to its last one, so
+# a key of that width is where a bound that is out by one shows.
+
+# A JWT config over `pem`, with the vectors' issuer and audience.
+fn _t_jwt_cfg_over(pem: Str): i64 {
+    var j = agnosai_jwt_config_new(pem);
+    agnosai_jwt_config_with_issuer(j, str_from("test-issuer"));
+    agnosai_jwt_config_with_audience(j, str_from("agnosai"));
+    return agnosai_auth_config_with_jwt(j);
+}
+
+# Whether the refusal of `j`'s key says `want`.
+fn _t_jwt_refused_for(j, want): i64 {
+    if (agnosai_jwt_config_prepare(j) != 0) { return 0; }
+    var why = agnosai_jwt_config_refusal(j);
+    if (why == 0) { return 0; }
+    return str_contains(str_from(why), str_from(want));
+}
+
+# `t` with the character `back` from its end replaced: by `A`, or `B` when it is one.
+fn _t_jwt_altered(t: Str, back): Str {
+    var n = str_len(t);
+    var at = n - back;
+    var to = "A";
+    if ((load8(str_data(t) + at) & 255) == 65) { to = "B"; }
+    return str_cat(str_cat(str_sub(t, 0, at), str_from(to)), str_sub(t, at + 1, n - at - 1));
+}
+
+# One key's width, from its token accepted to every way its signature can be wrong.
+fn _t_jwt_width(name, pem: Str, bytes, token: Str): i64 {
+    var c = _t_jwt_cfg_over(pem);
+    var j = agnosai_auth_config_jwt(c);
+    assert_eq(agnosai_jwt_config_prepare(j), 1, name);
+    assert_eq(agnosai_jwt_config_modulus_len(j), bytes, "...at its own width");
+    assert_eq(agnosai_jwt_config_refusal(j), 0, "...with nothing to say against it");
+    assert_eq(_t_jwt_check(c, token), HTTP_OK, "...and a token it signed is accepted");
+
+    # The signature's first character, one in its middle, and one near its end. The last holds bits a
+    # decoder has to find zero, so it is the one before that.
+    var sig_chars = (bytes * 4 + 2) / 3;
+    assert_eq(_t_jwt_check(c, _t_jwt_altered(token, sig_chars)), HTTP_UNAUTHORIZED, "altered at its start, it is not");
+    assert_eq(_t_jwt_check(c, _t_jwt_altered(token, sig_chars / 2)), HTTP_UNAUTHORIZED, "nor in its middle");
+    assert_eq(_t_jwt_check(c, _t_jwt_altered(token, 3)), HTTP_UNAUTHORIZED, "nor at its end");
+
+    # A byte short and a byte long, each one that decodes, so that its length is what refuses it. A last
+    # character of `A` leaves the spare bits zero, as a decoder has to find them.
+    var n = str_len(token);
+    var cut = str_sub(token, 0, n - 2);
+    if (bytes % 3 != 1) { cut = str_cat(cut, str_from("A")); }
+    var more = str_cat(token, str_from("A"));
+    if (bytes % 3 == 0) { more = str_cat(token, str_from("AA")); }
+    var out[1100];
+    var d = n - sig_chars;
+    assert_eq(_agnosai_auth_b64u_decode(str_data(cut) + d, str_len(cut) - d, &out, 1100), bytes - 1,
+      "a signature a byte short decodes");
+    assert_eq(_t_jwt_check(c, cut), HTTP_UNAUTHORIZED, "...and is refused");
+    assert_eq(_agnosai_auth_b64u_decode(str_data(more) + d, str_len(more) - d, &out, 1100), bytes + 1,
+      "one a byte long decodes");
+    assert_eq(_t_jwt_check(c, more), HTTP_UNAUTHORIZED, "...and is refused");
+
+    # Claims the signature does not cover.
+    var other = _t_jwt_tampered_payload();
+    var body = str_sub(other, 0, str_len(other) - 342);
+    assert_eq(_t_jwt_check(c, str_cat(body, str_sub(token, d, sig_chars))), HTTP_UNAUTHORIZED,
+      "nor are other claims under its signature");
+    # Every bit set: not below the modulus, so refused without the exponentiation.
+    var ff = alloc(bytes);
+    memset(ff, 255, bytes);
+    assert_eq(_t_jwt_check(c, str_cat(str_sub(token, 0, d), _t_b64u(str_new(ff, bytes)))), HTTP_UNAUTHORIZED,
+      "nor a signature past the modulus");
+    return 0;
+}
+
+fn _t_jwt_wide_keys(): i64 {
+    _t_jwt_width("a 4096-bit key is read", _t_jwt_4096_pubkey_pem(), 512, _t_jwt_4096_token());
+    _t_jwt_width("a 6144-bit key is read", _t_jwt_6144_pubkey_pem(), 768, _t_jwt_6144_token());
+    _t_jwt_width("an 8192-bit key is read", _t_jwt_8192_pubkey_pem(), 1024, _t_jwt_8192_token());
+
+    # A token from a key of another width, either way round. All four carry the same claims.
+    var c2 = _t_jwt_cfg();
+    assert_eq(_t_jwt_check(c2, _t_jwt_4096_token()), HTTP_UNAUTHORIZED, "a 4096-bit key's token, a 2048-bit key");
+    assert_eq(_t_jwt_check(c2, _t_jwt_8192_token()), HTTP_UNAUTHORIZED, "an 8192-bit key's token, a 2048-bit key");
+    var c8 = _t_jwt_cfg_over(_t_jwt_8192_pubkey_pem());
+    assert_eq(_t_jwt_check(c8, _t_jwt_valid()), HTTP_UNAUTHORIZED, "a 2048-bit key's token, an 8192-bit key");
+    assert_eq(_t_jwt_check(c8, _t_jwt_6144_token()), HTTP_UNAUTHORIZED, "a 6144-bit key's token, an 8192-bit key");
+    return 0;
+}
+
+# A PKCS#1 public key whose modulus is `bytes` of 0x55, which stands in for one too wide to be worth
+# making. No byte of it encodes to a character base64 and base64url differ on.
+fn _t_jwt_wide_pem(bytes): Str {
+    var der = alloc(bytes + 16);
+    store8(der + 0, 0x30);
+    store8(der + 1, 0x82);
+    store8(der + 2, (bytes + 7) >> 8);
+    store8(der + 3, (bytes + 7) & 255);
+    store8(der + 4, 0x02);
+    store8(der + 5, 0x82);
+    store8(der + 6, bytes >> 8);
+    store8(der + 7, bytes & 255);
+    memset(der + 8, 0x55, bytes);
+    store8(der + 8 + bytes, 0x02);
+    store8(der + 9 + bytes, 0x01);
+    store8(der + 10 + bytes, 0x03);
+    var body = _t_b64u(str_new(der, bytes + 11));
+    var pad = "";
+    if (str_len(body) % 4 == 2) { pad = "=="; }
+    if (str_len(body) % 4 == 3) { pad = "="; }
+    return str_cat(str_cat(str_cat(str_from("-----BEGIN RSA PUBLIC KEY-----\n"), body), str_from(pad)),
+      str_from("\n-----END RSA PUBLIC KEY-----\n"));
+}
+
+# A key too wide is refused when the server starts, in words that say so, and not at the first request.
+fn _t_jwt_width_refusals(): i64 {
+    var over = agnosai_jwt_config_new(_t_jwt_8193_pubkey_pem());
+    assert_eq(_t_jwt_refused_for(over, "at most 8192 bits"), 1, "a key one bit over 8192 is refused, and why");
+    assert_eq(_t_jwt_check(agnosai_auth_config_with_jwt(over), _t_jwt_8192_token()), HTTP_INTERNAL,
+      "and what reaches it is the server's fault");
+    # The reading itself, at the widest it takes, one byte over it, and twice as wide.
+    assert_eq(agnosai_jwt_config_prepare(agnosai_jwt_config_new(_t_jwt_wide_pem(1024))), 1, "1,024 bytes are read");
+    assert_eq(_t_jwt_refused_for(agnosai_jwt_config_new(_t_jwt_wide_pem(1025)), "at most 8192 bits"), 1,
+      "1,025 are not");
+    assert_eq(_t_jwt_refused_for(agnosai_jwt_config_new(_t_jwt_wide_pem(2048)), "at most 8192 bits"), 1,
+      "and a 16384-bit key is refused for its width, not as a PEM that cannot be read");
+
+    # sigil's certificate parser stops at 4096 bits, and refuses the certificate whole.
+    var cert = _t_jwt_cfg_over(_t_jwt_4096_cert_pem());
+    assert_eq(agnosai_jwt_config_prepare(agnosai_auth_config_jwt(cert)), 1, "a 4096-bit key's certificate is read");
+    assert_eq(_t_jwt_check(cert, _t_jwt_4096_token()), HTTP_OK, "and a token its key signed is accepted");
+    assert_eq(_t_jwt_refused_for(agnosai_jwt_config_new(_t_jwt_4097_cert_pem()), "over 4096 bits"), 1,
+      "one bit more in a certificate is refused, and why");
+
+    # The other reasons, each its own.
+    assert_eq(_t_jwt_refused_for(agnosai_jwt_config_new(str_from("not a pem at all")), "can be read"), 1,
+      "no PEM at all says so");
+    assert_eq(_t_jwt_refused_for(agnosai_jwt_config_new(_t_jwt_ec_cert_pem()), "not RSA"), 1,
+      "a certificate whose key is not RSA says so");
+    assert_eq(_t_jwt_refused_for(agnosai_jwt_config_new(_t_jwt_weak_pubkey_pem()), "under 2048 bits"), 1,
+      "a key under the floor says so");
+    assert_eq(_t_jwt_refused_for(agnosai_jwt_config_new(_t_jwt_small_cert_pem()), "under 2048 bits"), 1,
+      "and so does a certificate's");
+    assert_eq(agnosai_jwt_config_refusal(agnosai_jwt_config_new(_t_jwt_pubkey_pem())), 0,
+      "a config not prepared yet has no reason");
+    return 0;
+}
+
+# `a`, then enough of `c` that the whole is `n` bytes with `z` at its end.
+fn _t_fill(a, c, z, n): Str {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, a);
+    for (var i = strlen(a) + strlen(z); i < n; i = i + 1) { str_builder_putc(sb, c); }
+    str_builder_add_cstr(sb, z);
+    return str_builder_build(sb);
+}
+
+# The longest token there can be: header, claims and signature each at its bound, so every buffer on the
+# path is filled to its last byte. A longer one is refused before it is read.
+fn _t_jwt_longest_token(): i64 {
+    var c = _t_jwt_cfg_over(_t_jwt_8192_pubkey_pem());
+    var sb = str_builder_new();
+    str_builder_add_str(sb, _t_b64u(_t_fill("{\"alg\":\"RS256\",\"kid\":\"", 107, "\"}", 1024)));
+    str_builder_add_cstr(sb, ".");
+    str_builder_add_str(sb, _t_b64u(
+        _t_fill("{\"aud\":\"agnosai\",\"exp\":253402300799,\"iss\":\"test-issuer\",\"sub\":\"", 115, "\"}",
+          4096)));
+    str_builder_add_cstr(sb, ".");
+    str_builder_add_str(sb, _t_jwt_8192_longest_sig());
+    var t = str_builder_build(sb);
+    assert_eq(str_len(t), 8196, "header, claims and signature at their bounds come to 8,196 characters");
+    assert_eq(AGNOSAI_JWT_MAX_TOKEN, 8196, "which is what the limit says");
+    assert_eq(_t_jwt_check(c, t), HTTP_OK, "and that token is accepted");
+    # The length is asked before the key is looked at, so a broken key tells the two apart: 500 for a
+    # token that reaches it, 401 for one that does not.
+    var bad = agnosai_auth_config_with_jwt(agnosai_jwt_config_new(str_from("nope")));
+    assert_eq(_t_jwt_check(bad, t), HTTP_INTERNAL, "a token at the limit is looked at");
+    assert_eq(_t_jwt_check(bad, str_cat(t, str_from("A"))), HTTP_UNAUTHORIZED, "one character more is not");
+    # What each says in the log, for whoever has to find out why.
+    _tl_start(SK_WARN);
+    _t_jwt_check(bad, t);
+    _t_jwt_check(c, str_cat(t, str_from("A")));
+    _tl_stop();
+    _tl_saw("auth misconfigured reason=no PEM public key or certificate in it can be read",
+      "a broken key's reason is on the line of the request it refuses");
+    _tl_saw("auth rejected reason=jwt too long", "and a token past the limit says so");
+    # A shared secret has no such limit.
+    var long = _t_fill("", 97, "", 9000);
+    assert_eq(agnosai_auth_check(agnosai_auth_config_with_secret(long), 1, _t_bearer(long)), HTTP_OK,
+      "and a long shared secret is no JWT");
     return 0;
 }
 
@@ -667,6 +861,44 @@ fn _t_jwt_bad_key_failure_is_memoized(): i64 {
     }
     var per = (alloc_used() - before) / 64;
     assert(per < 256, "a broken key is decided once, not re-parsed per request");
+    return 0;
+}
+
+# **An accepted request leaves nothing on the heap that is never freed** (2.9.0). Its token's copy, and the trees
+# its header and claims are parsed into, went there: every request of a server that runs for months. A caller with
+# an arena hands it over, as both of the server's do.
+fn _t_check_in_an_arena_keeps_nothing(): i64 {
+    var jwt = agnosai_auth_config_with_jwt(agnosai_jwt_config_new(_t_jwt_pubkey_pem()));
+    var sec = agnosai_auth_config_with_secret(str_from("my-secret"));
+    var bearer = _t_bearer(_t_jwt_valid());
+    var shown = _t_bearer(str_from("my-secret"));
+    var a = arena_allocator_growable(65536);
+    # Once first: the key is prepared on the first check, and kept.
+    assert_eq(agnosai_auth_check_at_a(a, jwt, 1, bearer, 1700000000), HTTP_OK, "a good token in an arena");
+    assert_eq(agnosai_auth_check_a(a, sec, 1, shown), HTTP_OK, "a good secret in an arena");
+    reset_via(a);
+
+    var before = alloc_used();
+    for (var i = 0; i < 16; i = i + 1) {
+        agnosai_auth_check_at_a(a, jwt, 1, bearer, 1700000000);
+        agnosai_auth_check_a(a, sec, 1, shown);
+        reset_via(a);
+    }
+    assert_eq(alloc_used() - before, 0, "16 more of each leave nothing on the global heap");
+
+    # And it is as strict there.
+    assert_eq(agnosai_auth_check_at_a(a, jwt, 1, _t_bearer(_t_jwt_expired()), 1700000000), HTTP_UNAUTHORIZED,
+      "an expired token in an arena");
+    assert_eq(agnosai_auth_check_a(a, sec, 1, _t_bearer(str_from("my-secreT"))), HTTP_UNAUTHORIZED,
+      "a bad secret in an arena");
+    assert_eq(agnosai_auth_check_clocked_a(a, jwt, 1, bearer, 0), HTTP_INTERNAL, "a clock that cannot be read");
+    assert_eq(agnosai_auth_check_clocked_a(a, jwt, 1, bearer, 1700000000), HTTP_OK, "and one that can");
+
+    # The token itself is the arena's too.
+    reset_via(a);
+    var token = agnosai_auth_bearer_token_a(a, shown);
+    assert(str_eq(token, str_from("my-secret")) == 1, "the token is read into the arena");
+    assert_eq(agnosai_auth_bearer_token_a(a, str_from("Basic abc")), 0, "and another scheme has none");
     return 0;
 }
 
@@ -798,6 +1030,10 @@ fn main(): i64 {
     _t_jwt_exp_range_guard();
     _t_jwt_claim_types();
     _t_jwt_weak_key_refused();
+    _t_jwt_wide_keys();
+    _t_jwt_width_refusals();
+    _t_jwt_longest_token();
+    _t_check_in_an_arena_keeps_nothing();
     _t_jwt_bad_key_failure_is_memoized();
     _t_jwt_zero_clock_does_not_disable_expiry();
     _t_jwt_preauth_allocation_is_bounded();

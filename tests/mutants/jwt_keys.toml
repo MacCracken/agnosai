@@ -1,0 +1,165 @@
+# What 2.9.0 broke on purpose in reading and using an RSA key of up to 8192 bits (`src/server/auth.cyr`): each bound by
+# one and by the size it was before, a buffer that parts from its bound, and what a refused key says. Run with
+# `scripts/mutants.py tests/mutants/jwt_keys.toml`.
+
+[[mutant]]
+name = "width: 4096 bits are the most, as through 2.8.7"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''const AGNOSAI_JWT_MAX_MODULUS = 1024;'''
+new = '''const AGNOSAI_JWT_MAX_MODULUS = 512;'''
+
+[[mutant]]
+name = "width: a byte under 8192 bits is the most"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''const AGNOSAI_JWT_MAX_MODULUS = 1024;'''
+new = '''const AGNOSAI_JWT_MAX_MODULUS = 1023;'''
+
+[[mutant]]
+name = "width: there is no least"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''    if (nlen < AGNOSAI_JWT_MIN_MODULUS) {'''
+new = '''    if (nlen < 1) {'''
+
+[[mutant]]
+name = "buffer: a key's DER has the room it had through 2.8.7"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''const _AGNOSAI_JWT_KEY_DER = 4096;'''
+new = '''const _AGNOSAI_JWT_KEY_DER = 1024;'''
+
+[[mutant]]
+name = "buffer: a key too wide is not told from a bad PEM"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''const _AGNOSAI_JWT_KEY_DER = 4096;'''
+new = '''const _AGNOSAI_JWT_KEY_DER = 2048;'''
+
+[[mutant]]
+name = "buffer: a certificate's DER has no room for a 4096-bit key's"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''const _AGNOSAI_JWT_CERT_DER = 8192;'''
+new = '''const _AGNOSAI_JWT_CERT_DER = 1024;'''
+
+[[mutant]]
+name = "buffer: the modulus is kept in half its room"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''    var nbuf = alloc(AGNOSAI_JWT_MAX_MODULUS);'''
+new = '''    var nbuf = alloc(512);'''
+
+[[mutant]]
+name = "buffer: the signature's parts from its bound"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''&sbuf, AGNOSAI_JWT_MAX_MODULUS);'''
+new = '''&sbuf, 512);'''
+
+[[mutant]]
+name = "buffer: the signature's is half its bound"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''    var sbuf[AGNOSAI_JWT_MAX_MODULUS];'''
+new = '''    var sbuf[512];'''
+
+[[mutant]]
+name = "decode: a segment that fills its buffer is refused"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''    if (out_len > out_max) { return 0 - 1; }'''
+new = '''    if (out_len >= out_max) { return 0 - 1; }'''
+
+[[mutant]]
+name = "decode: a segment may pass its buffer by one"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''    if (out_len > out_max) { return 0 - 1; }'''
+new = '''    if (out_len > out_max + 1) { return 0 - 1; }'''
+
+[[mutant]]
+name = "token: a header at its bound is too long"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''const AGNOSAI_JWT_MAX_HEADER = 1024;'''
+new = '''const AGNOSAI_JWT_MAX_HEADER = 1023;'''
+
+[[mutant]]
+name = "token: claims at their bound are too long"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''const AGNOSAI_JWT_MAX_PAYLOAD = 4096;'''
+new = '''const AGNOSAI_JWT_MAX_PAYLOAD = 4095;'''
+
+[[mutant]]
+name = "token: the longest is one too long"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''str_len(header) > AGNOSAI_AUTH_BEARER_LEN'''
+new = '''str_len(header) >= AGNOSAI_AUTH_BEARER_LEN'''
+
+[[mutant]]
+name = "token: a character past the longest is read"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''str_len(header) > AGNOSAI_AUTH_BEARER_LEN'''
+new = '''str_len(header) > 1 + AGNOSAI_AUTH_BEARER_LEN'''
+
+[[mutant]]
+name = "token: the limit holds a shared secret too"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''    if (jwt != 0 && str_len(header)'''
+new = '''    if (str_len(header)'''
+
+[[mutant]]
+name = "verify: its answer is not read"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''        p, d2, &sbuf, sn) != 1) {'''
+new = '''        p, d2, &sbuf, sn) > 1) {'''
+
+[[mutant]]
+name = "verify: a signature's own length is not what is checked"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''        p, d2, &sbuf, sn) != 1) {'''
+new = '''        p, d2, &sbuf, load64(j + AGN_JC_N_LEN)) != 1) {'''
+
+[[mutant]]
+name = "refusal: no reason is kept"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''    store64(j + AGN_JC_REFUSAL, why);'''
+new = ""
+
+[[mutant]]
+name = "refusal: it is decided again for every request"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''    store64(j + AGN_JC_REFUSAL, why);
+    store64(j + AGN_JC_PREPARED, AGNOSAI_JWT_KEY_BAD);'''
+new = '''    store64(j + AGN_JC_REFUSAL, why);'''
+
+[[mutant]]
+name = "refusal: a certificate that is not RSA is called too wide"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''    if (blk == 0) { return 0; }'''
+new = '''    if (blk == 0) { return 0 - 1; }'''
+
+[[mutant]]
+name = "refusal: a request's log line does not say why"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''"auth misconfigured", 18, why, strlen(why));'''
+new = '''"auth misconfigured", 18, "", 0);'''
+
+[[mutant]]
+name = "check: a request leaves a copy of its token on the heap that never frees"
+file = "src/server/auth.cyr"
+suites = ["server_auth"]
+old = '''    var token = agnosai_auth_bearer_token_a(a, header);'''
+new = '''    var token = agnosai_auth_bearer_token(header);'''
