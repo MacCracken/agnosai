@@ -6,7 +6,7 @@
 > [`cyrius-port-plan.md`](cyrius-port-plan.md) is the port's reasoning archive, and
 > [`known-unreachable.md`](known-unreachable.md) records code kept for oracle shape.
 
-**Status as of 2.9.0 (2026-12-24).** No release is planned by number. Nothing agnosai started is left open: what cyrius
+**Status as of 2.9.1 (2026-12-24).** No release is planned by number. Nothing agnosai started is left open: what cyrius
 6.7.24 brought is taken up, and so is the label for outside text. What can ship next is under [Start here](#start-here).
 The rest waits on another project, or on a decision of the user's.
 
@@ -112,16 +112,17 @@ waits on ships.
 ### Reports still open
 
 **⚠ A filing is only visible upstream once it is committed and pushed in that project's repo.** That is the user's to do.
-Checked on 2026-12-24.
+Checked on 2026-12-25.
 
 | What agnosai would do | Waits on | Issue | agnosai's half, once it ships |
 |---|---|---|---|
 | **Offer a model the tools of a remote MCP server** | bote has no MCP client, **and its roadmap lists one as a non-goal**, so this needs a decision first (*Decisions for the user*) | bote `docs/development/issues/2026-11-07-agnosai-no-mcp-client-to-call-a-hosts-tools.md`, ⚠ **written 2026-11-07, not committed** | Register each remote tool with `agnosai_tool_new`: the registry and the loop need nothing else (ADR 029, rule 4) |
-| **Drop the words that mark a model as no chat model** (ADR 030) | hoosh 3.0.1 compares its own words case-sensitively (`src/lib/catalog.cyr:360-394`), so `Qwen/Qwen3-Embedding-0.6B` is listed with no `kind` | ⚠ **Not filed.** The text is in [`issues/to-file/`](issues/to-file/) | Delete `_agnosai_model_is_chat` and its words |
-| **Give back all a load test used** | sandhi's connection pool has no call that ends it, so three small blocks a simulated user stay after each run | ⚠ **Not filed.** The text is in [`issues/to-file/`](issues/to-file/) | One call where `src/tools/builtin/load_testing.cyr` closes a user's pool |
+| **Drop the words that mark a model as no chat model** (ADR 030) | hoosh 3.0.1 compares its own words case-sensitively, so `Qwen/Qwen3-Embedding-0.6B` is listed with no `kind`. **Repaired in hoosh 3.0.2** (2026-12-25) | hoosh `docs/development/issues/archived/2026-12-24-agnosai-the-kind-of-a-model-depends-on-its-ids-capitals.md`, resolved | Delete `_agnosai_model_is_chat` and its words, once 3.0.2 is the oldest gateway agnosai supports. With 3.0.1 they are still needed |
+| **Give back all a load test used** | Three small blocks a simulated user stay after each run, as sandhi's connection pool had no call that ends it. **sandhi 1.14.13 has one**, `sandhi_http_pool_free` (2026-12-25), but agnosai's sandhi is the one its cyrius holds: 1.14.10 in 6.7.24, and 1.14.12 in 6.8.3 | sandhi `docs/development/issues/archive/2026-12-24-agnosai-a-closed-pool-keeps-its-routes.md`, resolved | One call where `src/tools/builtin/load_testing.cyr` closes a user's pool, once agnosai's cyrius pin has it. **The pin moves when the user says, and not for this** |
+| **Take ai-hwaccel 2.6.0** | Its bundle has a function named `_hex_digit`, which reads a hex digit. patra has one of that name, which writes one, and Cyrius keeps the last. Linked together, patra's JSON writer puts the byte 0xFF where a control character's digits belong (`patra_json_build` with `"a\x01"`), and nothing says so but a compiler warning. `scripts/check-symbols.sh` refuses it. Nothing in agnosai calls that writer, but a consumer may | ⚠ **Not filed.** ai-hwaccel's `src/detect/platform.cyr`: a prefix on the name | Move the tag from 2.5.7. 2.6.0 also finds Groq cards, Samsung and MediaTek NPUs, and AGNOS's own GPU |
 
-hoosh also asks a provider four times about a `429` whose code is `insufficient_quota` (`src/lib/types.cyr:386-391`), which no
-second call can change. agnosai asks it once. That is in the same text.
+hoosh 3.0.1 also asks a provider four times about a `429` whose code is `insufficient_quota`, which no second call can change.
+hoosh 3.0.2 asks once, and agnosai has nothing to do for it.
 
 bayan's refusals of block scalars, flow mappings, anchors and tags are deliberate (its ADR 0008), so that is a scope
 request to raise only if a definition file needs one, and it is not owed.
@@ -160,7 +161,7 @@ a model to a schema while it writes, but hoosh drops the field on chat requests 
 | **Who owns the MCP client: bote, or agnosai and agnostic?** | Before remote MCP tools | bote's roadmap lists an MCP client as a non-goal (`docs/development/roadmap.md:206`), its own consumer audit lists it as a gap daimon and thoth want (G10), and agnosai and agnostic settled on 2026-10-07 that it is bote's. The bote filing above states all three. Everything but that one line of bote's roadmap agrees, and bote already has the wire types and both transports, so the recommendation is to strike the line |
 | **Ask before a tool changes something, by default?** | Before a 3.0 | `AGNOSAI_ASK_AFTER_OUTSIDE_TEXT` is off (ADR 048). On, every crew whose tools have not said what they do waits for a reviewer, or has its calls refused, which is every consumer's tools today. It is the safer default, and a breaking one. agnostic would first say of each of its tools whether it reads or changes anything |
 | **Refuse an address by what its name resolves to?** | Any time | The SSRF guard reads the address written in a URL and does not resolve a name, an accepted risk since ADR 025. It weighs more since 2.9.0: an A2A `callback_url` is its sender's to choose, and callbacks go out now. Refusing every private address would also refuse a receiver reached by its service name on a private network, `http://agnostic:8000/…`, so it needs a setting for those. A name that answers differently the second time it is asked would still get past, unless the address that was checked is the one dialled |
-| **Make CI's Lockfile step fail on a drifted lock (`cyrius deps --locked`)?** | Any time | `CLAUDE.md` has CI resolve the lock rather than audit a committed one. Since cyrius 6.7.6 a plain local `cyrius deps` writes the same 8-pin lock CI does, so `--locked` would now catch a tag that moved upstream. Adopting it changes the policy that file states |
+| **Make CI's Lockfile step fail on a drifted lock (`cyrius deps --locked`)?** | Any time | `CLAUDE.md` has CI resolve the lock rather than audit a committed one. Since cyrius 6.7.6 a plain local `cyrius deps` writes the same 9-pin lock CI does, so `--locked` would now catch a tag that moved upstream. Adopting it changes the policy that file states |
 | **Should the server run crews for tenants?** | Before the server takes requests for more than one party | 2.4.1 gave the orchestrator tenants (ADR 033), and agnostic, which has its own, can name one per crew. The server has none: who a request runs for would have to come from its JWT, which says nothing of a tenant today, and a tenant registry would need configuring. Until then, each server's crews share its per-crew budget and its turns |
 | **Note the 2.1.5 exception in the CHANGELOG, or change its policy line?** | Any time | `CHANGELOG.md:6` claims Semantic Versioning, but 2.1.5 shipped a `### Breaking` section under a patch number (*Settled decisions*) and neither says so |
 
@@ -271,9 +272,6 @@ lives.
 
 - `agnosai_task_with_agent` says it assigns an agent to a task, and no run reads it: the scorer picks. Either a run honours
   it, or its comment says it is only kept. The Rust line had the same.
-- `src/telemetry/otlp.cyr` writes JSON strings with helpers of its own (`_agnosai_otlp_putc_a`, `_agnosai_otlp_json_str_a`),
-  whose comment says to delete them once cyrius has `str_builder_putc_a` and `str_builder_add_json_str_a`. It has both since
-  6.7.21. Measure first: the second was two to three times slower than the crew log's.
 - **A stop waits out its 25 s when a reviewer is being waited for**, as the wait does not look at the stop
   (`src/orchestrator/approval.cyr`). Rejecting at the stop would end the crew in order, and its log could resume it.
 - **A stream that starts between a crew's last event and its end** gets `connected` and then the end, with neither the event nor

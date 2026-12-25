@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.1] — 2026-12-24
+
+majra 2.13.1, whose lists are no longer freed twice on this cyrius. Nothing public is added or taken away, and no answer changes.
+
+### Fixed
+
+- **Fourteen of majra's calls freed a block twice** in a program built with cyrius 6.7.21 or newer, as agnosai 2.8.7 and 2.9.0 are. A list or
+  a map that grows frees its old block itself since then, and majra 2.13.0 freed it again. Two later allocations then get the same memory.
+  Each call does it once its list passes 16 entries, or its map 12:
+  - heartbeats: `hb_update_statuses`, `hb_online`, `hb_list_by_status`, `chb_update_statuses`, `chb_online` and `chb_list_by_status`;
+  - barriers: `barrier_create`, `barrier_arrive`, `cbarrier_create`, `cbarrier_arrive` and `cbarrier_arrive_and_wait`;
+  - workflows: `workflow_execute`, `context_set_step_result` and `storage_list_defs`.
+
+  **agnosai calls none of these**, and neither does another library it is built with, so its server and its own functions were not
+  affected. **A consumer is, if it calls one itself** in a program built with `dist/agnosai.cyr`, as it gets the majra that agnosai names
+  unless it names another. With 40 entries, each of the fourteen left one to four blocks that were then handed out twice, and with 2.13.1
+  none. majra's Redis and PostgreSQL clients, which are in a bundle agnosai does not name, had the same fault.
+
+### Changed
+
+- **Dependencies**: majra 2.13.0 → 2.13.1, ai-hwaccel 2.5.6 → 2.5.7, tyche 1.2.2 → 1.2.3, sigil 3.14.9 → 3.14.10. cyrius stays at 6.7.24.
+  - **ai-hwaccel 2.5.7 lets a sleeping GPU sleep.** Looking for hardware could power up a laptop's second GPU, each time. Such a GPU is
+    still found, with its name and its memory. An empty `AI_HWACCEL_DATA_DIR` counts as unset.
+  - ⚠ **Not ai-hwaccel 2.6.0.** A function in it has the name of one in patra, and does the opposite: in a program with both, patra's JSON writer
+    puts the byte 0xFF where a control character's digits belong. The [roadmap](docs/development/roadmap.md#reports-still-open) has what it waits on.
+  - sigil 3.14.10 repairs Windows only, and tyche 1.2.3 is a move to this cyrius. What is compiled is the sigil that cyrius 6.7.24 carries, 3.14.9,
+    whatever the tag says: `cyrius deps` keeps the standard library's file.
+- **A span is written by the standard library's own JSON writer.** `src/telemetry/otlp.cyr` had one of its own, as cyrius had none that took an
+  allocator until 6.7.21, and wrote a byte at a time. The same bytes go out. Against 2.9.0, the best of ten runs of each in turn on a busy
+  machine: a model call's span is encoded in 6.6 µs where it took 9.0, a request's in 5.9 where it took 10.7, and a string alone in 59% to
+  69% less time.
+- **Three things that went round old gaps in cyrius are gone**: eleven calls to `bayan_json_v_parse_buf`, from when `bayan_json_v_parse` answered 0
+  for good JSON; a sentence joined at run time; and 26 lines of `include` in the example that `cyrius doctest` runs. Comments that described
+  a fault of cyrius since repaired now say what is so, among them CI's, [the traps](docs/development/traps.md) and the naming rule in
+  [the tool guide](docs/guides/adding-tools.md#naming-rules).
+- **CI, the release and the container image download cyrius's installer first, with up to five more tries, and then run it.** Piped into a
+  shell, a download that fails is an empty script, which passes. CI and the release stopped there already, and the `Dockerfile` went on to a
+  later step that found no `cyrius`.
+
+### Docs
+
+- The README's numbers are this release's: the modules in the bundle and the library files it needs, the lines of `include` in the example, the
+  tests and the coverage. It, CONTRIBUTING and comments in CI and the `Dockerfile` said that `cyrius deps` fails against an empty `lib/`. It
+  does not: it copies what the dependencies need and no more.
+- The reports for hoosh and sandhi that stood in `docs/development/issues/to-file/` have moved to those projects' own issue folders, and
+  [the roadmap](docs/development/roadmap.md#reports-still-open) names each one, and which release repairs it.
+
+### Tests
+
+- Every control character in a tool's name, U+0000 to U+001F, on the wire as RFC 8259 writes it, in the span's name and in its attribute. A
+  plain span with an empty subject, and one that is written in an arena and keeps nothing outside it. `tests/mutants/otlp_names.toml`: eight
+  changes that break one of these on purpose, each noticed by a test.
+
 ## [2.9.0] — 2026-12-24
 
 The gateway is hoosh 3.0.1 or newer, and agnosai reads what it says when something goes wrong

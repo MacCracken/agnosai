@@ -12,7 +12,8 @@ git clone https://github.com/maccracken/agnosai.git
 cd agnosai
 
 # 1. Provision the pinned stdlib snapshot. `cyrius deps` only OVERLAYS
-#    [deps.NAME] on top of lib/ — against an empty lib/ it fails.
+#    [deps.NAME] on top of lib/, and copies no more of the snapshot than
+#    those need.
 cyrius lib sync --full
 
 # 2. Resolve the git dependencies

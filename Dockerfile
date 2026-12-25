@@ -23,13 +23,13 @@ COPY . .
 # image can never drift from what CI builds.
 RUN CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')" && \
     echo "Installing Cyrius ${CYRIUS_VERSION}" && \
-    curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-        CYRIUS_VERSION="$CYRIUS_VERSION" sh
+    curl -sSf --retry 5 --retry-all-errors -o /tmp/install.sh \
+        https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh && \
+    CYRIUS_VERSION="$CYRIUS_VERSION" sh /tmp/install.sh
 ENV PATH="/root/.cyrius/bin:${PATH}"
 
-# ⚠ `lib sync --full` FIRST. `cyrius deps` only overlays [deps.NAME] on top of
-# lib/; against an empty lib/ it fails on the stdlib leaves each dep's
-# dist/*.deps sidecar names.
+# `lib sync --full` first, as CI does: `cyrius deps` overlays [deps.NAME] on top of
+# lib/, and copies no more of the snapshot than those need.
 RUN cyrius lib sync --full && \
     cyrius deps && \
     cyrius build src/main.cyr build/agnosai

@@ -93,7 +93,9 @@ an inbound W3C `traceparent`.**
 absent or empty. The encoder writes the operation and the subject as two escaped
 parts inside one pair of quotes, so no name is built per span;
 `agnosai_genai_span_full_name_a` builds the same string for callers, and a test
-holds the two together.
+holds the two together. **2.9.1 note**: the encoder calls that function now, in its
+fragment's arena, so these names are built in one place, and the suite checks each of
+the four against one written out by hand.
 
 **The agent's key is `agnosai.agent.key`, not `gen_ai.agent.id`.** At the
 pinned commit the registry defines `gen_ai.agent.id` as "the unique and stable

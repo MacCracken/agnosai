@@ -247,9 +247,15 @@ test by saying a magic phrase.
   last-definition-wins. `_`-prefix internals so they leave the coverage
   denominator.
 - ⚠ **Never name a function `X_str`, `X_int` or `X_ptr` alongside an `X`.** Those
-  are reserved overload slots — Cyrius silently routes `X(a, …)` to `X_str` when
-  `a` is Str-typed, and to `X_int` when `a` is a bare call result. The symptom is
-  the wrong function body running, with no error.
+  are overload slots. Where both take as many arguments, Cyrius compiles
+  `X(a, …)` as
+  - `X_str` when `a` is a `Str`;
+  - `X_ptr` when `a` is written `&name`;
+  - `X_int` when `X` takes a `: cstring` first and returns `: i64`, and `a` is a name
+    declared an integer or a call to a function that returns `: i64`. A name with no
+    type is not moved, whatever it holds.
+
+  The symptom is the wrong function body running, with no error.
 
 ## Testing
 

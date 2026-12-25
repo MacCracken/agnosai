@@ -4,25 +4,25 @@
 > What changed is in [`CHANGELOG.md`](../../CHANGELOG.md), what is open in [`roadmap.md`](roadmap.md), and what has cost hours in
 > [`traps.md`](traps.md). Earlier releases are in git: `git show 2.8.7:docs/development/state.md` has every one since 2.0.
 
-## 2.9.0 (2026-12-24)
+## 2.9.1 (2026-12-24)
 
-The gateway is hoosh 3.0.1 or newer ([ADR 047](../adr/047-the-gateway-is-hoosh-3-and-says-what-went-wrong.md)), and what a task does
-after it read outside text can be asked about ([ADR 048](../adr/048-ask-before-a-tool-changes-something-once-outside-text-was-read.md)).
+majra 2.13.1, without the double free that cyrius 6.7.21 and newer made of 2.13.0, and the stdlib in place of three things agnosai did for
+itself. Everything 2.9.0 said of the server holds.
 
 | | |
 |---|---|
 | **cyrius pin** | 6.7.24, unchanged |
-| **dependencies** | sigil 3.14.9, bote 3.8.15, majra 2.13.0, kavach 3.14.9, ai-hwaccel 2.5.6, bhava 3.1.3, tyche 1.2.2: unchanged. By the pin: sandhi 1.14.10, bayan 1.11.7, sankoch 2.10.2, sakshi 2.7.1, patra 1.17.3. `cyrius.lock`: 131 files, 9 commit pins |
-| **gateway** | hoosh 3.0.1, the oldest supported and the newest there is. Run against it with stub providers on 2026-12-24, through `POST /api/v1/crews`: 18 of 18 probes |
-| **tests** | **135 suites, 17,018 assertions, 0 failed** (2.8.7: 132, 16,257). New: `hoosh_error`, `orch_outside_text`, `channel_ends`, `tls_burst`. Gone: `tls_permit` |
-| **mutants** | 454 in 16 lists, every one killed (`tests/mutants/`). All were run, for the first time since cyrius 6.7.24 came in |
+| **dependencies** | sigil 3.14.10, bote 3.8.15, majra 2.13.1, kavach 3.14.9, ai-hwaccel 2.5.7, bhava 3.1.3, tyche 1.2.3. ai-hwaccel is not the newest, which has a function of patra's name ([roadmap](roadmap.md#reports-still-open)). By the pin: sigil 3.14.9, whatever the tag says ([trap 3](traps.md)), sandhi 1.14.10, bayan 1.11.7, sankoch 2.10.2, sakshi 2.7.1, patra 1.17.3. `cyrius.lock`: 131 files, 9 commit pins |
+| **gateway** | hoosh 3.0.1, the oldest supported. Run against it on 2026-12-24 with 2.9.0, not again, and not against 3.0.2 of 2026-12-25 |
+| **tests** | **135 suites, 17,025 assertions, 0 failed** (one run of four counted 17,027; 2.9.0, on the same machine and day: 135, 17,020). The five more are in `telemetry_otlp` and `telemetry_spans` |
+| **mutants** | 462 in 17 lists (`tests/mutants/`). Run with this release, and killed: `otlp_names` (8, new), `exchanges` (31) and `tls_burst` (6). The other 14 lists were last run at 2.9.0, and every text they change is still there once |
 | **coverage** | 100%: 2,309/2,309 functions named by a test |
-| **gates** | `scripts/gate.py`: every step passed here in 9 minutes. `scripts/gate.py --container` (ubuntu:26.04, wasmtime, a new user, all 9 pins from GitHub): every `ci.yml` step passed in 14, 135 suites, 16,864 assertions, fuzz 4/4, 22 benchmark files. A container forbids some of what a suite checks, so it counts fewer |
-| **x86_64 Linux** | `build/agnosai` **1,463,896 B** (2.8.7: 1,445,944) |
-| **aarch64 Linux** | builds, 5,899,816 B |
-| **idle** | 44 MB resident, 102 threads, where huge pages are `always`. The target is under 100 |
-| **dist** | `dist/agnosai.cyr` 58,904 lines, which needs cyrius 6.7.23, and `dist/agnosai-guard.cyr` 1,717, one number apart from 2.8.7's, which a consumer of it alone builds with 6.7.18 |
-| **benchmarks** | Against 2.8.7, eight rounds of every file in turn on a quiet machine: +0.0% at the median of 312 rows. A crew with a log costs 11% to 16% less. Four tool calls at once cost 10% more, about 11 µs a turn, which is the arena pool keeping 8 MB where it kept 198 (CHANGELOG). `bench-history.csv` has 318 rows for 2.9.0, −3.1% at the median on 2.8.7's, which is a quieter machine and not the code |
+| **gates** | Every step of `ci.yml` passed here, the suites run one by one, and in `scripts/gate.py --container` (ubuntu:26.04, wasmtime, a new user, all 9 pins from GitHub): 135 suites, 16,871 assertions, fuzz 4/4, 22 benchmark files. A container forbids some of what a suite checks, so it counts fewer |
+| **x86_64 Linux** | `build/agnosai` **1,463,904 B** (2.9.0: 1,463,896) |
+| **aarch64 Linux** | builds, 5,899,824 B |
+| **idle** | 44 MB resident, 102 threads, where huge pages are `always`, measured at 2.9.0. The target is under 100 |
+| **dist** | `dist/agnosai.cyr` 58,745 lines, which needs cyrius 6.7.23, and `dist/agnosai-guard.cyr` 1,717, 2.9.0's but for the version, which a consumer of it alone builds with 6.7.18 |
+| **benchmarks** | Against 2.9.0, the two in turn on a busy machine: ten rounds of `telemetry`, twenty of `core`, `fleet`, `orch`, `rest_crews` and `tool_loop`, and six of each of the other sixteen files. A span encodes in 26% to 44% less time (CHANGELOG), and the other 302 rows are +0.0% at the median. `output_redact_clean` reads 35% slower (423 ns → 572) and the two clean prompt scans about 10%. Their code did not change and only moved: the same source, moved by one to eleven added instructions, reads the first anywhere from 423 to 554 ns. **`bench-history.csv` has no rows for 2.9.1**: the machine was too busy for `scripts/bench.py record` |
 
 ## What it holds to
 
@@ -44,12 +44,13 @@ after it read outside text can be asked about ([ADR 048](../adr/048-ask-before-a
   ([the threat model](threat-model.md), and a decision on the [roadmap](roadmap.md#decisions-for-the-user)).
 - What the output filter does not look for is in [ADR 046](../adr/046-the-output-filter-replaces-tokens-not-words.md).
 - The aarch64 server has been built and never started on hardware.
-- Two reports, for hoosh and sandhi, are written and not filed: [`issues/to-file/`](issues/to-file/). bote's of 2026-11-07 is not committed there.
+- Of the four reports agnosai had open, bote's of 2026-11-07 waits on a decision and is not committed there. hoosh's two are repaired in its 3.0.2,
+  and sandhi's in 1.14.13, which no cyrius held on 2026-12-25 ([roadmap](roadmap.md#reports-still-open)).
 
 ## Consumers
 
 | | Takes | Checked with this release |
 |---|---|---|
-| agnostic | `dist/agnosai.cyr`, pinned at 2.8.7 | Calls nothing that 2.9.0 removed. Not built against it |
-| thoth | `dist/agnosai-guard.cyr` | One number in it changed, the length of a log message that was cut short |
+| agnostic | `dist/agnosai.cyr`, pinned at 2.8.7 | Calls nothing that 2.9.0 removed. Not built against it. ⚠ It needs majra 2.13.1 with this one, as every program on cyrius 6.7.21 or newer does |
+| thoth | `dist/agnosai-guard.cyr` | The same code as 2.9.0's |
 | joshua, kiran | Planned | |

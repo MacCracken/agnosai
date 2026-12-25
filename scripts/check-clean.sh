@@ -116,11 +116,12 @@ echo "vet + deny: ok"
 # reported it: every other gate reads src/, and the build happily compiles
 # whatever bytes lib/ holds.
 #
-# The mechanism is that each [deps.NAME] carries `path = "../NAME"` alongside
-# `git`/`tag`, and the local path WINS. So a developer whose sibling checkout
-# has moved ahead builds against a version the manifest does not name, while CI
-# — which has no sibling checkouts — resolves the tag and builds something
-# else. Here that was kavach 3.11.0 locally against 3.9.3 in CI.
+# The mechanism was that each [deps.NAME] carried `path = "../NAME"` alongside
+# `git`/`tag`, and the local path won. (Since cyrius 6.7.6 it does so only in
+# local mode, `CYRIUS_LOCAL=1`.) So a developer whose sibling checkout had moved
+# ahead built against a version the manifest did not name, while CI — which has
+# no sibling checkouts — resolved the tag and built something else. Here that
+# was kavach 3.11.0 locally against 3.9.3 in CI.
 #
 # Mutation-verified: restoring the stale 3.9.3 hash makes this print
 # `FAIL: lib/kavach.cyr (hash mismatch)` and exit 1.
@@ -146,17 +147,11 @@ echo "deps --verify: $(printf '%s' "$out" | grep -oE '^[0-9]+ verified' || echo 
 # snapshot's 1.1.3 — and `deps --verify` reported "105 verified, 0 failed",
 # because the lock had been regenerated from the stale file.
 #
-# Root cause, confirmed by controlled mutation: **`cyrius lib sync` skips on
-# file SIZE, not content.** A same-size edit survives `--full` (a one-character
-# swap is not restored); a size-changing edit is synced. A version-comment bump
-# like `1.1.2` -> `1.1.3` is exactly size-neutral, so a patch release whose only
-# change is the stamp never lands. Filed upstream.
-# **Recursive**, and that is not cosmetic. `cyrius lib sync` copies only the
-# top level, so the snapshot's `unicode/` subdirectory never lands — and since
-# `src/sandbox/oci.cyr` began calling `unicode_category` for oracle-exact
-# `is_alphanumeric`, those files are load-bearing and vendored BY HAND. Nothing
-# upstream will keep them current, so this gate is the only thing that notices
-# when they go stale.
+# The cause was `cyrius lib sync` comparing file sizes, so a version comment
+# going from `1.1.2` to `1.1.3` never landed. It compares contents since cyrius
+# 6.5.7, and copies the `unicode/` subdirectory, which it once left out.
+# **Recursive** for that subdirectory: `src/sandbox/oci.cyr` calls
+# `unicode_category` for oracle-exact `is_alphanumeric`.
 _snap="$HOME/.cyrius/versions/$(grep '^cyrius = ' cyrius.cyml | sed 's/.*"\(.*\)"/\1/')/lib"
 if [ -d "$_snap" ]; then
     # **No file is allowed to differ.** An allowance for `sakshi.cyr` lived here
@@ -165,11 +160,10 @@ if [ -d "$_snap" ]; then
     #
     # The cause was **not** the siblings' vendored `lib/`, which is what the old
     # comment here claimed. sigil and bote declare `[deps.sakshi]` in their own
-    # manifests at an older tag, and `cyrius deps` overlays that transitive
+    # manifests at an older tag, and `cyrius deps` overlaid that transitive
     # resolution on top of the `lib sync --full` snapshot — on every `cyrius
-    # build`, since build performs an implicit resolve. Bumping those tags fixed
-    # it; agnosai now also pins `[deps.sakshi]` itself so a lagging sibling
-    # cannot reintroduce it. See the comment on that pin in `cyrius.cyml`.
+    # build`, since build performs an implicit resolve. Since cyrius 6.5.39 it
+    # refuses to, for a module `[deps] stdlib` lists.
     #
     # ⚠ This gate is the **only** thing that catches the class. `deps --verify`
     # cannot: the lock is written *from disk*, so a downgraded file just gets its

@@ -332,25 +332,11 @@ fn agnosai_message_from_value(v): i64 {
 # Parse a message from JSON text. Returns 0 on a parse error or a malformed
 # message.
 #
-# Two bayan API hazards are load-bearing here, both verified by probe against
-# cyrius 6.4.86:
-#
-#   1. The key types are asymmetric. `bayan_json_v_obj_get_by_cstr` (used above) takes
-#      a **C string**; `bayan_json_v_obj_set` and `bayan_json_v_parse` take a
-#      **Str**. Passing the wrong one reads a Str header as text, or text as a
-#      pointer — a segfault, not a clean error.
-#   2. **`bayan_json_v_parse` is unusable in the vendored bayan.** Cyrius routes
-#      a call `X(a, …)` to `X_str` when `a` is Str-typed and `X_str` exists (the
-#      same overload dispatch that routes `&IDENT` to `_ptr`). Because the
-#      cstr+len form was named `bayan_json_v_parse_buf`, the bare call was
-#      rewritten into a 1-arg call to a 2-arg fn and returned 0 for valid JSON.
-#      **Fixed upstream in bayan 1.3.0** (cstr+len forms renamed `_str` →
-#      `_buf`), but the fold into cyrius has not landed yet, so we still call
-#      `bayan_json_v_parse_buf` here. **At the next bayan fold-in, switch this
-#      to the bare `bayan_json_v_parse(src)`** — and note `_str` will no longer
-#      exist, so this line is a compile error until it is updated.
+# ⚠ bayan's key types are asymmetric. `bayan_json_v_obj_get_by_cstr` (used above) takes a
+# **C string**; `bayan_json_v_obj_set` and `bayan_json_v_parse` take a **Str**. Passing the wrong
+# one reads a Str header as text, or text as a pointer — a segfault, not a clean error.
 fn agnosai_message_from_json(src: Str): i64 {
-    var v = bayan_json_v_parse_buf(str_data(src), str_len(src));
+    var v = bayan_json_v_parse(src);
     if (v == 0) { return 0; }
     return agnosai_message_from_value(v);
 }

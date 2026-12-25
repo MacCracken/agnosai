@@ -108,7 +108,7 @@ exec su runner -c 'python3 -u /gate/steps.py'
 
 # As that user: each step in turn, with PATH carried between them as GitHub does.
 _STEPS_PY = '''import json, os, subprocess, time
-os.environ.update(HOME="/home/runner", GITHUB_PATH="/tmp/github-path")
+os.environ.update(HOME="/home/runner", GITHUB_PATH="/tmp/github-path", RUNNER_TEMP="/tmp")
 open("/tmp/github-path", "w").close()
 os.chdir("/home/runner/agnosai")
 for name, script, extra in json.load(open("/gate/steps.json")):

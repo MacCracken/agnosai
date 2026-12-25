@@ -85,6 +85,17 @@ fn _t_record(): i64 {
     assert_eq(agnosai_span_set_int(full, vec_get(keys, 7), 70), 1, "a full one still replaces");
     assert_eq(agnosai_span_attr_int(full, "f7"), 70, "its last");
     assert_eq(_t_has(agnosai_otlp_span_json(full, &ctx), "\"name\":\"full\","), 1, "no subject, the name alone");
+    var blank = agnosai_span_new_a(a, AGNOSAI_OTLP_KIND_INTERNAL, str_from_a(a, "blank"), str_from_a(a, ""));
+    assert_eq(_t_has(agnosai_otlp_span_json(blank, &ctx), "\"name\":\"blank\","), 1, "an empty one, the same");
+
+    # The exporter writes a span into an arena of its own, its name too.
+    var wire = arena_allocator(65536);
+    var wire_before = alloc_used();
+    var wire_sb = str_builder_new_a(wire);
+    _agnosai_otlp_span_json_into_a(wire, wire_sb, s, &ctx);
+    var wire_json = str_builder_build_a(wire, wire_sb);
+    assert_eq(alloc_used() - wire_before, 0, "a span written in an arena keeps nothing outside it");
+    assert_eq(str_eq(wire_json, agnosai_otlp_span_json(s, &ctx)), 1, "and is the same span");
 
     # The two records are told apart by a setter too: a GenAI span's slots must not be written over.
     var chat = agnosai_genai_chat_span(str_from("m"), str_from("hoosh"));

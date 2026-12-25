@@ -6,11 +6,12 @@
 
 1. **Walk `src/` with `find src -name '*.cyr'`.** `src/*.cyr` matches only the files at its root, so a check written that way passes over
    nearly everything.
-2. **A green `cyrius lib sync` is not proof that `lib/` is the pin's.** A dependency's own pin can hold a standard-library module back, and
-   the next build puts the old one back. `cyrius deps --verify` cannot see it, as the lock is written from what is on disk. The snapshot
-   comparison in `scripts/check-clean.sh` is the check that does.
-3. **A dependency that is also in the standard library moves with the pin.** `cyrius deps` copies each bundle into `lib/`, the last one wins,
-   and an old tag overwrites a newer module.
+2. **A green `cyrius deps --verify` is not proof that `lib/` is the pin's.** The lock is written from what is on disk. The snapshot comparison
+   in `scripts/check-clean.sh` is the check that does. (`cyrius lib sync` compares contents since cyrius 6.5.7, and since 6.5.39 a dependency
+   no longer replaces a module taken from the standard library.)
+3. **A dependency that is also in the standard library moves with the pin, whatever its tag says.** `sigil` and `patra` are in both. `cyrius
+   deps` keeps the standard library's file, says so ("refusing to overwrite stdlib leaf"), and still writes the tag's commit into the lock. So
+   `cyrius.lock` names sigil 3.14.10 and `lib/sigil.cyr` is the 3.14.9 that cyrius 6.7.24 holds: read the version in the file's header.
 4. **A repeated parameter name compiles.** Put an allocator `a` in front of a function whose first parameter is `a`, and every `load64(a + …)`
    reads the allocator. It crashes with no assertion printed.
 5. **`map_keys` allocates on the heap that never frees**, and has no `_a` form. Walk a map with `_agnosai_map_slots`, `_slot_live`, `_slot_key`

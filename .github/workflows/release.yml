@@ -39,21 +39,20 @@ jobs:
       - name: Install Cyrius toolchain
         # Canonical installer — see ci.yml for rationale.
         run: |
-          # pipefail: without it a download that fails is an install that passes, as `sh` runs nothing.
+          # Download, then run. In `curl … | sh` a download that fails is a script with nothing in it, which passes.
           set -eo pipefail
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Sync the pinned stdlib snapshot
         # Cyrius 6.x: `lib sync --full` provisions ./lib/ from the pinned
         # snapshot; `cyrius deps` only OVERLAYS [deps.NAME] on top. deps alone
-        # against an empty ./lib/ fails on the stdlib leaves each dep's
-        # dist/<pkg>.deps sidecar names.
-        # Its error claims the module "is not in the cyrius stdlib" — that is
-        # false; filed as cyrius 2026-08-12-agnosai-deps-misleading-stdlib-error.
+        # copies the modules the manifest and the bundles name and no others,
+        # and check-clean.sh wants the whole snapshot.
         run: cyrius lib sync --full
 
       - name: Resolve dependencies

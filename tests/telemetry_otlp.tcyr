@@ -339,29 +339,14 @@ fn main(): i64 {
     assert_eq(AGNOSAI_OTLP_STATUS_ERROR, 2, "ERROR is 2");
 
     # --- a whole span, byte for byte -------------------------------------
-    # A tool span carries exactly three attributes, so this pins the full
+    # A tool span carries exactly four attributes, so this pins the full
     # object including every separator.
     var j = agnosai_otlp_span_json(tool, _t_ctx());
     assert(str_eq(j, _t_expect_tool_span()) == 1,
       "a tool span encodes byte-for-byte to the OTLP/JSON Span object");
-    # The encoder writes the name in two parts rather than building it; it must
-    # agree with the one place that does build it.
-    var fa = default_alloc();
-    var four = vec_new();
-    vec_push(four, inf);
-    vec_push(four, tool);
-    vec_push(four, crew);
-    vec_push(four, agent);
-    var names_agree = 1;
-    for (var ni = 0; ni < 4; ni = ni + 1) {
-        var nsb = str_builder_new();
-        str_builder_add_cstr(nsb, "\"name\":\"");
-        str_builder_add(nsb, agnosai_genai_span_full_name_a(fa, vec_get(four, ni)));
-        str_builder_add_cstr(nsb, "\",\"kind\":");
-        if (str_contains(agnosai_otlp_span_json(vec_get(four, ni), _t_ctx()),
-            str_builder_build(nsb)) == 0) { names_agree = 0; }
-    }
-    assert_eq(names_agree, 1, "the encoded name is full_name_a's, for all four operations");
+    # The name of each of the four operations, written out here.
+    assert_eq(str_contains_cstr(agnosai_otlp_span_json(tool, _t_ctx()),
+        "\"name\":\"execute_tool echo\""), 1, "execute_tool {tool name}");
     assert_eq(str_contains_cstr(agnosai_otlp_span_json(inf, _t_ctx()),
         "\"name\":\"chat llama3\""), 1, "chat {model}");
     assert_eq(str_contains_cstr(agnosai_otlp_span_json(agent, _t_ctx()),
@@ -477,6 +462,27 @@ fn main(): i64 {
     var je = agnosai_otlp_span_json(evil, _t_ctx());
     assert_eq(str_contains_cstr(je, "\\\"hi\\\""), 1, "a quote in a value is escaped");
     assert_eq(str_contains_cstr(je, "a\\\\b"), 1, "and a backslash is doubled");
+
+    # Every byte a JSON string cannot hold as it is, in a name and in a value: RFC 8259, section 7,
+    # lets a control character be `\u00XX`, and names five short forms. 0x7F and everything above it
+    # goes as it is. The expected text is written out here.
+    var ctl = str_builder_new();
+    for (var cb = 0; cb < 32; cb = cb + 1) { str_builder_putc(ctl, cb); }
+    str_builder_add_cstr(ctl, "\"\\/\x7f\xc3\xa9");
+    var ctl_json = "\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f"
+        + "\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017"
+        + "\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\\"\\\\/\x7f\xc3\xa9\"";
+    var ctl_name = str_builder_new();
+    str_builder_add_cstr(ctl_name, "\"name\":\"execute_tool ");
+    str_builder_add_cstr(ctl_name, ctl_json);
+    var ctl_value = str_builder_new();
+    str_builder_add_cstr(ctl_value, "{\"key\":\"gen_ai.tool.name\",\"value\":{\"stringValue\":\"");
+    str_builder_add_cstr(ctl_value, ctl_json);
+    var ctl_span = agnosai_otlp_span_json(agnosai_genai_tool_span(str_builder_build(ctl), str_from("a"),
+        str_from("t")), _t_ctx());
+    assert_eq(str_contains(ctl_span, str_builder_build(ctl_name)), 1,
+      "every control character of a tool's name is escaped in the span's name");
+    assert_eq(str_contains(ctl_span, str_builder_build(ctl_value)), 1, "and in the attribute that carries it");
 
     # --- the batch envelope ----------------------------------------------
     var frags = alloc(24);
@@ -715,7 +721,7 @@ fn main(): i64 {
     # reset only rewinds an offset and the stale bytes survive intact. Neither
     # does reading a document after its arena is reset. Both are correct by
     # construction and **unverifiable by assertion here** — recorded in
-    # roadmap section E rather than claimed as tested.
+    # `docs/development/known-unreachable.md` rather than claimed as tested.
     assert(agnosai_otlp_ring_frag_arena(ring) != 0, "the fragment arena exists");
     assert(agnosai_otlp_ring_doc_arena(ring) != 0, "the document arena exists");
     assert(agnosai_otlp_ring_frag_arena(ring) != agnosai_otlp_ring_doc_arena(ring),
@@ -961,26 +967,16 @@ fn main(): i64 {
     # ⚠ This suite had no allocator assertion at all, and that is exactly why
     # the module shipped constructing its builders with `str_builder_new_a` and
     # then making 29 bare `str_builder_add*` + 4 bare `str_builder_build` calls.
-    # A `str_builder` does not remember its allocator (`lib/str.cyr`), so the
-    # arenas received only 88-byte headers and every fragment and document went
+    # A `str_builder` did not remember its allocator before cyrius 6.7.21, so the
+    # arenas received only its header and every fragment and document went
     # to the no-free global bump — ~2.7 KB per span, for process lifetime.
     #
     # Absolute equality against ZERO, not a bound: a
     # round-number threshold asserts less than it looks like it does.
     #
-    # ⚠ **What this does and does NOT catch — mutation-verified 2026-08-12, and
-    # the first version of this comment overclaimed.** Reverting any call that
-    # actually allocates kills it (2 failures each):
-    #   `str_builder_build_a` -> `str_builder_build`, frag arena       KILLED
-    #   `str_builder_build_a` -> `str_builder_build`, doc arena        KILLED
-    #   `_agnosai_otlp_json_str_a` -> stdlib `add_json_str`            KILLED
-    #   `str_from_a` -> `str_from`                                     KILLED
-    # But reverting ONE small `str_builder_add_cstr_a` -> `add_cstr`   SURVIVED,
-    # because `_sb_grow` only allocates when capacity is exceeded — a short
-    # constant appended into an already-grown buffer never reaches the allocator,
-    # so which allocator it would have used is unobservable. A bare `add` is
-    # still wrong (it allocates as soon as it is the call that triggers a grow),
-    # it is simply not detectable here. Read the calls, don't rely on this alone.
+    # ⚠ **What this does and does not catch.** A `str_builder_build` or a `str_from` that forgets its
+    # arena, the fragment's or the document's (`tests/mutants/otlp_names.toml`). Not a bare
+    # `str_builder_add*`: since cyrius 6.7.21 one grows from the allocator its builder was made with.
     var ar = agnosai_otlp_ring_new();
     var asvc = str_from("alloc-probe");
     var aspan = agnosai_genai_chat_span(str_from("gpt-4o"), str_from("hoosh"));

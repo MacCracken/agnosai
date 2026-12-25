@@ -55,8 +55,8 @@ See [Architecture Overview](docs/architecture/overview.md) for detailed design.
 ## Quick Start
 
 ```bash
-# Provision the pinned stdlib snapshot into lib/ FIRST — `cyrius deps` only
-# overlays [deps.NAME] on top of it, and fails against an empty lib/.
+# Provision the pinned stdlib snapshot into lib/ first — `cyrius deps` only
+# overlays [deps.NAME] on top of it, and copies no more of it than those need.
 cyrius lib sync --full
 
 # Resolve dependencies into lib/
@@ -87,15 +87,15 @@ cyrius coverage --min 80
 ## Usage as a Library
 
 AgnosAI ships **both** a binary and a bundle. `cyrius.cyml` carries a `[lib]`
-stanza of **122** modules, and `cyrius distlib` concatenates them into
-`dist/agnosai.cyr` (**51,271 lines** at 2.5.1, stamped with the release) plus a
-`dist/agnosai.deps` sidecar naming the **6** stdlib leaves the fold needs in
+stanza of **131** modules, and `cyrius distlib` concatenates them into
+`dist/agnosai.cyr` (**58,745 lines** at 2.9.1, stamped with the release) plus a
+`dist/agnosai.deps` sidecar naming the **8** stdlib leaves the fold needs in
 scope — so a `[deps.agnosai]` block resolves like any other dependency:
 
 ```cyml
 [deps.agnosai]
 git = "https://github.com/MacCracken/agnosai.git"
-tag = "2.5.1"
+tag = "2.9.1"
 modules = ["dist/agnosai.cyr"]
 ```
 
@@ -105,7 +105,7 @@ would start a server on include. Call the orchestrator directly
 (`agnosai_orchestrator_submit_crew`) or stand up your own serve loop.
 
 Vendoring the tree and `include`-ing the groups you need still works and is what
-[`examples/simple_crew.cyr`](examples/simple_crew.cyr) does — 25 explicit
+[`examples/simple_crew.cyr`](examples/simple_crew.cyr) does — 37 explicit
 `include "src/…"` lines. Cyrius resolution is single-pass, so callees must
 precede callers. A complete, runnable version of the example below is
 [`examples/simple_crew.cyr`](examples/simple_crew.cyr):
@@ -243,15 +243,11 @@ First-class multi-node support:
 
 ## Test Suite
 
-```
-$ cyrius test tests
-...
-116 passed, 0 failed
-```
+`cyrius test tests` runs 135 suites: 17,025 assertions at 2.9.1, and none failed.
 
 ```
 $ cyrius coverage --min 80
-Functions referenced: 1936/1946 (99%)  [reference coverage — a floor, not a correctness proof]
+Functions referenced: 2309/2309 (100%)  [reference coverage — a floor, not a correctness proof]
 ```
 
 Tests cover core types, orchestration (all 4 process modes), DAG cycle detection,

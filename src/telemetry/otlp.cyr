@@ -144,97 +144,12 @@ fn agnosai_otlp_trace_id_is_zero(hi, lo): i64 {
     return 1;
 }
 
-# --- arena-threaded builder primitives -------------------------------------
+# --- builders and allocators -----------------------------------------------
 #
-# ⚠ **A `str_builder` does NOT remember its allocator.** The header is 24 bytes
-# — `{buf, len, cap}` (`lib/str.cyr`) — so `str_builder_new_a(arena)` charges
-# the arena the 88-byte header and NOTHING else: every bare `str_builder_add*`
-# grows through `_sb_grow` → `default_alloc()`, and bare `str_builder_build`
-# builds there too. `str_builder_new_a` states the contract outright — *"Subsequent
-# grows must use the `_a` add variants to keep the same allocator threaded
-# through."*
-#
-# This module violated that from the start: it constructed with `_a` and then
-# made 29 bare `add` calls and 4 bare `build` calls, so both 256 KiB ring arenas
-# held only builder headers and every span fragment and batch document went to
-# the no-free global bump — ~3.9 KB per exported span, on a 1000 ms loop, for
-# process lifetime. Fixed 2026-08-12.
-#
-# `str_builder_putc` and `str_builder_add_json_str` have **no `_a` form**
-# upstream, so the two below are port-local stand-ins. They are the only reason
-# this section exists; delete them if `putc_a` / `add_json_str_a` ever land.
-
-# One byte, through the threaded allocator. `str_builder_add_cstr_a` copies
-# immediately, so the 2-byte NUL-terminated stack buffer is safe.
-fn _agnosai_otlp_putc_a(a, sb, ch): i64 {
-    var b[2];
-    var p = &b;
-    store8(p, ch & 0xFF);
-    store8(p + 1, 0);
-    return str_builder_add_cstr_a(a, sb, p);
-}
-
-# `str_builder_add_json_str` with the allocator threaded.
-#
-# ⚠ **Byte-for-byte identical to `lib/str.cyr`'s and must stay so** — the
-# suites assert the encoded wire, so any divergence here is a wire change. Same
-# escape set: `"`→`\"`, `\`→`\\`, the five named control escapes, `\u00XX` for
-# the remaining controls, and everything >= 0x20 verbatim (RFC 8259 §8.1).
-fn _agnosai_otlp_json_str_a(a, sb, s: Str): i64 {
-    _agnosai_otlp_putc_a(a, sb, 34);
-    _agnosai_otlp_json_body_a(a, sb, s);
-    _agnosai_otlp_putc_a(a, sb, 34);
-    return 0;
-}
-
-# The escaped bytes of `s`, with no quotes — the body of
-# `_agnosai_otlp_json_str_a`, split out so a span name can be written as two
-# escaped parts inside one pair of quotes without building the joined string.
-fn _agnosai_otlp_json_body_a(a, sb, s: Str): i64 {
-    var data = str_data(s);
-    var slen = str_len(s);
-    var ji = 0;
-    while (ji < slen) {
-        var bc = load8(data + ji);
-        if (bc == 34) {
-            _agnosai_otlp_putc_a(a, sb, 92);
-            _agnosai_otlp_putc_a(a, sb, 34);
-        } else { if (bc == 92) {
-                _agnosai_otlp_putc_a(a, sb, 92);
-                _agnosai_otlp_putc_a(a, sb, 92);
-            } else { if (bc == 8) {
-                    _agnosai_otlp_putc_a(a, sb, 92);
-                    _agnosai_otlp_putc_a(a, sb, 98);
-                } else { if (bc == 9) {
-                        _agnosai_otlp_putc_a(a, sb, 92);
-                        _agnosai_otlp_putc_a(a, sb, 116);
-                    } else { if (bc == 10) {
-                            _agnosai_otlp_putc_a(a, sb, 92);
-                            _agnosai_otlp_putc_a(a, sb, 110);
-                        } else { if (bc == 12) {
-                                _agnosai_otlp_putc_a(a, sb, 92);
-                                _agnosai_otlp_putc_a(a, sb, 102);
-                            } else { if (bc == 13) {
-                                    _agnosai_otlp_putc_a(a, sb, 92);
-                                    _agnosai_otlp_putc_a(a, sb, 114);
-                                } else { if (bc < 32) {
-                                        _agnosai_otlp_putc_a(a, sb, 92);
-                                        _agnosai_otlp_putc_a(a, sb, 117);
-                                        _agnosai_otlp_putc_a(a, sb, 48);
-                                        _agnosai_otlp_putc_a(a, sb, 48);
-                                        var hi = (bc >> 4) & 0xF;
-                                        var lo = bc & 0xF;
-                                        if (hi < 10) { _agnosai_otlp_putc_a(a, sb, 48 + hi); }
-                                        else { _agnosai_otlp_putc_a(a, sb, 87 + hi); }
-                                        if (lo < 10) { _agnosai_otlp_putc_a(a, sb, 48 + lo); }
-                                        else { _agnosai_otlp_putc_a(a, sb, 87 + lo); }
-                                    } else {
-                                        _agnosai_otlp_putc_a(a, sb, bc);
-                                    } } } } } } } }
-        ji = ji + 1;
-    }
-    return 0;
-}
+# ⚠ **Pass the allocator to every call on a builder.** Since cyrius 6.7.21 a builder remembers the
+# allocator it was made with and a bare `str_builder_add*` grows from it, but a bare
+# `str_builder_build` still puts its string on the heap that never frees, and a bare call that is
+# refused memory ends the process.
 
 # --- hex ------------------------------------------------------------------
 
@@ -245,7 +160,7 @@ fn _agnosai_otlp_json_body_a(a, sb, s: Str): i64 {
 # `id` precedes `telemetry` in `src/main.cyr`, so this is a reuse, not a copy.
 fn _agnosai_otlp_add_hex_a(a, sb, n, width): i64 {
     for (var i = width - 1; i >= 0; i = i - 1) {
-        _agnosai_otlp_putc_a(a, sb, _agnosai_hex_digit((n >> (i * 4)) & 15));
+        str_builder_putc_a(a, sb, _agnosai_hex_digit((n >> (i * 4)) & 15));
     }
     return 0;
 }
@@ -525,9 +440,9 @@ fn agnosai_otlp_span_context_format_a(a, sc): i64 {
     str_builder_add_cstr_a(a, sb, "00-");
     agnosai_otlp_add_trace_id_a(a, sb, load64(sc + AGN_SPC_TRACE_HI),
       load64(sc + AGN_SPC_TRACE_LO));
-    _agnosai_otlp_putc_a(a, sb, 45);
+    str_builder_putc_a(a, sb, 45);
     _agnosai_otlp_add_hex_a(a, sb, load64(sc + AGN_SPC_SPAN_ID), 16);
-    _agnosai_otlp_putc_a(a, sb, 45);
+    str_builder_putc_a(a, sb, 45);
     _agnosai_otlp_add_hex_a(a, sb, load64(sc + AGN_SPC_FLAGS), 2);
     return str_builder_build_a(a, sb);
 }
@@ -536,14 +451,14 @@ fn agnosai_otlp_span_context_format_a(a, sc): i64 {
 
 # One string attribute: `{"key":"k","value":{"stringValue":"v"}}`.
 #
-# The value goes through `str_builder_add_json_str` (`lib/str.cyr`), which
+# The value goes through `str_builder_add_json_str_a` (`lib/str.cyr`), which
 # emits its own quotes and escapes — a model name or tool name is caller data
 # and can carry a quote or a control byte.
 fn _agnosai_otlp_attr_str_a(a, sb, k, v: Str): i64 {
     str_builder_add_cstr_a(a, sb, "{\"key\":\"");
     str_builder_add_cstr_a(a, sb, k);
     str_builder_add_cstr_a(a, sb, "\",\"value\":{\"stringValue\":");
-    _agnosai_otlp_json_str_a(a, sb, v);
+    str_builder_add_json_str_a(a, sb, v);
     str_builder_add_cstr_a(a, sb, "}}");
     return 0;
 }
@@ -586,7 +501,7 @@ fn _agnosai_otlp_attr_str1_a(a, sb, k, v: Str): i64 {
     str_builder_add_cstr_a(a, sb, "{\"key\":\"");
     str_builder_add_cstr_a(a, sb, k);
     str_builder_add_cstr_a(a, sb, "\",\"value\":{\"arrayValue\":{\"values\":[{\"stringValue\":");
-    _agnosai_otlp_json_str_a(a, sb, v);
+    str_builder_add_json_str_a(a, sb, v);
     str_builder_add_cstr_a(a, sb, "}]}}}");
     return 0;
 }
@@ -659,27 +574,10 @@ fn agnosai_otlp_span_json(span, ctx): i64 {
 fn _agnosai_otlp_span_json_into_a(a, sb, span, ctx): i64 {
     var plain = agnosai_span_is_plain(span);
     _agnosai_otlp_span_open_a(a, sb, ctx);
-    # `<operation> <subject>` (ADR 023), written as two escaped parts inside one
-    # pair of quotes — `agnosai_genai_span_full_name_a` builds the same string,
-    # and this avoids building it. The operation is the span's own `Str`, so
-    # nothing here allocates a name. (Until 2026-08-12 a bare `str_from` of the
-    # name was the last per-span allocation on the global bump.)
     var name = 0;
-    var subject = 0;
-    if (plain == 1) {
-        name = load64(span + AGN_OPS_NAME);
-        subject = load64(span + AGN_OPS_SUBJECT);
-    } else {
-        name = agnosai_genai_span_attr_str(span, AGNOSAI_GENAI_OPERATION_NAME);
-        subject = agnosai_genai_span_name_suffix(span);
-    }
-    _agnosai_otlp_putc_a(a, sb, 34);
-    _agnosai_otlp_json_body_a(a, sb, name);
-    if (subject != 0 && str_len(subject) > 0) {
-        _agnosai_otlp_putc_a(a, sb, 32);
-        _agnosai_otlp_json_body_a(a, sb, subject);
-    }
-    _agnosai_otlp_putc_a(a, sb, 34);
+    if (plain == 1) { name = _agnosai_otlp_plain_name_a(a, span); }
+    else { name = agnosai_genai_span_full_name_a(a, span); }
+    str_builder_add_json_str_a(a, sb, name);
     str_builder_add_cstr_a(a, sb, ",\"kind\":");
     str_builder_add_int_a(a, sb, agnosai_otlp_span_kind(span));
     str_builder_add_cstr_a(a, sb, ",\"startTimeUnixNano\":\"");
@@ -690,6 +588,18 @@ fn _agnosai_otlp_span_json_into_a(a, sb, span, ctx): i64 {
     if (plain == 1) { _agnosai_otlp_plain_attrs_a(a, sb, span); }
     else { _agnosai_otlp_genai_attrs_a(a, sb, span); }
     return _agnosai_otlp_span_close_a(a, sb, ctx);
+}
+
+# A plain span's exported name: `<name> <subject>` in `a`, or the span's own name when it has no subject.
+fn _agnosai_otlp_plain_name_a(a, span): Str {
+    var name = load64(span + AGN_OPS_NAME);
+    var subject = load64(span + AGN_OPS_SUBJECT);
+    if (subject == 0 || str_len(subject) == 0) { return name; }
+    var sb = str_builder_new_a(a);
+    str_builder_add_a(a, sb, name);
+    str_builder_putc_a(a, sb, 32);
+    str_builder_add_a(a, sb, subject);
+    return str_builder_build_a(a, sb);
 }
 
 # A span object up to its name's value: the identity, the `tracestate` and the parent.
@@ -710,7 +620,7 @@ fn _agnosai_otlp_span_open_a(a, sb, ctx): i64 {
     var state = load64(ctx + AGN_OTC_TRACE_STATE);
     if (state != 0) {
         str_builder_add_cstr_a(a, sb, "\"traceState\":");
-        _agnosai_otlp_json_str_a(a, sb, state);
+        str_builder_add_json_str_a(a, sb, state);
         str_builder_add_cstr_a(a, sb, ",");
     }
     str_builder_add_cstr_a(a, sb, "\"name\":");
@@ -978,7 +888,7 @@ fn agnosai_otlp_ring_count(r): i64 {
 # — a reset rewinds an offset and leaves the bytes intact, so use-after-reset
 # reads correct data in a single-threaded test. The accessor pins that two
 # arenas exist; that enqueue targets the right one is correct by construction
-# only. Recorded in `roadmap.md` section E.
+# only. Recorded in `docs/development/known-unreachable.md`.
 fn agnosai_otlp_ring_frag_arena(r): i64 {
     return load64(r + AGN_OTR_FRAG_ARENA);
 }
