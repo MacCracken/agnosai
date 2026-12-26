@@ -44,6 +44,13 @@ old = '''    if (syscall(SYS_FCNTL, fd, AGNOSAI_F_SETFD, AGNOSAI_FD_CLOEXEC) < 0
 new = ""
 
 [[mutant]]
+name = "spawn: the fork leaves another thread's lock held in the child"
+file = "src/sandbox/spawn.cyr"
+suites = ["sandbox_confine"]
+old = '''    var pid = fork_safe();'''
+new = '''    var pid = sys_fork();'''
+
+[[mutant]]
 name = "manager: a default of 0 seconds is no deadline"
 file = "src/sandbox/manager.cyr"
 suites = ["sandbox_manager"]
@@ -273,3 +280,66 @@ file = "src/sandbox/wasm.cyr"
 suites = ["sandbox_wasm"]
 old = '''    config_timeout_ms(cfg, load64(s + AGN_WS_TIMEOUT_MS));'''
 new = ""
+
+[[mutant]]
+name = "live: a stop does not wait for a request"
+file = "src/server/serve.cyr"
+suites = ["server_live"]
+old = '''    var left = agnosai_serve_drain(grace_ms);'''
+new = '''    var left = agnosai_serve_drain(0);'''
+
+[[mutant]]
+name = "semaphore: a wake wakes nobody"
+file = "src/semaphore.cyr"
+suites = ["semaphore"]
+old = '''        syscall(SYS_FUTEX, cur + AGN_SEMW_GRANTED, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, 0, 0, 0);
+'''
+new = ''''''
+
+[[mutant]]
+name = "delegate: waits for the crew it starts"
+file = "src/tools/builtin/delegate.cyr"
+suites = ["tools_builtin_delegate"]
+old = '''    var crew_id = agnosai_orchestrator_submit_crew(orch, spec);'''
+new = '''    var crew_id = agnosai_crew_state_crew_id(agnosai_orchestrator_run_crew(orch, spec));'''
+
+[[mutant]]
+name = "approval: waits on past the crew's deadline"
+file = "src/orchestrator/approval.cyr"
+suites = ["orch_lifecycle"]
+old = '''        if (deadline_ns > 0 && clock_now_ns() >= deadline_ns) { reason'''
+new = '''        if (deadline_ns < 0 && clock_now_ns() >= deadline_ns) { reason'''
+
+[[mutant]]
+name = "retry: waits past the crew's deadline, with no registry"
+file = "src/orchestrator/crew_runner.cyr"
+suites = ["orch_crew_runner"]
+old = '''        deadline = load64(loop + AGN_TL_DEADLINE_NS);
+    }
+    var err = agnosai_with_retry_until_a('''
+new = '''    }
+    var err = agnosai_with_retry_until_a('''
+
+[[mutant]]
+name = "otlp: the exporter's thread exports once and ends"
+file = "src/telemetry/otlp.cyr"
+suites = ["telemetry_otlp"]
+old = '''        if (load64(e + AGN_OTE_STOP) != 0) { break; }
+        agnosai_otlp_exporter_flush(e);'''
+new = '''        if (load64(e + AGN_OTE_STOP) != 0) { break; }
+        agnosai_otlp_exporter_flush(e);
+        break;'''
+
+[[mutant]]
+name = "fleet: a node silent too long is suspect, not offline"
+file = "src/fleet/registry.cyr"
+suites = ["fleet_registry"]
+old = '''            if (elapsed_ms >= off_ttl) {'''
+new = '''            if (elapsed_ms >= off_ttl && elapsed_ms < hb_ttl) {'''
+
+[[mutant]]
+name = "wasm: a free takes the file from a run"
+file = "src/sandbox/wasm.cyr"
+suites = ["sandbox_wasm"]
+old = '''    if (atomic_load(m + AGN_WM_RUNS) == 0) { _agnosai_wasm_module_unlink(m); }'''
+new = '''    _agnosai_wasm_module_unlink(m);'''

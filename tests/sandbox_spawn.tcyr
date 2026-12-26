@@ -719,7 +719,13 @@ fn _t_sp_timeout_keeps_partial_output(): i64 {
     # The primitive returns what it drained before the kill. `process` blanks it
     # to match ProcessResult; spawn does not, and that split is deliberate -
     # see the note on agnosai_spawn_timed_out.
-    var r = _t_sp_deadline("echo early; sleep 60", 500);
+    # A busy machine can take more than half a second to start a shell, so one that was killed before it wrote is given
+    # four times as long.
+    var r = 0;
+    for (var ms = 500; ms <= 32000; ms = ms * 4) {
+        r = _t_sp_deadline("echo early; sleep 60", ms);
+        if (str_contains_cstr(agnosai_spawn_stdout(r), "early") == 1) { break; }
+    }
     assert(agnosai_spawn_timed_out(r) == 1, "the child was killed");
     assert(str_contains_cstr(agnosai_spawn_stdout(r), "early") == 1,
       "output produced before the deadline is still readable");

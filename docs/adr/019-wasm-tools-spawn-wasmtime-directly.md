@@ -235,4 +235,4 @@ development box 305 of them had built up in `/tmp`.
 ⚠ **Not while a run holds it.** A tool removed mid-call must not have its module pulled out from under wasmtime. A run
 counts itself in before kavach opens the file and out after, the free sets a flag, and whichever of the two comes last
 unlinks, once. A run that starts after the free is refused with `WASM module was freed: its tool was removed`. Measured
-in `tests/sandbox_wasm.tcyr`: a module freed 400 ms into a run that holds it keeps its file until that run ends.
+in `tests/sandbox_wasm.tcyr`: a module freed while a run holds it keeps its file until that run ends.

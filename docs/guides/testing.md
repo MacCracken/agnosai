@@ -94,6 +94,14 @@ And when waiting for something to happen on another thread:
 - **Never sleep and then assume.** Sleeping to give a bug time to show is fine, as a slow machine then only makes the test
   weaker. Sleeping to give the code time to finish is not.
 - **Two threads that were started in order do not arrive in order.** Wait to see the first arrive before starting the second.
+- **To show that a wait lasted as long as another thread took, read the clock before you start that thread.** Read after it, the
+  clock can already be late, and a wait that was right looks too short.
+
+What a run allocates depends on its threads too. A buffer on the global heap grows where it is when nothing was allocated after it,
+so a run with more than one thread does not take the same number of bytes each time, and not always the same in the least of twenty
+runs either. That is how one of these tests failed on GitHub and never here. **To compare what two such runs cost, build the crew in a crew
+arena** (`src/crew_arena.cyr`), which moves a block to grow it whoever allocated last, and read `agnosai_crew_arena_used`.
+`_t_wave_cost` in `tests/orch_crew_runner.tcyr` does this. With one thread, `alloc_used` is exact as it is.
 
 **Try it on a busy machine without having one:**
 

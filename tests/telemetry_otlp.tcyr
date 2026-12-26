@@ -97,6 +97,12 @@ fn _t_exporter_takes_no_signal(): i64 {
     return 0;
 }
 
+# Wait up to a minute for `e` to have exported `n` spans, and answer how many it has.
+fn _t_exported(e, n): i64 {
+    for (var i = 0; i < 6000 && agnosai_otlp_exporter_exported(e) < n; i = i + 1) { sleep_ms(10); }
+    return agnosai_otlp_exporter_exported(e);
+}
+
 fn _t_live_threads(): i64 {
     var names = dir_list(str_from("/proc/self/task"));
     var live = 0;
@@ -867,16 +873,14 @@ fn main(): i64 {
     agnosai_otlp_ring_enqueue(agnosai_otlp_exporter_ring(bg), tool, _t_ctx());
     agnosai_otlp_exporter_start(bg);
     assert_eq(_t_live_threads(), before_bg + 1, "start runs one exporter thread");
-    sleep_ms(200);
-    assert(agnosai_otlp_exporter_exported(bg) >= 1,
+    assert(_t_exported(bg, 1) >= 1,
       "the background thread flushed the queued span on its own");
     assert_eq(agnosai_otlp_ring_count(agnosai_otlp_exporter_ring(bg)), 0,
       "draining the ring as it went");
 
     # It keeps going, rather than flushing once and falling out of the loop.
     agnosai_otlp_ring_enqueue(agnosai_otlp_exporter_ring(bg), crew, _t_ctx());
-    sleep_ms(200);
-    assert(agnosai_otlp_exporter_exported(bg) >= 2, "and keeps flushing on each interval");
+    assert(_t_exported(bg, 2) >= 2, "and keeps flushing on each interval");
 
     agnosai_otlp_exporter_stop(bg);
     assert_eq(agnosai_otlp_exporter_stopping(bg), 1, "and stops when asked");

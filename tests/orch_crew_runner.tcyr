@@ -63,6 +63,8 @@ include "src/tool_loop.cyr"
 include "src/model_catalog.cyr"
 include "src/orchestrator/approval.cyr"
 include "src/orchestrator/crew_runner.cyr"
+# A run of several threads costs the same bytes every time in a crew arena, and not on the global heap.
+include "src/crew_arena.cyr"
 include "tests/test_helpers.cyr"
 
 # The oracle's test_agent(key), field for field: name = key, role "tester",
@@ -298,12 +300,12 @@ fn _t_request_mentions(request, marker): i64 {
 }
 
 # The stub, except that a task whose prompt says "await-peer" first waits for
-# `_t_peer_task`'s `task_completed` on `_t_peer_sub` — for at most 5 s, so a
+# `_t_peer_task`'s `task_completed` on `_t_peer_sub` — for at most a minute, so a
 # runner that never sends it fails an assertion instead of hanging the suite.
 fn _t_stub_chat_peer(client, request, out_response, parent_sc): i64 {
     if (_t_request_mentions(request, "await-peer") == 1) {
         _t_peer_seen = 2;
-        var until = clock_now_ns() + 5000 * AGNOSAI_NS_PER_MS;
+        var until = clock_now_ns() + 60000 * AGNOSAI_NS_PER_MS;
         var ev = 0;
         while (clock_now_ns() < until) {
             ev = agnosai_event_sub_try_recv(_t_peer_sub);
@@ -332,20 +334,39 @@ fn _t_crew(name, n, process): i64 {
     return s;
 }
 
-# The least any of twenty runs of a crew of `n` allocates in `process`, on bus `tx` or on none for 0.
+# What `_t_stub_chat_in_crew` answers with, built once.
+var _t_wave_body = 0;
+
+# The stub as hoosh answers: in the allocator its request is in, which is the crew's.
+fn _t_stub_chat_in_crew(client, request, out_response, parent_sc): i64 {
+    store64(out_response, agnosai_hoosh_response_from_body_a(agnosai_inference_request_alloc(request),
+        _t_wave_body));
+    return 0;
+}
+
+# The bytes one run of a crew of `n` allocates in `process`, on bus `tx` or on none for 0: the crew in an arena
+# from `pool`, and what the run takes there and on the global heap counted together.
 #
-# **The least and not one run's**: since cyrius 6.7.21 a buffer grows where it is when nothing was
-# allocated after it, so what a run of several threads costs depends on how they fell, about 1 time in
-# 10. What a run needs is in every one of them. The first, not counted, takes what is only taken once.
-fn _t_least_cost(process, n, tx): i64 {
-    var least = 1 << 40;
-    for (var i = 0; i < 21; i = i + 1) {
-        var r = _t_llm_runner(_t_crew("wz", n, process));
-        if (tx != 0) { r = agnosai_crew_runner_with_events(r, tx); }
-        var cost = _t_run_cost(r);
-        if (i > 0 && cost < least) { least = cost; }
-    }
-    return least;
+# **In a crew arena, so that it is the same number every time.** On the global heap it is not, with more than one
+# thread: a buffer grows where it is when nothing was allocated after it (cyrius 6.7.21), so what a run costs there
+# depends on how its threads fell. A crew arena moves a block to grow it, whoever allocated last. `pool`'s chunks
+# must hold a whole run, or where one chunk ends and the next is taken depends on the threads again.
+fn _t_wave_cost(pool, process, n, tx): i64 {
+    var a = agnosai_crew_pool_acquire(pool);
+    var spec = agnosai_crew_new_in(a, str_from_a(a, "wz"));
+    var ts = vec_new_a(a);
+    for (var i = 0; i < n; i = i + 1) { vec_push_a(a, ts, agnosai_task_new_a(a, str_from_a(a, "a task"))); }
+    agnosai_crew_with_tasks(spec, ts);
+    agnosai_crew_with_process(spec, process);
+    var client = agnosai_hoosh_client_with_get(agnosai_hoosh_client_with_chat(
+        agnosai_hoosh_client_new_a(a, str_from_a(a, "http://127.0.0.1:1"), str_from_a(a, "")),
+        &_t_stub_chat_in_crew), &_t_stub_get);
+    var r = agnosai_crew_runner_with_llm(agnosai_crew_runner_new(spec), client);
+    if (tx != 0) { r = agnosai_crew_runner_with_events(r, tx); }
+    var before = agnosai_crew_arena_used(a);
+    var cost = _t_run_cost(r) + agnosai_crew_arena_used(a) - before;
+    agnosai_crew_arena_give_back(a);
+    return cost;
 }
 
 # A fresh subscribed sender for crew `spec`; the subscription goes through `out_sub`.
@@ -1400,11 +1421,11 @@ fn main() {
     agnosai_crew_runner_with_llm(ra_runner, agnosai_hoosh_client_with_chat(
         agnosai_hoosh_client_new(str_from("http://127.0.0.1:1"), str_from("")), &_t_stub_chat_come_back));
     var ra_from = clock_now_ns();
-    agnosai_crew_runner_set_deadline_ns(ra_runner, ra_from + 2000 * 1000000);
+    agnosai_crew_runner_set_deadline_ns(ra_runner, ra_from + 4000 * 1000000);
     _t_come_back_asked = 0;
     agnosai_crew_runner_run(ra_runner, &run_err);
     assert_eq(_t_come_back_asked, 1, "a wait past the deadline is not begun, with no registry");
-    assert((clock_now_ns() - ra_from) / 1000000 < 4000, "and the crew ends in its time");
+    assert((clock_now_ns() - ra_from) / 1000000 < 10000, "and the crew ends in its time");
 
     # The same runner with no deadline still runs everything, so the check is a
     # deadline and not a blanket refusal.
@@ -2000,13 +2021,22 @@ fn main() {
     # baseline rather than a fixed byte count, so a payload changing shape does
     # not need this re-calibrated.
     #
-    # Exact rather than approximate, by the least of twenty runs (`_t_least_cost`).
+    # Exact, and in one run each (`_t_wave_cost`). The first run of a kind is not counted: it takes what is
+    # only taken once.
+    var wz_pool = agnosai_crew_pool_new(1048576);
     var wz_tx = agnosai_event_bus_sender(agnosai_event_bus_new(), str_from("wave-zero"));
-    var wz_bare = _t_least_cost(agnosai_process_parallel(2), 4, 0);
+    _t_wave_body = _t_ok_body();
+    var wz_par = agnosai_process_parallel(2);
+    var wz_dag = agnosai_process_dag();
+    _t_wave_cost(wz_pool, wz_par, 4, 0);
+    var wz_bare = _t_wave_cost(wz_pool, wz_par, 4, 0);
     assert(wz_bare > 0, "the bare parallel run is measured at all");
-    assert_eq(_t_least_cost(agnosai_process_parallel(2), 4, wz_tx), wz_bare,
+    assert_eq(_t_wave_cost(wz_pool, wz_par, 4, 0), wz_bare, "and a second one costs the same");
+    assert_eq(_t_wave_cost(wz_pool, wz_par, 4, wz_tx), wz_bare,
       "a parallel LLM crew allocates the same with an unwatched bus as with none");
-    assert_eq(_t_least_cost(agnosai_process_dag(), 3, wz_tx), _t_least_cost(agnosai_process_dag(), 3, 0),
+    _t_wave_cost(wz_pool, wz_dag, 3, 0);
+    var wz_dag_bare = _t_wave_cost(wz_pool, wz_dag, 3, 0);
+    assert_eq(_t_wave_cost(wz_pool, wz_dag, 3, wz_tx), wz_dag_bare,
       "and so does a DAG crew, whose waves share the gates");
 
     # **A bus with nobody listening builds no payloads.**

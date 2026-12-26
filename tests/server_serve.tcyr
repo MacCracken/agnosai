@@ -330,7 +330,7 @@ fn _t_detached_threads_free_their_stacks(): i64 {
     assert(before > 0, "we can read /proc/self/maps at all");
 
     for (var i = 0; i < 8; i = i + 1) { thread_create_detached(&_t_noop_thread, 0); }
-    sleep_ms(400);
+    for (var w = 0; w < 6000 && _t_vma_count() > before; w = w + 1) { sleep_ms(10); }
     assert_eq(_t_vma_count() - before, 0,
       "8 DETACHED threads leave zero mappings behind — what the callback path relies on");
 
@@ -485,7 +485,7 @@ fn _t_callback_on_the_wire(says): i64 {
     _tl_start(SK_WARN);
     _agnosai_serve_callback_thread(cb);
     _tl_stop();
-    for (var w = 0; w < 5000 && atomic_load(&_t_wire_got) == 0; w = w + 1) { sleep_ms(1); }
+    for (var w = 0; w < 60000 && atomic_load(&_t_wire_got) == 0; w = w + 1) { sleep_ms(1); }
     var got = atomic_load(&_t_wire_got);
     if (got != 0) { thread_join(th); }
     sock_close(lfd);
@@ -523,7 +523,7 @@ fn _t_slow_callback(arena, method, url, headers, opts, timeout_ms, body, body_le
 # nothing else would hold the process until the POST is out.
 fn _t_callback_is_in_flight(): i64 {
     var rsp = agnosai_route_json(HTTP_OK, bayan_json_v_obj_new());
-    for (var w = 0; w < 5000 && agnosai_serve_inflight() != 0; w = w + 1) { sleep_ms(1); }
+    for (var w = 0; w < 60000 && agnosai_serve_inflight() != 0; w = w + 1) { sleep_ms(1); }
     assert_eq(agnosai_serve_inflight(), 0, "nothing is in flight before it");
     agnosai_serve_set_callback_transport(&_t_slow_callback);
     var sent = agnosai_serve_dispatch_callback(_t_callback_body("https://example.com/cb"), rsp);
@@ -1683,14 +1683,24 @@ fn _t_sse_uppercase_id_canonicalises(): i64 {
 var _t_sse_bus = 0;
 var _t_sse_crew = 0;
 
-# End the crew after a delay, closing the handler's subscription.
+# Wait up to a minute for the handler to follow the crew: the test's own subscription is there from the start.
+#
+# A fixed sleep is a race. An event sent before the handler follows is one it never sees, and a crew that
+# ended before is one it does not find.
+fn _t_sse_followed(): i64 {
+    var tx = agnosai_event_bus_sender(_t_sse_bus, _t_sse_crew);
+    for (var w = 0; w < 6000 && agnosai_event_sender_receiver_count(tx) < 2; w = w + 1) { sleep_ms(10); }
+    return tx;
+}
+
+# End the crew once the handler follows it, closing the handler's subscription.
 #
 # **Every test against a LIVE crew needs one of these.** A live stream is
 # correct precisely because it does not end on its own, so a suite that forgets
 # to close the crew hangs rather than failing — which is how this helper came to
 # exist.
 fn _t_sse_closer(arg) {
-    sleep_ms(150);
+    _t_sse_followed();
     agnosai_event_bus_remove(_t_sse_bus, _t_sse_crew);
     return 0;
 }
@@ -1698,8 +1708,7 @@ fn _t_sse_closer(arg) {
 # Publish one event, then end the crew — which closes the handler's subscription
 # and is what lets the stream terminate.
 fn _t_sse_feeder(arg) {
-    sleep_ms(120);
-    var tx = agnosai_event_bus_sender(_t_sse_bus, _t_sse_crew);
+    var tx = _t_sse_followed();
     var d = bayan_json_v_obj_new();
     bayan_json_v_obj_set(d, str_from("step"), bayan_json_v_str_new(str_from("one")));
     agnosai_event_sender_send(tx, agnosai_crew_event_new(_t_sse_crew,

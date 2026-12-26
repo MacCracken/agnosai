@@ -7,9 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.9.1] — 2026-12-24
+## [2.9.1] — 2026-12-25
 
-majra 2.13.1, whose lists are no longer freed twice on this cyrius. Nothing public is added or taken away, and no answer changes.
+majra 2.13.1, whose lists are no longer freed twice on this cyrius, and a sandboxed tool that says it was refused where it could wait out its
+deadline. Nothing public is added or taken away, and no other answer changes.
 
 ### Fixed
 
@@ -24,10 +25,27 @@ majra 2.13.1, whose lists are no longer freed twice on this cyrius. Nothing publ
   affected. **A consumer is, if it calls one itself** in a program built with `dist/agnosai.cyr`, as it gets the majra that agnosai names
   unless it names another. With 40 entries, each of the fourteen left one to four blocks that were then handed out twice, and with 2.13.1
   none. majra's Redis and PostgreSQL clients, which are in a bundle agnosai does not name, had the same fault.
+- **A tool whose confinement is refused could reach its deadline instead of saying so**, when another thread allocated as it was started.
+  `fork` copies one thread, so the allocator's lock, held by another at that moment, stayed held in the child. A child whose confinement a
+  step refuses allocates the error there, before it runs the tool, and waited for that lock until it was killed.
+  - agnosai's own spawner did it, for a process and a Python tool, and holds the allocator's locks across the fork now (cyrius's `fork_safe`).
+    kavach's did it, for a WASM tool, and 3.14.10 holds them.
+  - Two threads started tools whose confinement was refused, beside two that allocated, with a deadline of 2 s. **Of 600 process runs 53
+    reached the deadline with 2.9.0, and of 600 WASM runs 19. With 2.9.1 none did.** They were refused for a landlock path that was gone,
+    and for the 16 landlock domains the kernel stacks.
+  - A child whose confinement holds asks for no memory. 600 runs of each kind beside the same two threads all finished, with 2.9.0 too.
+  - The `agnosai` server was not affected: its own four tools run inside it, and it starts no sandboxed one. A program that registers Python
+    or WASM tools, or calls the sandbox itself from several threads, was.
 
 ### Changed
 
-- **Dependencies**: majra 2.13.0 → 2.13.1, ai-hwaccel 2.5.6 → 2.5.7, tyche 1.2.2 → 1.2.3, sigil 3.14.9 → 3.14.10. cyrius stays at 6.7.24.
+- **Dependencies**: majra 2.13.0 → 2.13.1, bote 3.8.15 → 3.9.0, kavach 3.14.9 → 3.14.10, ai-hwaccel 2.5.6 → 2.5.7, tyche 1.2.2 → 1.2.3,
+  sigil 3.14.9 → 3.14.10. cyrius stays at 6.7.24.
+  - kavach 3.14.10 has the fork above. What its changelog lists as changed behaviour is attestation, its audit chain and `kavach_lock_cell`,
+    and agnosai uses none of them.
+  - **agnosai calls no function of bote's, or of libro's**, which comes with it (2.11.3 → 2.15.0). A consumer that does gets both from here
+    unless it names its own, and their changelogs say what they answer differently: libro's fixed retention periods, for one, are a day or two
+    longer. bote 3.9.0 needs cyrius 6.7.21, and `dist/agnosai.cyr` needs 6.7.23 anyway.
   - **ai-hwaccel 2.5.7 lets a sleeping GPU sleep.** Looking for hardware could power up a laptop's second GPU, each time. Such a GPU is
     still found, with its name and its memory. An empty `AI_HWACCEL_DATA_DIR` counts as unset.
   - ⚠ **Not ai-hwaccel 2.6.0.** A function in it has the name of one in patra, and does the opposite: in a program with both, patra's JSON writer
@@ -59,6 +77,30 @@ majra 2.13.1, whose lists are no longer freed twice on this cyrius. Nothing publ
 - Every control character in a tool's name, U+0000 to U+001F, on the wire as RFC 8259 writes it, in the span's name and in its attribute. A
   plain span with an empty subject, and one that is written in an arena and keeps nothing outside it. `tests/mutants/otlp_names.toml`: eight
   changes that break one of these on purpose, each noticed by a test.
+- A child whose confinement is refused, forked while another thread holds the allocator's lock, answers at once with the step that refused it
+  (`tests/sandbox_confine.tcyr`). `tests/mutants/waits.toml` has the plain `fork` as a change this has to notice, and it does.
+- **`orch_crew_runner` could fail by chance, and did on GitHub.** It compares what a crew allocates on an event bus nobody listens to with
+  what it allocates on none, which must be the same, and counted the global heap, by the least of twenty runs. What a run with more than one
+  thread takes there depends on how the threads fell, as a buffer grows where it is when nothing was allocated after it (cyrius 6.7.21), and
+  twenty runs did not always hold one that took the least. The crews are now in a crew arena, where every run takes the same: 72,000 parallel
+  runs and as many of a DAG, on one CPU, two, four and sixteen, gave one number for each. The suite passed 300 times in a row on x86_64, and
+  100 under an aarch64 emulator.
+  `tests/mutants/unwatched_bus.toml`: a worker that is handed the bus with nobody listening, and a `task_started` and a `task_completed` built
+  for nobody. The test failed on each in 100 runs of 100.
+- **Fifteen more suites could fail on a machine that stood still at the wrong moment**, and have what they need not to:
+  - Read after a second thread was started, a clock can already be late, and a wait that was right looks too short: `semaphore`, `shutdown` and
+    `server_hot_config` read it first.
+  - Slept, and then took it that another thread was done: `telemetry_otlp` and `server_serve` wait to see it.
+  - Gave up after 2 to 5 seconds: `server_routes_sse`, `llm_inference_queue`, `server_live`, `server_routes_approval` and `orch_resume` give up
+    after a minute, and so do two waits in `server_serve` and one in `orch_crew_runner`, where a deadline of 2 s is now 4.
+  - Left too little time before a deadline: `orch_lifecycle` and `sandbox_spawn` try again with more, `fleet_registry` puts a node's last heartbeat
+    back instead of waiting, and `sandbox_wasm` looks for the run it wants to interrupt instead of guessing at it, and gives the one that has to
+    finish two minutes and not 300 ms, which it failed in one run of 25 on two busy CPUs.
+  - `server_live` shows that a stop waits for a request by holding the model's answer back, and `tools_builtin_delegate` that a delegation does
+    not wait for its crew by holding the crew back. Both compared times, or hoped to look soon enough.
+  - `tests/mutants/waits.toml` has eight more changes that these suites have to notice, and they do.
+- [The guide to testing](docs/guides/testing.md#a-test-must-not-fail-because-the-machine-is-busy) says how to compare what two runs with more than
+  one thread cost, and when to read the clock.
 
 ## [2.9.0] — 2026-12-24
 

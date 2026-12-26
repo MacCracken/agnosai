@@ -104,21 +104,48 @@ fn _t_stopper(arg): i64 {
 var _t_hold_ms = 0;
 var _t_again_ms = 0;
 var _t_again_n = 1;
+var _t_widest_gap = 0;
+var _t_requests_done = 0;
 
 # A request in flight for `_t_hold_ms`; with `_t_again_ms` above 0, `_t_again_n` more begin one after
-# another, each that long after the last ended.
+# another, each that long after the last ended. `_t_widest_gap` is the longest nothing was in flight between two.
 fn _t_request(arg): i64 {
     sleep_ms(_t_hold_ms);
-    _agnosai_serve_leave();
-    if (_t_again_ms > 0) {
-        for (var k = 0; k < _t_again_n; k = k + 1) {
-            sleep_ms(_t_again_ms);
-            _agnosai_serve_enter();
-            sleep_ms(_t_hold_ms);
-            _agnosai_serve_leave();
-        }
+    for (var k = 0; _t_again_ms > 0 && k < _t_again_n; k = k + 1) {
+        var left = clock_now_ms();
+        _agnosai_serve_leave();
+        sleep_ms(_t_again_ms);
+        _agnosai_serve_enter();
+        var gap = clock_now_ms() - left;
+        if (gap > _t_widest_gap) { _t_widest_gap = gap; }
+        sleep_ms(_t_hold_ms);
     }
+    _agnosai_serve_leave();
+    atomic_store(&_t_requests_done, 1);
     return 0;
+}
+
+# How long a drain waits for `1 + again` requests of 300 ms, 10 ms apart, or -1 when it did not find the
+# server drained.
+#
+# A gap that grew to the quiet period does end the drain, and a machine that stops for that long makes one.
+# Such a run says nothing, so it is made again.
+fn _t_drain_back_to_back(again): i64 {
+    _t_again_n = again;
+    for (var i = 0; i < 20; i = i + 1) {
+        _t_widest_gap = 0;
+        atomic_store(&_t_requests_done, 0);
+        # The clock before the thread: a request that began while this one stood still has a head start.
+        var t = clock_now_ms();
+        _agnosai_serve_enter();
+        thread_create_detached(&_t_request, 0);
+        var left = agnosai_serve_drain(60000);
+        var took = clock_now_ms() - t;
+        while (atomic_load(&_t_requests_done) == 0) { sleep_ms(5); }
+        if (left != 0) { return 0 - 1; }
+        if (_t_widest_gap < AGNOSAI_SHUTDOWN_QUIET_MS) { return took; }
+    }
+    return 0 - 1;
 }
 
 fn _t_drain_suite(): i64 {
@@ -132,9 +159,9 @@ fn _t_drain_suite(): i64 {
 
     _t_hold_ms = 120;
     _t_again_ms = 0;
+    var t1 = clock_now_ms();
     _agnosai_serve_enter();
     thread_create_detached(&_t_request, 0);
-    var t1 = clock_now_ms();
     assert_eq(agnosai_serve_drain(60000), 0, "a request in flight is waited for");
     assert(clock_now_ms() - t1 >= 115, "until it has finished");
     assert_eq(agnosai_serve_inflight(), 0, "and the count is back to nothing");
@@ -146,20 +173,10 @@ fn _t_drain_suite(): i64 {
     AGNOSAI_SHUTDOWN_QUIET_MS = 250;
     _t_hold_ms = 300;
     _t_again_ms = 10;
-    _agnosai_serve_enter();
-    thread_create_detached(&_t_request, 0);
-    var t2 = clock_now_ms();
-    assert_eq(agnosai_serve_drain(60000), 0, "two requests back to back are both waited for");
-    assert(clock_now_ms() - t2 >= 605, "the second as well as the first");
+    assert(_t_drain_back_to_back(1) >= 605, "two requests back to back are both waited for");
 
     # And a third: the quiet period starts again at each gap, rather than once at the first.
-    _t_again_n = 2;
-    _agnosai_serve_enter();
-    thread_create_detached(&_t_request, 0);
-    var t2b = clock_now_ms();
-    assert_eq(agnosai_serve_drain(60000), 0, "three requests back to back are all waited for");
-    assert(clock_now_ms() - t2b >= 915, "the third as well");
-    _t_again_n = 1;
+    assert(_t_drain_back_to_back(2) >= 915, "three requests back to back are all waited for");
     AGNOSAI_SHUTDOWN_QUIET_MS = keep_quiet;
 
     # One that outlasts the grace is left, and counted.

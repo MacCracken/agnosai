@@ -199,7 +199,7 @@ Applied to the six:
     parallel crew was checked;
   - `task_completed` going out as *its* worker is joined, not at the end of its
     batch, is checked by a stub that holds the second task of a two-wide batch
-    until it sees the first task's `task_completed`, with a 5 s bound. A runner
+    until it sees the first task's `task_completed`, or for a minute. A runner
     that joined the whole batch before reporting any of it would still be
     blocked on that second worker, so the wait runs out. The batch-granularity
     checks pass under both shapes, so this mutant survived every test until a

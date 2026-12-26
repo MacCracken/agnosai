@@ -72,6 +72,12 @@ fn _t_v237_form(): i64 {
     return 0;
 }
 
+# Put node `id`'s last heartbeat `ms` back.
+fn _t_last_heard(r, id: Str, ms): i64 {
+    store64(agnosai_node_registry_get(r, id) + AGN_NI_LAST_HEARTBEAT_INSTANT, clock_now_ns() - ms * 1000000);
+    return 0;
+}
+
 fn main(): i64 {
     # --- oracle: register_and_retrieve ----------------------------------
     var reg = agnosai_node_registry_new();
@@ -123,26 +129,26 @@ fn main(): i64 {
     assert(hb_wall > 0, "the wall-clock heartbeat is populated");
 
     # --- oracle: status_transitions -------------------------------------
-    # The oracle's own TTLs and sleeps, for its stated reason: wide gaps so CI
-    # jitter cannot skip Suspect.
-    var r3 = agnosai_node_registry_with_ttl(50, 500);
+    # The oracle sleeps, with wide gaps so that a slow machine cannot skip Suspect. Here the last
+    # heartbeat is put back instead, so that no pause short of ten minutes can.
+    var r3 = agnosai_node_registry_with_ttl(50, 600000);
     var id3 = agnosai_node_registry_register(r3, str_from("n"), str_from("a"), 0, 0, vec_new());
     assert_eq(agnosai_node_info_status(agnosai_node_registry_get(r3, id3)), AGNOSAI_NODE_ONLINE,
       "starts Online");
-    sleep_ms(80);
+    _t_last_heard(r3, id3, 80);
     agnosai_node_registry_update_statuses(r3);
     assert_eq(agnosai_node_info_status(agnosai_node_registry_get(r3, id3)), AGNOSAI_NODE_SUSPECT,
       "past the heartbeat TTL but inside the offline TTL -> Suspect");
-    sleep_ms(500);
+    _t_last_heard(r3, id3, 600100);
     agnosai_node_registry_update_statuses(r3);
     assert_eq(agnosai_node_info_status(agnosai_node_registry_get(r3, id3)), AGNOSAI_NODE_OFFLINE,
       "past the offline TTL -> Offline");
 
     # --- past the oracle: the arm ORDER is observable -------------------
-    # The oracle sleeps past BOTH thresholds, so it cannot tell whether Offline
+    # The oracle goes past BOTH thresholds, so it cannot tell whether Offline
     # is tested first. It must be: the TTLs overlap by construction, so a
     # Suspect-first implementation pins a long-dead node at Suspect forever.
-    # 600 ms is past both 50 and 500 — Suspect-first would answer Suspect here.
+    # 600,100 ms is past both 50 and 600,000 — Suspect-first would answer Suspect here.
     assert_eq(agnosai_node_info_status(agnosai_node_registry_get(r3, id3)), AGNOSAI_NODE_OFFLINE,
       "a node past BOTH thresholds is Offline, not Suspect — Offline is tested first");
 

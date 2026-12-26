@@ -88,7 +88,7 @@ cyrius coverage --min 80
 
 AgnosAI ships **both** a binary and a bundle. `cyrius.cyml` carries a `[lib]`
 stanza of **131** modules, and `cyrius distlib` concatenates them into
-`dist/agnosai.cyr` (**58,745 lines** at 2.9.1, stamped with the release) plus a
+`dist/agnosai.cyr` (**58,748 lines** at 2.9.1, stamped with the release) plus a
 `dist/agnosai.deps` sidecar naming the **8** stdlib leaves the fold needs in
 scope — so a `[deps.agnosai]` block resolves like any other dependency:
 

@@ -587,15 +587,15 @@ fn _t_free_during_run_suite(): i64 {
     sys_mkdir(_T_ROOT, 0x1FF);
     var err: i64[1];
     store64(&err, 0);
-    _t_hold_sandbox = agnosai_wasm_sandbox_with_limits(67108864, 1500);
+    _t_hold_sandbox = agnosai_wasm_sandbox_with_limits(67108864, 5000);
     agnosai_wasm_sandbox_set_fuel(_t_hold_sandbox, _T_FUEL_PAST_ANY_DEADLINE);
     _t_hold_module = _t_spin(_t_hold_sandbox, &err);
     if (_t_hold_module == 0) { return assert(0, "a guest that never ends loads"); }
     var path = str_clone(agnosai_wasm_module_path(_t_hold_module));
     _t_hold_done = 0;
     var t = thread_create(&_t_hold_runner, 0);
-    # Long enough for wasmtime to be running it, well inside its 1.5 s deadline.
-    sleep_ms(400);
+    # Once the run holds the module, and well inside its 5 s deadline.
+    for (var w = 0; w < 6000 && atomic_load(_t_hold_module + AGN_WM_RUNS) == 0; w = w + 1) { sleep_ms(10); }
     assert_eq(atomic_load(&_t_hold_done), 0, "the guest is still running");
     assert_eq(agnosai_wasm_module_free(_t_hold_module), 1, "its module is freed meanwhile");
     assert_eq(file_exists(str_data(path)), 1,
@@ -624,7 +624,9 @@ fn _t_v237_events(): i64 {
         _t_write_nop_module(path);
         var nop = agnosai_wasm_load_module_from_file(s, path, &err);
         assert_neq(nop, 0, "a module to run");
-        agnosai_wasm_execute(s, nop, str_from("abc"), &err);
+        # In a sandbox of its own: starting the runtime can take a busy machine longer than 300 ms.
+        var roomy = agnosai_wasm_sandbox_with_limits(67108864, 120000);
+        agnosai_wasm_execute(roomy, nop, str_from("abc"), &err);
         _tl_saw("executing WASM module input_len=3", "a run says what it was given");
         _tl_saw("WASM execution complete exit_code=0 stdout_len=0", "and how it ended");
         _tl_never("interrupted by its deadline", "with no deadline to report");

@@ -849,18 +849,25 @@ fn test_registry_rollup(): i64 {
     assert_eq(agnosai_approval_gate_pending_count(agnosai_orchestrator_approval_gate(o)), 0,
       "and the request is withdrawn");
 
-    # Out of time while it waits.
-    var dts = vec_new();
-    vec_push(dts, _t_risky("risky, out of time", AGNOSAI_RISK_HIGH));
-    var dspec = _t_crew_of("lc-deadline-waiting", dts, agnosai_process_sequential());
-    var dsub: i64[1];
-    var dr = _t_runner(dspec, &_t_stub_chat, &dsub);
-    agnosai_crew_runner_with_approval(dr, agnosai_approval_gate_new(), 0);
-    agnosai_crew_runner_set_deadline_ns(dr, clock_now_ns() + 100 * AGNOSAI_NS_PER_MS);
-    var err: i64[1];
-    store64(&err, 0);
-    var dst = agnosai_crew_runner_run(dr, &err);
-    var devs = _t_drain(load64(&dsub));
+    # Out of time while it waits. A machine that stands still for the crew's 100 ms ends it before it waits
+    # for anyone, so it is then given four times as long.
+    var dspec = 0;
+    var dst = 0;
+    var devs = 0;
+    for (var ms = 100; ms <= 25600; ms = ms * 4) {
+        var dts = vec_new();
+        vec_push(dts, _t_risky("risky, out of time", AGNOSAI_RISK_HIGH));
+        dspec = _t_crew_of("lc-deadline-waiting", dts, agnosai_process_sequential());
+        var dsub: i64[1];
+        var dr = _t_runner(dspec, &_t_stub_chat, &dsub);
+        agnosai_crew_runner_with_approval(dr, agnosai_approval_gate_new(), 0);
+        agnosai_crew_runner_set_deadline_ns(dr, clock_now_ns() + ms * AGNOSAI_NS_PER_MS);
+        var err: i64[1];
+        store64(&err, 0);
+        dst = agnosai_crew_runner_run(dr, &err);
+        devs = _t_drain(load64(&dsub));
+        if (_t_count(devs, "approval_requested") > 0) { break; }
+    }
     _tl_assert_legal(devs, agnosai_crew_id(dspec), "a crew whose deadline passes while a task awaits");
     assert(str_eq_cstr(_t_str_of(_t_find(devs, "approval_decided"), "reason"), "deadline") == 1,
       "its task's wait ends at the deadline");

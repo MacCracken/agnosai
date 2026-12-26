@@ -86,7 +86,8 @@ fn _t_free_port(lo, hi): i64 {
 
 var _T_GW_LFD = 0;
 var _T_GW_PORT = 0;
-var _T_GW_DELAY_MS = 0;
+# 1 while the gateway holds its answers back.
+var _T_GW_HOLD = 0;
 var _T_GW_RESPONSE = 0;
 # How many requests reached it: a crew that ran is one.
 var _T_GW_CALLS = 0;
@@ -124,7 +125,7 @@ fn _t_gateway(arg): i64 {
         if (is_err_result(at) == 0) {
             _t_read_request(cfd, buf, 65536);
             atomic_fetch_add(&_T_GW_CALLS, 1);
-            if (_T_GW_DELAY_MS > 0) { sleep_ms(_T_GW_DELAY_MS); }
+            while (atomic_load(&_T_GW_HOLD) == 1) { sleep_ms(5); }
             sock_send_all(cfd, _T_GW_RESPONSE, strlen(_T_GW_RESPONSE));
             sock_close(cfd);
         }
@@ -174,11 +175,9 @@ var _T_STATE = 0;
 var _T_PORT = 0;
 var _T_SERVE_RC = 0 - 1;
 var _T_SERVE_DONE = 0;
-var _T_SERVE_DONE_MS = 0;
 
 fn _t_server(arg): i64 {
     _T_SERVE_RC = agnosai_serve(_T_STATE, INADDR_LOOPBACK(), _T_PORT);
-    _T_SERVE_DONE_MS = clock_now_ms();
     atomic_store(&_T_SERVE_DONE, 1);
     return 0;
 }
@@ -281,7 +280,7 @@ fn _t_server_start(): i64 {
     SANDHI_SERVER_DEFAULT_REQUEST_MS = 4000;
     thread_create_detached(&_t_server, 0);
     var w = 0;
-    while (w < 200) {
+    while (w < 6000) {
         if (_t_starts(_t_get("/health"), "HTTP/1.1 200") == 1) { return 1; }
         sleep_ms(10);
         w = w + 1;
@@ -500,13 +499,10 @@ fn _t_refused_chunks_suite(): i64 {
 # ── a stop drains ────────────────────────────────────────────────────────
 
 var _T_SLOW_RESP = 0;
-var _T_SLOW_DONE_MS = 0;
 var _T_STREAM_RESP = 0;
-var _T_STREAM_DONE_MS = 0;
 
 fn _t_slow_client(arg): i64 {
     _T_SLOW_RESP = _t_exchange(_t_crew_request(""));
-    _T_SLOW_DONE_MS = clock_now_ms();
     return 0;
 }
 
@@ -516,7 +512,6 @@ fn _t_stream_client(arg): i64 {
     str_builder_add_cstr(sb, _T_LIVE_CREW);
     str_builder_add_cstr(sb, "/stream");
     _T_STREAM_RESP = _t_get(str_cstr(str_builder_build(sb)));
-    _T_STREAM_DONE_MS = clock_now_ms();
     return 0;
 }
 
@@ -528,32 +523,39 @@ fn _t_drain_suite(): i64 {
     while (w < 6000 && agnosai_serve_inflight() < 1) { sleep_ms(5); w = w + 1; }
     assert_eq(agnosai_serve_inflight(), 1, "a stream is open, in flight");
 
-    _T_GW_DELAY_MS = 400;
+    atomic_store(&_T_GW_HOLD, 1);
+    AGNOSAI_SHUTDOWN_GRACE_SECS = 120;
     thread_create_detached(&_t_slow_client, 0);
     var w2 = 0;
     while (w2 < 6000 && agnosai_serve_inflight() < 2) { sleep_ms(5); w2 = w2 + 1; }
     assert_eq(agnosai_serve_inflight(), 2, "and a request waits on its model, in flight too");
 
-    var asked = clock_now_ms();
+    # By what comes before what, and not by the clock: the model answers only once the stream has ended and
+    # the loop has been given time to return without it.
     _agnosai_serve_stop = 1;
+    var w5 = 0;
+    while (w5 < 3000 && _T_STREAM_RESP == 0) { sleep_ms(10); w5 = w5 + 1; }
+    assert(_T_STREAM_RESP != 0,
+      "the stream ends at the stop, with the request still waiting and its own crew not ended");
+    sleep_ms(300);
+    assert_eq(atomic_load(&_T_SERVE_DONE), 0, "the loop does not return while the request waits on its model");
+    assert_eq(_T_SLOW_RESP, 0, "which it still does");
+    atomic_store(&_T_GW_HOLD, 0);
     var w3 = 0;
     while (w3 < 6000 && atomic_load(&_T_SERVE_DONE) == 0) { sleep_ms(10); w3 = w3 + 1; }
     assert_eq(atomic_load(&_T_SERVE_DONE), 1, "a stop returns the serve loop");
     assert_eq(_T_SERVE_RC, 0, "as a stop, not a failure");
     var w4 = 0;
-    while (w4 < 6000 && (_T_SLOW_RESP == 0 || _T_STREAM_RESP == 0)) { sleep_ms(10); w4 = w4 + 1; }
+    while (w4 < 6000 && _T_SLOW_RESP == 0) { sleep_ms(10); w4 = w4 + 1; }
 
     assert(_T_SLOW_RESP != 0 && _t_starts(_T_SLOW_RESP, "HTTP/1.1 200") == 1,
       "the request in flight at the stop is answered, not cut short");
     assert(str_contains_cstr(_T_SLOW_RESP, "a model's answer") == 1, "with its crew's answer, whole");
-    assert(_T_SERVE_DONE_MS >= _T_SLOW_DONE_MS - 50, "and the loop returned only once it had been answered");
-    assert(_T_SERVE_DONE_MS - asked >= 300, "which took the model's delay, as the drain waited for it");
 
     assert(_T_STREAM_RESP != 0 && str_contains_cstr(_T_STREAM_RESP, "SSE stream connected") == 1,
       "the stream open at the stop had been streaming");
     assert(str_ends_with(_T_STREAM_RESP, str_from("0\r\n\r\n")) == 1,
       "and ends whole, its last chunk sent, for its client to reconnect elsewhere");
-    assert(_T_STREAM_DONE_MS - asked < 1000, "within a poll of the stop, not when its crew ends, which is never");
     assert_eq(agnosai_serve_inflight(), 0, "and nothing is in flight once the loop has returned");
     assert(_t_starts(_t_get("/health"), "HTTP/1.1") == 0, "nor does anything more get in");
     return 0;

@@ -166,8 +166,9 @@ fn _t_deadline_and_cancel(): i64 {
     var flag: i64[1];
     store64(&flag, 0);
     var canceller = _t_job(s, &flag);
-    assert_neq(thread_create_detached(&_t_cancel_later, canceller), 0, "a canceller starts");
+    # The clock before the thread: one that started late has slept, and the wait looks shorter than it was.
     var c0 = clock_now_ns();
+    assert_neq(thread_create_detached(&_t_cancel_later, canceller), 0, "a canceller starts");
     assert_eq(agnosai_semaphore_acquire_until(s, 0, &flag), 0, "a cancel ends a wait with no deadline");
     var took = clock_now_ns() - c0;
     assert(took >= 25000000, "once the word is set");
@@ -176,7 +177,10 @@ fn _t_deadline_and_cancel(): i64 {
     assert_eq(agnosai_semaphore_waiting(s), 0, "and leaves the queue");
     assert_eq(agnosai_semaphore_acquire_until(s, 0, &flag), 0, "a word already set refuses at once");
 
-    # Woken, a waiter looks at its word at once, rather than at its next poll a second on.
+    # Woken, a waiter looks at its word at once, rather than at its next poll. The poll is a minute here and not a
+    # second, so that a wake on a slow machine is not mistaken for it.
+    var keep_poll = _AGNOSAI_SEM_POLL_NS;
+    _AGNOSAI_SEM_POLL_NS = 60000000000;
     store64(&flag, 0);
     var waker = _t_job(s, &flag);
     assert_neq(thread_create_detached(&_t_cancel_and_wake, waker), 0, "a canceller that wakes starts");
@@ -184,7 +188,8 @@ fn _t_deadline_and_cancel(): i64 {
     assert_eq(agnosai_semaphore_acquire_until(s, 0, &flag), 0, "a woken waiter gives up");
     var woke = clock_now_ns() - w0;
     agnosai_done_word_wait(waker + _T_DONE);
-    assert(woke < 500000000, "well before its poll would have seen the word");
+    _AGNOSAI_SEM_POLL_NS = keep_poll;
+    assert(woke < 30000000000, "well before its poll would have seen the word");
     assert_eq(load64(waker + _T_GOT), 1, "and the wake reached the one waiter");
     assert_eq(agnosai_semaphore_wake_waiters(s), 0, "with nobody queued, a wake wakes nobody");
 

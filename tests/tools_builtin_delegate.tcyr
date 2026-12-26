@@ -196,11 +196,32 @@ fn _t_dl_returns_an_id_not_a_result(): i64 {
     return 0;
 }
 
+# Every permit of an orchestrator, taken, so that a crew submitted to it cannot begin; and given back once the test has
+# seen what it came for, or after 20 s, for a `delegate` that waits for its crew and would wait for good.
+var _t_dl_sem = 0;
+var _t_dl_held = 0;
+var _t_dl_seen = 0;
+var _t_dl_given = 0;
+
+fn _t_dl_give_back(arg): i64 {
+    for (var i = 0; i < 2000 && atomic_load(&_t_dl_seen) == 0; i = i + 1) { sleep_ms(10); }
+    for (var k = 0; k < _t_dl_held; k = k + 1) { agnosai_semaphore_release(_t_dl_sem); }
+    atomic_store(&_t_dl_given, 1);
+    return 0;
+}
+
+fn _t_dl_hold_crews(o): i64 {
+    _t_dl_sem = load64(o + AGN_OR_CREW_SEM);
+    while (agnosai_semaphore_try_acquire(_t_dl_sem) == 1) { _t_dl_held = _t_dl_held + 1; }
+    return thread_create_detached(&_t_dl_give_back, 0);
+}
+
 fn _t_dl_id_is_live_before_the_call_returns(): i64 {
     # The contract a polling caller depends on: the id is resolvable the moment
     # it is handed over. `_agnosai_orch_register` puts the crew in the map as
     # pending before execution starts, so this holds without waiting.
     var st = _t_dl_state();
+    assert_neq(_t_dl_hold_crews(agnosai_app_state_orchestrator(st)), 0, "its crews are held back");
     var out = _agnosai_delegate_execute(st, _t_dl_input("researcher", "find things"));
     var cid = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(agnosai_tool_output_result(out), "crew_id"));
 
@@ -212,23 +233,20 @@ fn _t_dl_id_is_live_before_the_call_returns(): i64 {
     # merely id-returning**, and the first version of this suite did not have
     # it — swapping `submit_crew` for the blocking `run_crew` passed 17/17,
     # because every other assertion here holds for a crew that already
-    # finished. Measured: `delegate` returns in 0 ms with the crew PENDING, and
-    # the same crew reads COMPLETED 300 ms later.
+    # finished.
     #
     # ⚠ **Not finished, rather than PENDING.** The worker stores RUNNING as soon as its thread
     # starts (ADR 022), so this read can see either, and neither means delegate waited. It
     # asserted PENDING alone until 2.3.1, which failed about 1 run in 150 on four CPUs, every
     # failure reading RUNNING, and failed CI on 2.3.1's merge.
     #
-    # Narrow race, stated rather than hidden: the worker could in principle
-    # finish between `submit_crew` returning and this read, which would show a
-    # terminal status and fail spuriously. It has not been observed — the crew
-    # needs milliseconds and this is microseconds behind it — and the
-    # alternative is no assertion on the property at all, which is what the
-    # mutation caught.
+    # The crew cannot have finished either: every permit is held until this has been read. Through
+    # 2.9.0 nothing held it back, so a crew that ran while this thread stood still would have failed it.
     var seen = agnosai_crew_state_status(crew);
+    atomic_store(&_t_dl_seen, 1);
     assert(seen == AGNOSAI_CREW_PENDING || seen == AGNOSAI_CREW_RUNNING,
       "...and not finished — delegate did NOT wait for the crew to finish");
+    while (atomic_load(&_t_dl_given) == 0) { sleep_ms(1); }
 
     # 2.5.1 (ADR 037): the crew lives in an arena its orchestrator owns, and gives back once its
     # registry lets it go; the answer's id is the tool's own copy, not the crew's.

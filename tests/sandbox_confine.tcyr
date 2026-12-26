@@ -277,6 +277,41 @@ fn test_failure(): i64 {
     return 0;
 }
 
+# --- a child forked while another thread allocates --------------------------
+
+var _t_alloc_held = 0;
+
+# A thread inside `alloc`, for `ms`: long enough that the fork beside it meets the lock.
+fn _t_alloc_holder(ms): i64 {
+    alloc_fork_prepare();
+    atomic_store(&_t_alloc_held, 1);
+    sleep_ms(ms);
+    alloc_fork_release();
+    return 0;
+}
+
+# `fork` copies the calling thread alone, and a step that is refused allocates its error in the
+# child. With the allocator's lock copied as held, it waited there until the deadline.
+fn test_fork_beside_an_allocation(): i64 {
+    if (_t_landlock("fork beside an allocation") == 0) { return 0; }
+    var gone = _t_join(_T_OUT, "/vanishing-too");
+    sys_mkdir(gone, 493);
+    var cf = agnosai_confinement_with_path(agnosai_confinement_default(), str_from(gone), 0);
+    sys_rmdir(gone);
+    # Everything the call needs is made first: until the fork, nothing here may ask for the lock.
+    var a = arena_allocator_growable(65536);
+    var argv = _t_argv("/bin/true", 0, 0);
+    var envp = agnosai_sanitized_envp();
+    var none = str_from("");
+    var holder = thread_create(&_t_alloc_holder, 300);
+    while (atomic_load(&_t_alloc_held) == 0) { sleep_ms(1); }
+    var sp = agnosai_spawn_capture_confined_net_a(a, "/bin/true", argv, envp, none, 20000, 0, cf, 1);
+    thread_join(holder);
+    assert_eq(agnosai_spawn_timed_out(sp), 0, "a child forked beside an allocation is not held until its deadline");
+    return assert_eq(agnosai_spawn_fail_reason(sp), AGNOSAI_SPAWN_FAIL_CONFINE,
+      "and says which step refused it");
+}
+
 fn test_allowed(): i64 {
     assert_eq(agnosai_confinement_allow(str_from("/srv"), 0), 0 - 1,
       "once built, the default takes no more paths: a child already running has its rules");
@@ -840,6 +875,7 @@ fn main(): i64 {
     test_network_old_kernel();
     # Before the threads: `alloc_used` counts every thread's allocations.
     test_cost();
+    test_fork_beside_an_allocation();
     test_concurrent();
     _t_teardown();
     return assert_summary();

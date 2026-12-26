@@ -67,6 +67,7 @@ Tools run untrusted code from community authors or legacy Python scripts.
 | Zombie processes | Every spawned child is waited on; the sandbox tiers enforce a SIGKILL deadline |
 | Output flooding | 1 MiB stdout cap on the kavach paths; the spawner's capture is bounded by its deadline |
 | A guest that hangs its worker (found 2.2.2) | Closed by kavach 3.14.4, pinned at 2.2.5: stdin goes out while stdout drains, and the deadline is read on every pass. Re-run here with real guests (`tests/sandbox_wasm.tcyr`): a guest that writes while it reads finishes 200,000 B in about 100 ms, and one that reads nothing is killed at its deadline with stdin still full. The 64 KiB refusal that stood in for this is gone |
+| A refused tool that holds its worker until the deadline (found 2.9.1) | Closed. A child whose confinement was refused could wait for the allocator's lock, as `fork` copies a lock another thread holds, and never ran. agnosai's fork holds the allocator's locks across it now, for the process and Python tiers, and so does kavach's since 3.14.10, for WASM. `tests/sandbox_confine.tcyr` forks while another thread holds the lock |
 | A guest that declares more than it should | Held to the Rust line's store limits, 10 instances, tables and memories, through `-W`, and refused at instantiation past them, so it never runs. A failed `memory.grow` traps. `tests/sandbox_wasm.tcyr` runs 10 and 11 of each it can reach. A core module is one instance, so `max-instances` is read from the config and not run |
 
 ### 3. LLM Provider Communication
